@@ -54,8 +54,9 @@ def call(srv, name: str, args: dict | None = None) -> dict:
 
 
 @pytest.fixture
-def local_srv():
-    return build_server(Client(registry=Registry(cfg={}, scan_path=False)))
+def local_srv(tmp_path):
+    cfg = {"mcp": {"allow_local": True, "root": str(tmp_path)}}
+    return build_server(Client(registry=Registry(cfg=cfg, scan_path=False)))
 
 
 @pytest.fixture
@@ -117,6 +118,11 @@ def test_guards_hold(fake_srv, client):
     err = call(fake_srv, "create", {"provider": "fake", "cpu": 8, "mem_gib": 16, "ttl_min": 1440, "max_usd": 20})[
         "_error"
     ]
+    assert err["kind"] == "refused" and "allow_cap_override" in err["error"]
+    client.cfg["mcp"] = {"allow_cap_override": True}
+    err = call(fake_srv, "create", {"provider": "fake", "cpu": 8, "mem_gib": 16, "ttl_min": 1440, "max_usd": 20})[
+        "_error"
+    ]
     assert err["kind"] == "refused" and "max_usd_reason" in err["error"]
     ok = call(
         fake_srv,
@@ -145,10 +151,12 @@ def test_stdio_server_round_trip(tmp_path):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'[mcp]\nallow_local = true\nroot = "{tmp_path}"\n')
     env = {
         **os.environ,
         "ALLBOX_STATE_DIR": str(tmp_path / "st"),
-        "ALLBOX_CONFIG": str(tmp_path / "none.toml"),
+        "ALLBOX_CONFIG": str(cfg),
         "ALLBOX_NO_REAPER": "1",
         "PYTHONPATH": str(ROOT),
     }
@@ -170,3 +178,45 @@ def test_stdio_server_round_trip(tmp_path):
     assert ran["exit"] == 0 and ran["stdout"].strip() == "over-stdio"
     assert gone["removed"][0]["state"] == "deleted"
     assert refused["_error"]["kind"] == "refused"
+
+
+def test_put_get_confined_to_root(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "in.txt").write_text("ok")
+    secret = tmp_path / "outside.txt"
+    secret.write_text("host secret")
+    (root / "link").symlink_to(secret)
+    srv = build_server(
+        Client(registry=Registry(cfg={"mcp": {"allow_local": True, "root": str(root)}}, scan_path=False))
+    )
+    call(srv, "create", {"provider": "local", "ttl_min": 5, "name": "r1"})
+    for bad in (str(secret), "../outside.txt", "link", str(root / "link"), "~/.ssh/id_ed25519"):
+        err = call(srv, "put", {"box": "r1", "local": bad, "remote": "/work/x"})["_error"]
+        assert err["kind"] == "refused" and "outside the MCP root" in err["error"], bad
+    assert call(srv, "put", {"box": "r1", "local": "in.txt", "remote": "/work/in.txt"})["ok"]
+    # get: outside refused, existing refused without overwrite, symlink escape refused even with overwrite
+    err = call(srv, "get", {"box": "r1", "remote": "/work/in.txt", "local": str(tmp_path / "x.txt")})["_error"]
+    assert err["kind"] == "refused"
+    err = call(srv, "get", {"box": "r1", "remote": "/work/in.txt", "local": "in.txt"})["_error"]
+    assert err["kind"] == "refused" and "overwrite" in err["error"]
+    err = call(srv, "get", {"box": "r1", "remote": "/work/in.txt", "local": "link", "overwrite": True})["_error"]
+    assert err["kind"] == "refused" and secret.read_text() == "host secret"
+    assert call(srv, "get", {"box": "r1", "remote": "/work/in.txt", "local": "sub/back.txt"})["ok"]
+    assert (root / "sub" / "back.txt").read_text() == "ok"
+    assert call(srv, "get", {"box": "r1", "remote": "/work/in.txt", "local": "in.txt", "overwrite": True})["ok"]
+    call(srv, "rm", {"boxes": ["r1"]})
+
+
+def test_local_provider_refused_without_config(client):
+    srv = build_server(Client(registry=Registry(cfg={}, scan_path=False)))
+    err = call(srv, "create", {"provider": "local", "ttl_min": 5, "dry_run": True})["_error"]
+    assert err["kind"] == "refused" and "allow_local" in err["error"]
+
+
+def test_cap_override_limit(client):
+    client.cfg["mcp"] = {"allow_cap_override": True, "max_usd_limit": 10}
+    srv = build_server(client)
+    args = {"provider": "fake", "cpu": 8, "mem_gib": 16, "ttl_min": 1440, "max_usd": 20, "max_usd_reason": "x"}
+    err = call(srv, "create", args)["_error"]
+    assert err["kind"] == "refused" and "max_usd_limit" in err["error"]

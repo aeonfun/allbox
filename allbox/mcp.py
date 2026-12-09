@@ -1,11 +1,16 @@
 """MCP server: the Client ops as tools for agents, over stdio (`allbox mcp`).
 
-Needs the optional extra: pip install 'allbox[mcp]' (the official `mcp` Python SDK, 1.x or 2.x).
+Needs the optional extra: pip install 'allbox[mcp]' (the official `mcp` Python SDK, 1.7 or later).
 
 Every tool goes through the same Client as the CLI, so the guards are the same: only boxes this
 install created, a TTL on every box, the cost cap. There are no bypass switches: no `keep` (no-end
-boxes are CLI only), no `--all` delete. The one override is a higher cost cap (`max_usd`), which needs
-a written `max_usd_reason`; the reason is stored on the box's ledger row.
+boxes are CLI only), no `--all` delete. On top of the CLI rules:
+
+- put/get local paths must sit under one root folder (config `mcp.root`, default the data dir's `work`
+  folder); symlinks are resolved and refused when they lead out; get never overwrites unless overwrite=true.
+- the `local` provider (no isolation) is refused unless config `mcp.allow_local = true`.
+- a higher cost cap (`max_usd`) needs config `mcp.allow_cap_override = true` and a written
+  `max_usd_reason` (stored on the box's ledger row); `mcp.max_usd_limit` bounds it when set.
 
 Errors come back as tool errors whose text is the CLI's JSON error: {"error", "kind", "exit"}.
 """
@@ -13,6 +18,7 @@ Errors come back as tool errors whose text is the CLI's JSON error: {"error", "k
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from . import CLI, NAME, __version__, config, keys
@@ -27,7 +33,8 @@ INSTRUCTIONS = f"""{NAME}: create, use and delete cloud sandboxes (e2b, daytona,
 azure, blacksmith, local) with one set of safety rules.
 Flow: route (optional) -> create (always a short ttl_min) -> put / exec / get -> rm when done.
 Only boxes this install created can be used or removed. The cost cap (default $5 per box over its TTL) is
-raised only with max_usd plus max_usd_reason. Prices are list-price estimates, never a bill."""
+raised only when the user's config allows it (max_usd plus max_usd_reason). put/get local paths are relative
+to (or inside) the MCP root folder. Prices are list-price estimates, never a bill."""
 
 
 try:  # the SDK shows a ToolError's text to the agent; other exceptions are hidden
@@ -81,19 +88,52 @@ class Tools:
             self._client = Client()
         return self._client
 
+    @property
+    def mcp_cfg(self) -> dict:
+        return config.mcp_config(self.client.cfg)
+
     def _cap(self, max_usd: float | None, reason: str) -> float | None:
-        """None = the configured cap. A cap above it needs a reason; a lower one never does."""
+        """None = the configured cap. A cap above it needs the config switch and a reason; a lower one never does."""
         if max_usd is None:
             return None
         default = config.max_usd(self.client.cfg)
-        if float(max_usd) > default and not (reason or "").strip():
+        if float(max_usd) <= default:
+            return float(max_usd)
+        if not self.mcp_cfg.get("allow_cap_override"):
+            raise _fail(
+                f"max_usd {max_usd:g} is over the configured cap ${default:g}, and raising it over MCP is off: "
+                "ask the user (CLI --max-usd, or config mcp.allow_cap_override = true)",
+                "refused",
+                2,
+            )
+        if not (reason or "").strip():
             raise _fail(
                 f"max_usd {max_usd:g} is over the configured cap ${default:g}: "
                 "set max_usd_reason to say why this box may cost more",
                 "refused",
                 2,
             )
+        limit = self.mcp_cfg.get("max_usd_limit")
+        if limit is not None and float(max_usd) > float(limit):
+            raise _fail(f"max_usd {max_usd:g} is over config mcp.max_usd_limit ${float(limit):g}", "refused", 2)
         return float(max_usd)
+
+    def _local_path(self, path: str, writing: bool = False, overwrite: bool = False) -> str:
+        """path inside the MCP root (relative = under it). Symlinks resolved; a path that leads out is refused."""
+        root = config.mcp_root(self.client.cfg)
+        raw = os.path.expanduser(str(path or ""))
+        if not raw:
+            raise _fail("local path is empty", "bad_request", 64)
+        full = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(root, raw))
+        if full != str(root) and not full.startswith(str(root) + os.sep):
+            raise _fail(
+                f"local path {path!r} is outside the MCP root {root} (config mcp.root); symlinks count where they lead",
+                "refused",
+                2,
+            )
+        if writing and os.path.lexists(full) and not overwrite:
+            raise _fail(f"local path {full} exists: pass overwrite=true to replace or merge into it", "refused", 2)
+        return full
 
     def providers(self) -> dict:
         return _guarded(lambda: {"providers": self.client.providers()})
@@ -123,6 +163,13 @@ class Tools:
         if network not in ("none", "package", "open"):
             raise _fail(f"network {network!r}: none, package or open", "bad_request", 64)
         cap = self._cap(max_usd, max_usd_reason)
+        if provider == "local" and not self.mcp_cfg.get("allow_local"):
+            raise _fail(
+                "provider local runs commands on this machine with no isolation: refused over MCP "
+                "(the user can set config mcp.allow_local = true)",
+                "refused",
+                2,
+            )
 
         def go():
             out = self.client.create(
@@ -167,10 +214,12 @@ class Tools:
         return out
 
     def put(self, box: str, local: str, remote: str, skip: list[str] | None = None) -> dict:
-        return _guarded(lambda: self.client.put(box, local, remote, skip=skip))
+        src = self._local_path(local)
+        return _guarded(lambda: self.client.put(box, src, remote, skip=skip))
 
-    def get(self, box: str, remote: str, local: str) -> dict:
-        return _guarded(lambda: self.client.get(box, remote, local))
+    def get(self, box: str, remote: str, local: str, overwrite: bool = False) -> dict:
+        dst = self._local_path(local, writing=True, overwrite=overwrite)
+        return _guarded(lambda: self.client.get(box, remote, dst))
 
     def ls(self, all: bool = False, provider: str = "") -> dict:  # noqa: A002 - mirrors `ls --all`
         return _guarded(lambda: self.client.ls(all_boxes=all, provider=provider or None))
@@ -204,8 +253,11 @@ def _sdk():
         try:
             from mcp.server.fastmcp import FastMCP as Server
         except ImportError as e:
-            raise ImportError(f"the MCP server needs the mcp SDK: pip install '{NAME}[mcp]'") from e
-    from mcp.types import ToolAnnotations
+            raise ImportError(f"the MCP server needs the mcp SDK >= 1.7 ({e}): pip install '{NAME}[mcp]'") from e
+    try:
+        from mcp.types import ToolAnnotations
+    except ImportError as e:  # mcp < 1.7
+        raise ImportError(f"the MCP server needs the mcp SDK >= 1.7 ({e}): pip install -U '{NAME}[mcp]'") from e
 
     return Server, ToolAnnotations
 
@@ -318,15 +370,20 @@ def build_server(client: Client | None = None):
         return t.exec(box, command, cwd=cwd, env=env, timeout_s=timeout_s, max_output_chars=max_output_chars)
 
     @srv.tool(
-        description="Copy a local file or directory into your box (a directory's contents merge into remote).",
+        description="Copy a local file or directory into your box (a directory's contents merge into remote). "
+        "local is relative to the MCP root folder (or an absolute path inside it).",
         annotations=ann(idempotent=True),
     )
     def put(box: str, local: str, remote: str, skip: list[str] | None = None) -> dict:
         return t.put(box, local, remote, skip=skip)
 
-    @srv.tool(description="Copy a file or directory out of your box to a local path.", annotations=ann(idempotent=True))
-    def get(box: str, remote: str, local: str) -> dict:
-        return t.get(box, remote, local)
+    @srv.tool(
+        description="Copy a file or directory out of your box to a local path under the MCP root folder. "
+        "An existing local path is refused unless overwrite=true.",
+        annotations=ann(destructive=True),
+    )
+    def get(box: str, remote: str, local: str, overwrite: bool = False) -> dict:
+        return t.get(box, remote, local, overwrite=overwrite)
 
     @srv.tool(
         description="Your boxes with expiry, spend so far and an expired flag. all=true also lists other boxes "

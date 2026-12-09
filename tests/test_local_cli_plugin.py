@@ -50,9 +50,12 @@ def test_local_box_end_to_end(local, tmp_path):
 
 def test_local_exec_timeout_and_no_host_keys(local, monkeypatch):
     monkeypatch.setenv("SOME_API_KEY", "should-not-leak-1")
+    for k in ("AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK", "DB_PASSWORD", "OPENAI_KEY"):
+        monkeypatch.setenv(k, "should-not-leak-2")
     box = local.create(provider="local", ttl_min=10)
     assert local.exec(box["id"], "sleep 5", timeout_s=0.5)["exit"] == 124
-    assert "should-not-leak-1" not in local.exec(box["id"], "env")["stdout"]
+    env = local.exec(box["id"], "env", env={"MINE": "yes"})["stdout"]
+    assert "should-not-leak" not in env and "MINE=yes" in env and "PATH=" in env
     with pytest.raises(ProviderError):
         local.put(box["id"], "/etc/hosts", "/etc/evil")
 

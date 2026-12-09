@@ -30,6 +30,14 @@ from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderErr
 
 DEFAULT_IMAGE = "python:3.12-slim"
 
+# The only host env vars a subprocess box sees (plus what the exec request sets). An allow list, so no
+# key, token, password, cloud login or agent socket (SSH_AUTH_SOCK) gets in by an unexpected name.
+SAFE_ENV = ("PATH", "LANG", "LANGUAGE", "TERM", "TZ", "TMPDIR", "SHELL", "USER", "LOGNAME")
+
+
+def _safe_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k in SAFE_ENV or k.startswith("LC_")}
+
 
 def _docker_ok() -> bool:
     if not shutil.which("docker"):
@@ -178,9 +186,7 @@ class LocalProvider(Provider):
         home = d / "home"
         cmd = str(req["cmd"]).replace("/work", work)
         cwd = self._map(d, req["cwd"]) if req.get("cwd") else work
-        env = {**os.environ, "HOME": str(home), **envs}
-        for k in [k for k in env if k.endswith(("_API_KEY", "_TOKEN", "_SECRET")) or k == f"{ENV}_SECRET"]:
-            env.pop(k, None)  # host keys stay out of a test box
+        env = {**_safe_env(), "HOME": str(home), **envs}  # host keys and agent sockets stay out of a box
         repl = {w: "/work" for w in {work, os.path.realpath(work)}}
         return _run(["sh", "-c", cmd], cwd, env, timeout, on_output, repl)
 
