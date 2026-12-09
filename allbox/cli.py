@@ -133,6 +133,11 @@ def build() -> Parser:
     rp = add("reap", "delete your boxes past their TTL (never foreign ones)")
     rp.add_argument("--dry-run", action="store_true")
     add("doctor", "check keys, CLIs and SDKs per provider")
+    add("mcp", "serve the MCP tools on stdio (needs the mcp extra)")
+    sk = add("skills", "agent skills (SKILL.md) shipped with allbox")
+    sk.add_argument("action", choices=["install", "list"])
+    sk.add_argument("--dir", default="", help="target skills dir (default ~/.claude/skills)")
+    sk.add_argument("--force", action="store_true", help="replace skills already there")
     return p
 
 
@@ -150,8 +155,27 @@ def run(argv: list[str], client: Client | None = None) -> int:
     if not args.cmd:
         p.print_help()
         return 64
-    client = client or Client()
     cmd = args.cmd
+
+    if cmd == "mcp":
+        from .mcp import main as mcp_main
+
+        return mcp_main()
+
+    if cmd == "skills":
+        from . import skills
+
+        if args.action == "list":
+            out = {"skills": skills.available(), "source": str(skills.source_dir())}
+            emit(args, out, "\n".join(s["name"] for s in out["skills"]))
+            return 0
+        out = skills.install(args.dir or None, force=args.force)
+        lines = [f"installed {n}" for n in out["installed"]]
+        lines += [f"skipped {n} (already there, --force replaces)" for n in out["skipped"]]
+        emit(args, out, "\n".join(lines + [f"into {out['dir']}"]))
+        return 0
+
+    client = client or Client()
 
     if cmd == "create":
         out = client.create(

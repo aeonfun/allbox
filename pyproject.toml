@@ -30,14 +30,21 @@ nirvana = []
 dedalus = []
 azure = []
 blacksmith = []
-all = ["e2b>=2.0", "daytona>=0.20", "luxor-ai>=1.7"]
-dev = ["pytest>=7", "ruff>=0.5"]
+mcp = ["mcp>=1.2"]
+all = ["e2b>=2.0", "daytona>=0.20", "luxor-ai>=1.7", "mcp>=1.2"]
+dev = ["pytest>=7", "ruff>=0.5", "mcp>=1.2"]
 
 [project.scripts]
 allbox = "allbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["allbox"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "allbox/_skills"
+
+[tool.hatch.build.targets.sdist]
+include = ["allbox", "skills", "docs", "tests", "README.md", "LICENSE", "FEATURES.json"]
 
 [tool.ruff]
 line-length = 120
