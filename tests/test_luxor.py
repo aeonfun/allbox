@@ -205,7 +205,7 @@ def test_put_get_under_home(fake, tmp_path):
     assert (tmp_path / "o").read_bytes() == b"data"
     with pytest.raises(ProviderError) as e:
         p.call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "x")})
-    assert e.value.kind == "gone"
+    assert e.value.kind == "bad_request"
 
 
 def test_list_destroy_extend(fake):
@@ -234,3 +234,86 @@ def test_auth_error_scrubbed(fake):
     with pytest.raises(ProviderError) as e:
         prov().call("create", {"cpu": 1, "mem_gib": 1})
     assert e.value.kind == "auth" and KEY not in str(e.value)
+
+
+def test_ttl_is_reaper_owned_and_retention_clamped(fake):
+    _, state = fake
+    assert prov().capabilities().native_ttl is False  # max_duration only pauses
+    prov(pause_retention_s=0).call("create", {"cpu": 1, "mem_gib": 1, "life_s": 600})
+    prov().call("create", {"cpu": 1, "mem_gib": 1, "life_s": 600})
+    prov(pause_retention_s=10**9).call("create", {"cpu": 1, "mem_gib": 1, "life_s": 600})
+    assert [c["pause_retention"] for c in creates(state)] == [60, 600, 86400]
+
+
+def test_destroy_terminates_a_box_paused_at_max_duration(fake):
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    state["boxes"][sid]["state"] = "PAUSED"
+    assert p.call("destroy", {"id": sid}) == {}
+    assert state["boxes"][sid]["state"] == "TERMINATED"
+
+
+def test_failed_create_cleanup_keeps_box_id(fake, monkeypatch):
+    sdk, state = fake
+    box_cls = type(sdk[0].Client().create(metadata={}, cpu_cores=1, memory_mb=1024, disk_size_gb=5))
+    state["boxes"].clear()
+
+    def boom(self):
+        raise SandboxError("503 Service Unavailable")
+
+    monkeypatch.setattr(box_cls, "terminate", boom)
+    monkeypatch.setattr(
+        box_cls,
+        "exec",
+        lambda self, *a, **kw: types.SimpleNamespace(
+            exit_code=1, stdout=b"", stderr=b"denied", timed_out=False, signal=None
+        ),
+    )
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", {"cpu": 1, "mem_gib": 1})
+    assert e.value.box_id.startswith("lx") and "cleanup of box" in str(e.value)
+
+
+def test_create_timeout_finds_box_by_ref(fake, monkeypatch):
+    sdk, state = fake
+    cls = sdk[0].Client
+    orig = cls.create
+
+    def made_then_timeout(self, **kw):
+        orig(self, **kw)
+        raise SandboxError("timed out waiting for the session")
+
+    monkeypatch.setattr(cls, "create", made_then_timeout)
+    with pytest.raises(ProviderError):
+        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"allbox-ref": "r1"}})
+    assert [b["state"] for b in state["boxes"].values()] == ["TERMINATED"]
+
+
+def test_real_sdk_call_shapes(fake):
+    """Every kwarg passed to the fake binds to the real luxor-ai signatures."""
+    import inspect
+
+    luxor_ai = pytest.importorskip("luxor_ai")
+    from tenki_sandbox.sandbox import Sandbox
+
+    _, state = fake
+    p = prov(egress_allowlist=True, api_url="https://api.example")
+    sid = p.call("create", {"cpu": 2, "mem_gib": 2, "network": "package", "life_s": 600, "labels": {"a": "b"}})["id"]
+    p.call("exec", {"id": sid, "cmd": "true", "cwd": "/work", "env": {"A": "1"}, "timeout_s": 5})
+    p.call("exec", {"id": sid, "cmd": "true", "timeout_s": 5}, on_output=lambda s, d: None)
+    p.call("extend", {"id": sid, "life_s": 600})
+    for c in state["calls"]:
+        if c[0] == "client":
+            inspect.signature(luxor_ai.Client).bind(**c[1])
+        elif c[0] == "create":
+            inspect.signature(luxor_ai.Client.create).bind(None, **c[1])
+        elif c[0] == "exec":
+            inspect.signature(Sandbox.exec).bind(None, *c[1], env=c[2], timeout=c[3])
+        elif c[0] == "start":
+            inspect.signature(Sandbox.start).bind(None, *c[1], **c[2])
+        elif c[0] == "update":
+            inspect.signature(Sandbox.update).bind(None, **c[1])
+    inspect.signature(luxor_ai.Client.list).bind(None, tags=["allbox"])
+    inspect.signature(Sandbox.expose_port).bind(None, 8080, ttl=None)
+    inspect.signature(Sandbox.snapshot).bind(None, name="x")

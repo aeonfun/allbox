@@ -26,7 +26,7 @@ only with `options.egress_allowlist = true`, once Luxor support has enabled egre
 |---|---|---|
 | `egress_allowlist` | `false` | the workspace has egress allow lists: adds `package` |
 | `allow_inbound` | `false` | let `url` expose ports |
-| `pause_retention_s` | `3600` | how long a box paused at its TTL is kept before Luxor drops it |
+| `pause_retention_s` | `600` | how long a box Luxor paused at max duration is kept before Luxor drops it (clamped to 60 s .. 24 h) |
 | `image` | Luxor base | a Luxor registry image (no Docker Hub refs) |
 | `url_ttl_s` | none | life of an exposed URL |
 | `api_url` | SDK default | API override |
@@ -35,6 +35,14 @@ only with `options.egress_allowlist = true`, once Luxor support has enabled egre
 
 - At max duration Luxor PAUSES the box, it does not kill it: compute billing stops and the paused state is kept
   until the pause retention ends. Paused time does not count toward max duration; a resumed box gets a fresh window.
+  So allbox does not treat Luxor's limit as the TTL (`native_ttl` is off): the host's reaper (or `allbox reap`)
+  terminates the box at its TTL, paused or not, unless it was created with `--keep`. `max_duration = life_s` stays as
+  a backstop that stops compute if no reaper runs.
+- Price (luxor.ai/docs/pricing, checked 2026-12-09): $0.000014 per vCPU-second, $0.0000045 per GiB-second of
+  memory, disk $0.00000003 per GiB-second past 5 GiB free (per hour 0.0504 / 0.0162 / 0.000108; allbox prices every
+  disk GiB). Paused boxes and snapshots bill as storage ($0.20 per GiB-month), not in the estimate.
+- A create call that fails after the box was made finds it by its ref and terminates it. `get` of a missing path
+  fails with kind `bad_request`.
 - `update(max_duration=...)` needs `sticky` set in the same call and counts from now, not from create.
 - Metadata keys that look like secrets (a key named `token`) are rejected: never call a label a token.
 - The 5 GB default disk has only about 2 GB free; ask `--disk 20` or more for repos and installs.
