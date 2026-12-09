@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -12,7 +13,9 @@ DASHES = {chr(0x2013), chr(0x2014)}
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDERS = ["e2b", "daytona", "depot", "luxor", "nirvana", "dedalus", "azure", "blacksmith"]
 # personal or private details that must never ship in a public skill
-BANNED = re.compile(r"/Users/|pass show|pass:api|@gmail|@proton|nimrod|aeonfun|aaron|telah|slack", re.I)
+# (extra private words for a maintainer's own check go in env ALLBOX_BANNED, "|"-separated)
+_EXTRA = os.environ.get("ALLBOX_BANNED", "")
+BANNED = re.compile(r"/Users/|pass show|pass:api|@gmail|@proton|slack" + ("|" + _EXTRA if _EXTRA else ""), re.I)
 
 
 def run(argv):
