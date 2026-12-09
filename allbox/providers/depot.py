@@ -35,6 +35,7 @@ from collections.abc import Iterator
 
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode
 from . import _boxio as io
+from . import _safe
 
 API_URL = "https://api.depot.dev"
 SVC = "/depot.sandbox.v1.SandboxService/"
@@ -349,8 +350,8 @@ class DepotProvider(Provider):
             code, _, err = self.run(sid, io.MKWORK, 60)
             if code:
                 raise ProviderError("mkdir /work failed: " + err[-300:], "other")
-        except BaseException:
-            self.kill(sid, 0)  # never leave a half made box billing
+        except BaseException as e:  # never leave a half made box billing
+            _safe.cleanup_or_raise(e, sid, lambda: self.kill(sid, 0))
             raise
         res = sb.get("resources") or {}
         mb = int(res.get("memoryMb") or mem * 1024)
@@ -362,35 +363,76 @@ class DepotProvider(Provider):
         }
 
     def _create(self, body: dict, name: str) -> dict:
-        """CreateSandbox with retries; a lost answer is found by its unique name, never made twice."""
+        """CreateSandbox; a lost answer is looked up by the box's unique name (for up to options.create_find_s,
+        default 60 s, as ListSandboxes lags) before CreateSandbox is sent again, and a twin made by a resend
+        anyway is killed."""
+        find_s = float(self.config.get("create_find_s") or 60)
         for i in range(3):
             try:
                 sb = self.unary("CreateSandbox", body, 300).get("sandbox") or {}
                 if not sb.get("sandboxId"):
                     raise RpcError("CreateSandbox", "internal", "answer has no sandboxId")
+                if i:
+                    self._kill_twins(name, sb["sandboxId"])
                 return sb
             except RpcError as e:
                 if e.code not in RETRY:
                     raise
-                found = None
-                for _ in range(4):  # ListSandboxes lags by seconds
-                    try:
-                        found = self.find_named(name)
-                    except ProviderError:
-                        found = None
-                    if found:
-                        return found
-                    self.sleep(3)
+                found = self._wait_named(name, find_s)
+                if found:
+                    return found
                 if i == 2:
-                    raise
+                    raise RpcError(
+                        "CreateSandbox", e.code, f"{e}; no box named {name} turned up in {int(find_s)} s"
+                    ) from None
                 self.sleep(2 << i)
         raise ProviderError("depot create: no box", "other")  # pragma: no cover
+
+    def _wait_named(self, name: str, wait_s: float) -> dict | None:
+        end = self.clock() + wait_s
+        while True:
+            try:
+                found = self.find_named(name)
+            except ProviderError:
+                found = None
+            if found or self.clock() >= end:
+                return found
+            self.sleep(5)
+
+    def _kill_twins(self, name: str, keep: str) -> None:
+        """A resent CreateSandbox may have made a second box of this name: end every other one."""
+        try:
+            twins = [s["sandboxId"] for s in self.list_live() if s.get("name") == name and s["sandboxId"] != keep]
+        except ProviderError:
+            return
+        for t in twins:
+            try:
+                self.kill(t, 0)
+            except ProviderError:
+                pass  # it ends at its timeoutMinutes anyway
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         sid = str(req["id"])
         self.get_box(sid)
-        cmd = io.shell_cmd(str(req["cmd"]), req.get("cwd"), req.get("env"))
-        code, out, err = self.run(sid, cmd, req.get("timeout_s") or 0, on_output)
+        env = _safe.check_env(req.get("env"))
+        env_dir = None
+        if env:  # values go through a 0700 file, never the RunCommand args (see _safe)
+            code, out, err = self.run(sid, _safe.MKENVDIR, 60)
+            if code:
+                raise ProviderError("could not make the env dir: " + err[-300:], "other")
+            env_dir = _safe.env_dir_of(out)
+            try:
+                self.write_file(sid, env_dir + "/env", _safe.env_file(env))
+            except BaseException:
+                self._rm(sid, env_dir)
+                raise
+        cmd = _safe.sourced(str(req["cmd"]), req.get("cwd"), env_dir)
+        try:
+            code, out, err = self.run(sid, cmd, req.get("timeout_s") or 0, on_output)
+        except BaseException:
+            if env_dir:  # the command may never have run (and removed it)
+                self._rm(sid, env_dir)
+            raise
         return {"exit": code, "stdout": out[-CAP:], "stderr": err[-CAP:]}
 
     def op_put(self, req: dict) -> dict:
@@ -415,12 +457,18 @@ class DepotProvider(Provider):
         self.get_box(sid)
         remote = str(req["remote"])
         if req.get("file"):  # one file through Depot's file API (runs as runner)
-            io.write_file(self.read_file(sid, remote), str(req["local"]))
+            try:
+                data = self.read_file(sid, remote)
+            except RpcError as e:
+                if e.code == "not_found":
+                    raise ProviderError(f"no such path in the box: {remote}", "bad_request") from None
+                raise
+            io.write_file(data, str(req["local"]))
             return {}
         tgz = io.tmp_name()
         code, out, err = self.run(sid, io.pack_remote_cmd(remote, tgz), 600)
         if code == 3:
-            raise ProviderError(f"no such path in the box: {remote}", "gone")
+            raise ProviderError(f"no such path in the box: {remote}", "bad_request")
         if code:
             self._rm(sid, tgz)
             raise ProviderError(f"tar of {remote} failed: {err[-300:]}", "transfer")
@@ -434,7 +482,7 @@ class DepotProvider(Provider):
 
     def _rm(self, sid: str, path: str) -> None:
         try:
-            self.run(sid, f"rm -f {shlex.quote(path)}", 60)
+            self.run(sid, f"rm -rf {shlex.quote(path)}", 60)
         except Exception:  # noqa: BLE001 - cleanup only
             pass
 
