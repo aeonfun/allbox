@@ -14,6 +14,7 @@ from allbox.core import Client  # noqa: E402
 from allbox.mcp import build_server  # noqa: E402
 from allbox.registry import Registry  # noqa: E402
 
+DASHES = {chr(0x2013), chr(0x2014)}
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = {"providers", "route", "create", "exec", "put", "get", "ls", "rm", "extend", "cost", "reap", "doctor"}
 
@@ -68,7 +69,7 @@ def test_tools_listed_with_descriptions(local_srv):
     assert names == TOOLS
     for t in tools:
         assert t.description and len(t.description) < 300
-        assert "—" not in t.description and "–" not in t.description
+        assert not DASHES & set(t.description)
     create = next(t for t in tools if t.name == "create")
     schema = getattr(create, "inputSchema", None) or create.input_schema
     assert "ttl_min" in schema.get("required", [])

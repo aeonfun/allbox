@@ -53,6 +53,39 @@ allbox rm t1
 
 Every command takes `--json` for scripts and agents.
 
+## MCP server
+
+`allbox mcp` serves the same operations as MCP tools over stdio, for agents that speak MCP:
+
+```sh
+pip install 'allbox[mcp]'
+claude mcp add allbox -- allbox mcp        # Claude Code
+```
+
+Other clients (JSON config):
+
+```json
+{ "mcpServers": { "allbox": { "command": "allbox", "args": ["mcp"] } } }
+```
+
+Tools: `providers`, `route`, `create`, `exec`, `put`, `get`, `ls`, `rm`, `extend`, `cost`, `reap`, `doctor`.
+They go through the same `Client` as the CLI, so the guards are the same: only boxes this install created,
+a TTL on every box (`create` requires `ttl_min > 0`; no-end boxes are CLI only), and the cost cap. The one
+override is a higher cap: `max_usd` above the configured cap needs a `max_usd_reason`, which is stored on the
+box's ledger row. Errors come back as tool errors with the CLI's JSON `{"error","kind","exit"}`; `exec`
+output keeps the last 20,000 characters per stream (`max_output_chars`).
+
+## Agent skills
+
+[skills/](skills/) holds Agent Skills (`SKILL.md` folders) for Claude Code and similar agents: a router skill
+(`allbox`: when to use a sandbox, which provider, commands, safety rules) and one per provider (setup, limits,
+prices with a date, gotchas).
+
+```sh
+allbox skills install                   # into ~/.claude/skills
+allbox skills install --dir PATH        # any agent's skills dir; --force replaces existing copies
+```
+
 ## Config (optional)
 
 `~/.config/allbox/config.toml`:
