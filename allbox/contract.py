@@ -96,14 +96,22 @@ _HOST = re.compile(r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9
 
 
 class ProviderError(Exception):
-    """An op failed. kind is one of ERROR_KINDS."""
+    """An op failed. kind is one of ERROR_KINDS.
 
-    def __init__(self, message: str, kind: str = "other"):
+    box_id: set by a create that made a box but could not finish or clean it up (an orphan the host
+    keeps in its ledger and deletes later).
+    """
+
+    def __init__(self, message: str, kind: str = "other", box_id: str | None = None):
         super().__init__(message)
         self.kind = kind if kind in ERROR_KINDS else "other"
+        self.box_id = str(box_id) if box_id else None
 
     def to_json(self) -> dict:
-        return {"error": str(self), "kind": self.kind}
+        out = {"error": str(self), "kind": self.kind}
+        if self.box_id:
+            out["box_id"] = self.box_id
+        return out
 
 
 @dataclass

@@ -105,9 +105,11 @@ class Cloud:
 class SshLog:
     def __init__(self):
         self.calls = []
+        self.stdins = []
 
-    def __call__(self, argv, timeout, on_output=None, stdin=None):
+    def __call__(self, argv, timeout, on_output=None, stdin=None, stdout_file=None):
         self.calls.append(argv)
+        self.stdins.append(stdin)
         remote = argv[-1]
         if "exit 7" in remote:
             return 7, b"", b"boom"
@@ -205,7 +207,8 @@ def test_exec_repoints_rule_when_ip_moves(prov, monkeypatch):
     assert rule["source_address"] == "192.0.2.44/32"
     assert len(prov.http.find("PATCH", "/firewall_rules/")) == 1
     remote = prov.sshlog.calls[-1][-1]
-    assert remote.startswith("timeout -k 10 30 bash -lc ") and "export A=" in remote and "b c" in remote
+    assert remote.startswith("timeout -k 10 30 bash -lc ") and "b c" not in remote  # env never in argv
+    assert prov.sshlog.stdins[-1] == b"export A='b c'\n"
     assert prov.call("exec", {"id": a["id"], "cmd": "exit 7"})["exit"] == 7
 
 

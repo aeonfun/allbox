@@ -227,9 +227,15 @@ def ssh_opts(key: Path, known_hosts: Path) -> list[str]:
 
 
 def run_stream(
-    argv: list[str], timeout: float | None, on_output: OutputFn | None = None, stdin: bytes | None = None
+    argv: list[str],
+    timeout: float | None,
+    on_output: OutputFn | None = None,
+    stdin: bytes | None = None,
+    stdout_file: str | None = None,
 ) -> tuple[int, bytes, bytes]:
-    """Run argv, stream stdout/stderr to on_output, keep the last CAP bytes of each. Timeout = exit 124."""
+    """Run argv, stream stdout/stderr to on_output, keep the last CAP bytes of each. Timeout = exit 124.
+
+    stdout_file: write stdout there in full (no cap, nothing kept in memory, not streamed); for get."""
     p = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -240,6 +246,11 @@ def run_stream(
     bufs = {"stdout": bytearray(), "stderr": bytearray()}
 
     def pump(stream, name):
+        if name == "stdout" and stdout_file:
+            with open(stdout_file, "wb") as f:
+                for chunk in iter(lambda: stream.read1(65536), b""):
+                    f.write(chunk)
+            return
         for chunk in iter(lambda: stream.read1(65536), b""):
             bufs[name] += chunk
             if len(bufs[name]) > 2 * CAP:
@@ -274,7 +285,7 @@ def run_stream(
         code = 124
         bufs["stderr"] += f"\n[timed out after {timeout:g}s]".encode()
     for t in ts:
-        t.join(timeout=5)
+        t.join(timeout=None if stdout_file else 5)  # a file being written must be complete
     return code, bytes(bufs["stdout"]), bytes(bufs["stderr"])
 
 
@@ -289,8 +300,15 @@ class Ssh:
         return ["ssh", *ssh_opts(self.key, self.known_hosts), f"{self.user}@{self.host}", remote]
 
     def run(
-        self, remote: str, timeout: float | None, on_output: OutputFn | None = None, stdin: bytes | None = None
+        self,
+        remote: str,
+        timeout: float | None,
+        on_output: OutputFn | None = None,
+        stdin: bytes | None = None,
+        stdout_file: str | None = None,
     ) -> tuple[int, bytes, bytes]:
+        if stdout_file:
+            return self.runner(self.argv(remote), timeout, on_output, stdin, stdout_file=stdout_file)
         return self.runner(self.argv(remote), timeout, on_output, stdin)
 
     def check(self, remote: str, timeout: float = 300, stdin: bytes | None = None, kind: str = "other") -> bytes:
@@ -303,11 +321,16 @@ class Ssh:
         return out
 
     def exec(self, req: dict, on_output: OutputFn | None = None, sudo: bool = False) -> dict:
-        """The exec op over ssh: `timeout -k 10 N bash -lc CMD`, so a command past timeout_s exits 124."""
+        """The exec op over ssh: `timeout -k 10 N bash -lc CMD`, so a command past timeout_s exits 124.
+
+        env goes over ssh's stdin as export lines (never in the remote command line or the guest's argv)."""
         t = int(req.get("timeout_s") or 600)
-        line = shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", req.get("env"))
+        env = env_lines(req.get("env"))
+        line = shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", None)
+        if env:
+            line = ENV_FROM_STDIN + line
         remote = f"timeout -k 10 {t} bash -lc {shlex.quote(line)}"
-        code, out, err = self.run(remote, t + 60, on_output)
+        code, out, err = self.run(remote, t + 60, on_output, env.encode() if env else None)
         e = err.decode("utf-8", "replace")
         if code == 255 and SSH_FAIL.search(e):
             raise ProviderError(keys.scrub(f"ssh to {self.host} failed: {e.strip()[-300:]}"), "outage")
@@ -324,15 +347,21 @@ class Ssh:
         return {}
 
     def get(self, req: dict) -> dict:
+        """The tar.gz comes back on stdout into a local temp file (any size; never through the capped buffer)."""
         tgz = f"/tmp/.{NAME}-{os.urandom(6).hex()}.tgz"
         remote = str(req["remote"])
-        cmd = f"{pack_remote_cmd(remote, tgz)} >&2 && cat {tgz} && rm -f {tgz}"
-        code, out, err = self.run("bash -c " + shlex.quote(cmd), 1800)
-        if code:
-            e = err.decode("utf-8", "replace").strip()[-300:]
-            kind = "transfer" if code in (124, 255) else "gone"
-            raise ProviderError(keys.scrub(f"get {remote}: no such path or copy failed: {e}"), kind)
-        unpack_local(out, str(req["local"]), err.strip().endswith(b"DIR"), os.path.basename(remote.rstrip("/")))
+        cmd = f"{missing_check(remote)}; {{ {pack_remote_cmd(remote, tgz)}; }} >&2 && cat {tgz}; rc=$?; rm -f {tgz}; exit $rc"
+        with tempfile.TemporaryDirectory(prefix=f".{NAME}-get-") as tmp:
+            dl = os.path.join(tmp, "get.tgz")
+            code, _, err = self.run("bash -c " + shlex.quote(cmd), 1800, stdout_file=dl)
+            if code:
+                e = err.decode("utf-8", "replace").strip()[-300:]
+                if code == MISSING:
+                    raise ProviderError(f"get {remote}: no such path in the box", "bad_request")
+                kind = "transfer" if code in (124, 255) else "other"
+                raise ProviderError(keys.scrub(f"get {remote}: copy failed (exit {code}): {e}"), kind)
+            is_dir = err.strip().endswith(b"DIR")
+            unpack_local(dl, str(req["local"]), is_dir, os.path.basename(remote.rstrip("/")))
         return {}
 
 
@@ -357,6 +386,29 @@ def wait_ssh(s: Ssh, deadline: float, ready_cmd: str, alive=None, sleep=time.sle
 
 
 # ------------------------------------------------------------------ shell + tar
+
+
+MISSING = 44  # exit code of missing_check: the path to get does not exist
+
+
+def missing_check(remote: str) -> str:
+    """Shell that exits MISSING when remote does not exist, so get can tell bad_request from a failed copy."""
+    return f"test -e {shlex.quote(remote.rstrip('/') or '/')} || exit {MISSING}"
+
+
+# Prefix for a shell line whose env arrives on stdin as `export K='v'` lines (env_lines): the values never
+# appear in a command line, a provider request's command field or the guest's process list.
+ENV_FROM_STDIN = 'eval "$(cat)"; exec </dev/null; '
+
+
+def env_lines(env: dict | None) -> str:
+    """env as `export K='v'` lines for ENV_FROM_STDIN; names checked."""
+    out = ""
+    for k, v in (env or {}).items():
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(k)):
+            raise ProviderError(f"bad env name {k!r}", "bad_request")
+        out += f"export {k}={shlex.quote(str(v))}\n"
+    return out
 
 
 def shell_cmd(cmd: str, cwd: str | None, env: dict | None) -> str:
@@ -416,9 +468,11 @@ def pack_remote_cmd(remote: str, tgz: str) -> str:
     )
 
 
-def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
+def unpack_local(data: bytes | str | Path, local: str, is_dir: bool, name: str) -> None:
+    """Unpack a tar.gz (bytes, or a path to the file) to local: a directory merges in, a file lands at local."""
     dst = Path(local)
-    with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+    src = {"fileobj": io.BytesIO(data)} if isinstance(data, bytes) else {"name": str(data)}
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(mode="r:gz", **src) as t:
         try:
             t.extractall(tmp, filter="data")
         except TypeError:  # Python < 3.10.12 has no filter
@@ -431,7 +485,7 @@ def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
             _merge(Path(tmp), dst)
         else:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(Path(tmp) / name, dst)
+            shutil.move(str(Path(tmp) / name), str(dst))  # move, not rename: tmp may be another disk
 
 
 def _merge(src: Path, dst: Path) -> None:
@@ -439,7 +493,11 @@ def _merge(src: Path, dst: Path) -> None:
         if c.is_dir() and (dst / c.name).is_dir():
             _merge(c, dst / c.name)
         else:
-            os.replace(c, dst / c.name)
+            if (dst / c.name).is_dir() and not c.is_dir():
+                shutil.rmtree(dst / c.name)
+            elif (dst / c.name).exists() and c.is_dir():
+                (dst / c.name).unlink()
+            shutil.move(str(c), str(dst / c.name))
 
 
 def as_provider_error(e: BaseException, op: str = "") -> ProviderError:
