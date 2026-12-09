@@ -294,7 +294,7 @@ def test_put_get_round_trip(fake, tmp_path):
         t.add(str(src), arcname="a.txt")
 
     def pack(c):
-        if c.startswith("set -e; test -e"):
+        if "tar -czf" in c:
             fake.files[c.split("tar -czf ")[1].split()[0]] = buf.getvalue()
             return 0, "FILE\n", ""
         return 0, "", ""
@@ -307,10 +307,29 @@ def test_put_get_round_trip(fake, tmp_path):
 
 def test_get_missing_path_is_bad_request(fake, tmp_path):
     sid = fake.add(ours())
-    fake.run_answer = lambda c: (3, "", "")
+    seen = []
+    fake.run_answer = lambda c: (seen.append(c), (3, "", ""))[1]
     with pytest.raises(ProviderError) as e:
         prov().call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "x")})
     assert e.value.kind == "bad_request"
+    # live: a login bash on Depot exits 1 for `set -e; test -e X || exit 3`, so the check runs before set -e
+    assert seen[0].startswith("test -e /nope || exit 3; set -e;")
+
+
+def test_list_all_drops_a_just_killed_box_the_list_still_shows(fake):
+    """Live smoke: `ls --all` right after rm still showed the box (ListSandboxes lags a kill)."""
+    sid = fake.add(ours())
+    fake.add("foreign-box")
+    fake.boxes[sid]["status"] = "SANDBOX_STATUS_CANCELLED"
+    orig = fake.h_ListSandboxes
+    fake.h_ListSandboxes = lambda b: json.dumps(
+        {"sandboxes": [{**s, "status": "SANDBOX_STATUS_RUNNING"} for s in fake.boxes.values()]}
+    ).encode()
+    try:
+        ids = [b["id"] for b in prov().call("list", {})["boxes"]]
+    finally:
+        fake.h_ListSandboxes = orig
+    assert sid not in ids and len(ids) == 1
 
 
 def test_create_lost_answer_waits_for_lagging_list(fake):

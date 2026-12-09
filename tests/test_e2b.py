@@ -262,6 +262,9 @@ def test_put_get_roundtrip(fake, tmp_path):
     with pytest.raises(ProviderError) as e:
         p.call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "x")})
     assert e.value.kind == "bad_request"
+    # live: a login bash on E2B exits 1 for `set -e; test -e X || exit 3`, so the check runs before set -e
+    tar = [c[1] for c in state["calls"] if c[0] == "run" and "/nope" in c[1]][-1]
+    assert tar.startswith("test -e /nope || exit 3; set -e;")
 
 
 def test_list_filters_labels_and_destroy_gone_ok(fake):
@@ -393,3 +396,30 @@ def test_real_sdk_call_shapes(fake):
     inspect.signature(e2b.Sandbox.set_timeout).bind(None, 300, api_key="k")
     inspect.signature(Filesystem.read).bind(None, "/x", format="bytes", user="user")
     assert "end_at" in inspect.signature(e2b.SandboxInfo).parameters
+
+
+def test_destroy_waits_until_the_list_drops_the_box(fake, monkeypatch):
+    """Live smoke: `ls --all` right after `rm` still listed the killed box (E2B's list lags a kill)."""
+    sdk, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 0.5, "labels": {"allbox": "1", "allbox-ref": "r1"}})["id"]
+    md = dict(state["boxes"][sid]["metadata"])
+    lag = {"n": 2}
+    real_list = sdk.Sandbox.list.__func__
+
+    def lagging(cls, query=None, **kw):
+        if sid not in state["boxes"] and lag["n"] > 0:  # killed, still listed twice
+            lag["n"] -= 1
+            state["boxes"][sid] = {"metadata": md, "state": "running"}
+            try:
+                return real_list(cls, query, **kw)
+            finally:
+                state["boxes"].pop(sid)
+        return real_list(cls, query, **kw)
+
+    monkeypatch.setattr(sdk.Sandbox, "list", classmethod(lagging))
+    sleeps = []
+    monkeypatch.setattr(type(p), "sleep", staticmethod(sleeps.append))
+    assert p.call("destroy", {"id": sid}) == {}
+    assert lag["n"] == 0 and sleeps == [1, 1]
+    assert p.call("destroy", {"id": sid}) == {}  # gone: success, no wait

@@ -466,7 +466,7 @@ class DepotProvider(Provider):
             io.write_file(data, str(req["local"]))
             return {}
         tgz = io.tmp_name()
-        code, out, err = self.run(sid, io.pack_remote_cmd(remote, tgz), 600)
+        code, out, err = self.run(sid, _safe.pack_cmd(io.pack_remote_cmd, remote, tgz), 600)
         if code == 3:
             raise ProviderError(f"no such path in the box: {remote}", "bad_request")
         if code:
@@ -510,7 +510,7 @@ class DepotProvider(Provider):
                 labels = {**{str(k): str(v) for k, v in user.items()}, **labels}
             if want and (labels is None or not io.matches(labels, want)):
                 continue
-            if want:  # ListSandboxes lags a kill by seconds; GetSandbox is the truth
+            if labels is not None:  # ours or another allbox's: ListSandboxes lags a kill, GetSandbox is the truth
                 try:
                     self.get_box(s["sandboxId"], ours=False)
                 except ProviderError as e:

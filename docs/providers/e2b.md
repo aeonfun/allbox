@@ -10,7 +10,7 @@ Firecracker microVMs from E2B. Install: `pip install 'allbox[e2b]'` (SDK `e2b` 2
 | exec | `commands.run` as `options.user` (default `user`), streamed; timeout = exit 124 |
 | put / get | one tar.gz through the envd file API, unpacked by one shell command; `get` with `file: true` reads one file with no tar |
 | list | `Sandbox.list(SandboxQuery(metadata=...))`, filtered again locally |
-| destroy | `Sandbox.kill` (already gone = success) |
+| destroy | `Sandbox.kill` (already gone = success), then waits up to `destroy_wait_s` until the listing drops the box (E2B's list lags a kill by seconds) |
 | extend | `Sandbox.set_timeout(id, life_s)` |
 | pause / resume | `Sandbox.pause` / `Sandbox.connect` |
 | snapshot / drop_snapshot | `create_snapshot` (box runs on) / `Sandbox.delete_snapshot`; create with `from` starts from one |
@@ -31,6 +31,7 @@ Network: `none` = `allow_internet_access=False`; `package` = `network.allow_out`
 | `paused_retention_s` | `86400` | how long E2B keeps a paused box before deleting it (min 1 h) |
 | `api_url` | SDK default | API override |
 | `package_hosts` | built-in list | replaces the `package` allow list |
+| `destroy_wait_s` | `20` | how long destroy waits for the listing to drop a killed box |
 
 ## Gotchas
 

@@ -56,6 +56,13 @@ def env_dir_of(out: str) -> str:
     raise ProviderError("could not make the env dir in the box", "other")
 
 
+def pack_cmd(pack_remote_cmd: Callable[[str, str], str], remote: str, tgz: str) -> str:
+    """The get tar command with the missing path check (exit 3) first, before its `set -e`: in a login bash on
+    e2b and depot boxes, `set -e; test -e X || exit 3` exits 1, not 3, so a missing path read as a tar failure."""
+    q = shlex.quote(remote.rstrip("/") or "/")
+    return f"test -e {q} || exit 3; " + pack_remote_cmd(remote, tgz)
+
+
 def orphan(err: BaseException, box_id: str, cleanup_err: BaseException, scrub: Callable[[str], str] = str):
     """The create error when cleaning up the half made box failed too: kind of the first error, box_id set."""
     kind = err.kind if isinstance(err, ProviderError) else "other"

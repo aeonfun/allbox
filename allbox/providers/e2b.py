@@ -27,6 +27,7 @@ import json
 import os
 import socket
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -83,6 +84,7 @@ class E2BProvider(Provider):
         # e2b.dev/pricing, checked 2026-12-09: $0.000014/vCPU-s, $0.0000045/GiB-s, disk free (10 or 20 GiB by plan)
         price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
     )
+    sleep = staticmethod(time.sleep)  # tests swap it
 
     def capabilities(self) -> Capabilities:
         return self.CAPS
@@ -265,7 +267,7 @@ class E2BProvider(Provider):
             io.write_file(bytes(data), str(req["local"]))
             return {}
         tgz = io.tmp_name()
-        code, out, err = self.run(sb, io.pack_remote_cmd(str(req["remote"]), tgz), 600)
+        code, out, err = self.run(sb, _safe.pack_cmd(io.pack_remote_cmd, str(req["remote"]), tgz), 600)
         if code == 3:
             raise ProviderError(f"no such path in the box: {req['remote']}", "bad_request")
         if code:
@@ -277,7 +279,28 @@ class E2BProvider(Provider):
         return {}
 
     def op_destroy(self, req: dict) -> dict:
-        _sdk().Sandbox.kill(str(req["id"]), **self.kw())  # False when already gone: success either way
+        """Kill, then wait (options.destroy_wait_s, default 20 s) until the listing drops the box: E2B's list
+        lags a kill by seconds, so an `ls` right after `rm` would still show it (seen in a live smoke)."""
+        e2b, sid = _sdk(), str(req["id"])
+        try:
+            md = dict(getattr(self.info(sid), "metadata", None) or {})
+        except ProviderError as e:
+            if e.kind == "gone":
+                return {}
+            raise
+        e2b.Sandbox.kill(sid, **self.kw())  # False when already gone: success either way
+        end = time.monotonic() + float(self.config.get("destroy_wait_s", 20))
+        while time.monotonic() < end:
+            try:
+                q = e2b.SandboxQuery(metadata=md or None, state=[e2b.SandboxState.RUNNING, e2b.SandboxState.PAUSED])
+                pager, seen = e2b.Sandbox.list(query=q, **self.kw()), False
+                while pager.has_next and not seen:
+                    seen = any(i.sandbox_id == sid for i in pager.next_items())
+            except Exception:  # noqa: BLE001 - the kill went through; the wait is best effort
+                return {}
+            if not seen:
+                return {}
+            self.sleep(1)
         return {}
 
     def _find_ref(self, ref: str | None) -> str | None:
