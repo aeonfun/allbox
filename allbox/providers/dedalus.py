@@ -145,8 +145,9 @@ class DedalusProvider(Provider):
 
     def _record(self, ev: dict) -> None:
         p = self._record_path()
-        with open(p, "a", encoding="utf-8") as f:
-            os.chmod(p, 0o600)
+        fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)  # never readable by others, not even briefly
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             f.write(json.dumps(ev, sort_keys=True) + "\n")
             f.flush()
@@ -340,20 +341,30 @@ class DedalusProvider(Provider):
             body["image_id"] = image
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         idem = f"{LABEL}-create-" + secrets.token_hex(12)
-        m = self.api("POST", "/v1/machines", body, idem)
+        # Sent again under the same Idempotency-Key, over a longer window than other calls: a machine made
+        # while answers were lost is then learned (the key replays it) instead of billing with no record.
+        waits = self.config.get("create_waits_s") or (2, 5, 15, 30, 60)
+        try:
+            m = R.retry(lambda: self._once("POST", "/v1/machines", body, idem, 120), waits, self.sleep) or {}
+        except ProviderError as e:
+            if e.kind not in ("outage", "rate"):
+                raise
+            raise ProviderError(
+                f"{e}; a machine may have been made all the same: Idempotency-Key {idem}, check "
+                "`allbox ls --all -p dedalus` and the Dedalus console",
+                e.kind,
+            ) from None
         mid = str(m.get("machine_id") or "")
         if not mid:
-            raise ProviderError("dedalus create: answer has no machine_id", "outage")
+            raise ProviderError(f"dedalus create: answer has no machine_id (Idempotency-Key {idem})", "outage")
         self._record({"id": mid, "labels": labels, "name": req.get("name", ""), "asked": _stamp()})
         try:
             m = self.wait_ready(mid, self.clock() + float(self.config.get("ready_wait_s") or 180))
             marker = json.dumps({"created-by": LABEL, "ref": labels.get(f"{LABEL}-ref", "")})
             self.sh(mid, f"mkdir -p {os.path.dirname(MARKER)} && cat > {MARKER}", marker)
-        except BaseException:
-            try:
-                self._delete(mid)
-            except Exception:  # noqa: BLE001 - the ledger row stays for `allbox reap`
-                pass
+        except BaseException as e:
+            # retried; if the machine still is not deleted, the error carries its id so the ledger keeps it
+            R.cleanup_failed_create(lambda: self._delete(mid), mid, e, sleep=self.sleep)
             raise
         created = str(m.get("created_at") or "")
         if created:
@@ -367,15 +378,16 @@ class DedalusProvider(Provider):
         t = int(req.get("timeout_s") or 600)
         xid = secrets.token_hex(8)
         f = f"{SPOOL}/{xid}"
-        cmd = R.shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", req.get("env"))
+        cmd = R.shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", None)
+        env = R.env_lines(req.get("env"))  # on the execution's stdin, never in its command
         line = (
-            f"mkdir -p {SPOOL} || exit 1; "
+            (R.ENV_FROM_STDIN if env else "") + f"mkdir -p {SPOOL} || exit 1; "
             f"timeout -k 10 {max(1, t)} /bin/bash -c {shlex.quote(cmd)} </dev/null >{f}.out 2>{f}.err; rc=$?; "
             f"o=$(stat -c %s {f}.out); e=$(stat -c %s {f}.err); "
             f'if [ "$o" -le {INLINE_MAX} ] && [ "$e" -le {INLINE_MAX} ]; then cat {f}.out; cat {f}.err >&2; '
             f'rm -f {f}.out {f}.err; else echo "{LABEL}-spool {xid}"; fi; exit $rc'
         )
-        code, out, err = self.run(mid, ["/bin/bash", "-c", line], timeout_s=t + 30)
+        code, out, err = self.run(mid, ["/bin/bash", "-c", line], env or None, timeout_s=t + 30)
         if out.startswith(f"{LABEL}-spool {xid}"):
             out = self.read_remote(mid, f + ".out", CAP).decode("utf-8", "replace")
             err = self.read_remote(mid, f + ".err", CAP).decode("utf-8", "replace")
@@ -399,9 +411,16 @@ class DedalusProvider(Provider):
         data, is_dir = R.pack(str(req["local"]), req.get("skip"))
         self.wake(mid)
         tgz = f"{SPOOL}/put-{secrets.token_hex(6)}.tgz"
-        self.write_remote(mid, data, tgz)
         name = os.path.basename(str(req["local"]).rstrip("/"))
-        self.sh(mid, R.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name), kind="transfer")
+        try:
+            self.write_remote(mid, data, tgz)
+            self.sh(mid, R.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name), kind="transfer")
+        except BaseException:  # a failed copy must not leave the archive on the persistent disk
+            try:
+                self.sh(mid, f"rm -rf {shlex.quote(tgz)} {shlex.quote(tgz + '.parts')}")
+            except ProviderError:
+                pass
+            raise
         return {}
 
     def op_get(self, req: dict) -> dict:
@@ -409,15 +428,21 @@ class DedalusProvider(Provider):
         self.wake(mid)
         remote = str(req["remote"])
         tgz = f"{SPOOL}/get-{secrets.token_hex(6)}.tgz"
+        code, out, err = self.run(
+            mid,
+            ["/bin/bash", "-c", f"{R.missing_check(remote)}; mkdir -p {SPOOL} && " + R.pack_remote_cmd(remote, tgz)],
+        )
+        if code == R.MISSING:
+            raise ProviderError(f"get {remote}: no such path in the box", "bad_request")
+        if code:
+            raise ProviderError(f"get {remote}: packing failed (exit {code}): {err.strip()[-300:]}", "other")
         try:
-            out = self.sh(mid, f"mkdir -p {SPOOL} && " + R.pack_remote_cmd(remote, tgz))
-        except ProviderError as e:
-            raise ProviderError(f"no such path in the box: {remote} ({e})", "gone") from None
-        data = self.read_remote(mid, tgz)
-        try:
-            self.sh(mid, f"rm -f {tgz}")
-        except ProviderError:
-            pass
+            data = self.read_remote(mid, tgz)
+        finally:
+            try:
+                self.sh(mid, f"rm -f {tgz}")
+            except ProviderError:
+                pass
         R.unpack_local(data, str(req["local"]), out.strip().endswith("DIR"), os.path.basename(remote.rstrip("/")))
         return {}
 
