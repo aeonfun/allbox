@@ -58,8 +58,13 @@ Plug-in process env:
 | `ALLBOX_SECRET` | the provider key (never on argv; empty for `auth = cli/none`) |
 | `ALLBOX_CONFIG_JSON` | the provider's `options` table from config, as JSON |
 
+Nothing else of the host env gets in but a short allow list (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TZ`, `TMPDIR`,
+`USER`, `LOGNAME`, `SHELL`) and the names listed in config `providers.<name>.env` (e.g. a cloud CLI's config dir).
+So a plug-in only ever sees its own key: never another provider's key, nor the host's config path.
+
 Failure: exit non-zero and print `{"error": "text", "kind": "KIND"}` on stdout (or as the last stderr line).
-The host scrubs the text again before showing it.
+The host scrubs the text again before showing it. A `create` that made a box but could not finish or clean it up
+adds `"box_id": "ID"`: the host keeps that box in its ledger (an orphan row) and deletes it on the next reap.
 
 Streaming: an `exec` request carries `"stream": true` when the host wants live output. The plug-in may then
 print event lines `{"stream": "stdout"|"stderr", "data": "..."}` before its final response line. A plug-in
@@ -148,8 +153,8 @@ Built-in table (defaults; plan limits vary, lower them in config):
 | provider | network enforced | arch | max vCPU / GiB / disk | max life | labels | notes |
 |---|---|---|---|---|---|---|
 | e2b | none, package, open | x64 | 8 / 8 / 20 | 24 h | yes | snapshots, pause, public URL |
-| daytona | none, package, open | x64 | 4 / 8 / 10 (org tier) | 24 h | yes | Docker, GPU, any image, set_network |
-| depot | open | x64, arm64 | 64 / 256 / 500 | 24 h | no | Docker, snapshots, per vCPU billing |
+| daytona | none, package, open | x64 | 32 / 32 / plan (current platform); 4 / 8 / 10 (older platform) | 24 h | yes | current platform by default (`options.platform = "v1"` or an older `api_url` picks the older one, which adds pause and snapshots); Docker, GPU, any image, set_network |
+| depot | open | x64, arm64 | 64 / 256 / 500 | 24 h | yes (in the box name) | Docker, snapshots, per vCPU billing; labels ride in the name `<name>--<owner>--<ref>` |
 | luxor | none, open (+package with allow lists) | x64 | 32 / 128 / 100 | 24 h | yes | memory pause, snapshots |
 | nirvana | open | x64 | 32 / 128 / 512 | none | yes (tags) | SSH, own IP; reaper ends boxes |
 | dedalus | open | x64 | 16 / 64 / 20 | none | no | persistent disk, sleep/wake |
@@ -177,21 +182,30 @@ Users can add their own labels (`--label k=v`); keys `allbox` and `allbox-*` are
   the ledger: a box not created by this install (not in the ledger, or in it under another owner id) is
   refused with exit 2. A pending row (create never finished) is refused until `ls` resolves it.
 - `rm`, `extend` and the reaper also check the **live** labels (`list` filtered on `allbox-ref`): a box whose
-  labels no longer match is refused, never deleted. A box missing from the provider is marked deleted, no
-  destroy is sent.
+  labels no longer match is refused, never deleted. A box missing from the provider's list still gets a
+  `destroy` (a list may skip stopped boxes or paginate; destroy of a gone box is success), then its row is closed.
+- `rm` acts on each box in turn: one failure (refused or a provider error) is reported in `errors` and the
+  rest still go (exit 1, or 2 when every failure was a refusal).
 - `rm A B C` resolves every target first: one foreign target refuses the whole list before anything is touched.
 - `rm --mine` deletes only live ledger rows of this owner.
 - `ls --all` shows other boxes the key can see, marked `mine: false, read_only: true`. Nothing acts on them.
 
 ### TTL and the reaper
 
-- Every create has a TTL (`--ttl MIN`, default 60). `--ttl 0` means no end and needs `--keep`; it is refused
-  on a provider with a `max_life_s`. A TTL over `max_life_s` is refused.
+- Every create has a TTL (`--ttl MIN`, default 60). `--keep` means no end (it implies `--ttl 0`; `--keep` with a
+  nonzero `--ttl` is refused, and `--ttl 0` alone needs `--keep`); it is refused on a provider with a
+  `max_life_s`. A TTL over `max_life_s` is refused.
 - The TTL is sent as `life_s`, so a provider with `native_ttl` ends the box itself.
 - For other providers, create spawns a **detached reaper** (`python -m allbox.reaper KEY`, new session,
-  so it outlives the CLI). The key goes over its stdin, never argv, env or a file. It sleeps until `expires`,
-  then deletes the box through the same guarded path as `allbox reap`. It quits early when the row is deleted,
-  the TTL is dropped, or a newer reaper took over (`extend` writes a new `reaper_pid`). Log: `STATE/reaper.log`.
+  so it outlives the CLI, started in the state dir so nothing in the caller's folder is imported). The key and a
+  fresh **reaper token** go over its stdin, never argv, env or a file; the token is written to the row before
+  the process starts. It sleeps until `expires`, then deletes the box through the same guarded path as
+  `allbox reap`. It quits early when the row is deleted, the TTL is dropped, or the row's `reaper_token` is not
+  its own (`extend` started a newer one). Log: `STATE/reaper.log`.
+- A failed delete (provider down, rate limit, offline) is retried with backoff (1, 2, 5, 10, then every 15 min)
+  until the box is gone or config `reaper_deadline_h` (default 24) past the TTL. Each failure is written to the
+  row (`reap_error`, `reap_failed_at`), so `allbox ls` shows the box as `EXPIRED, DELETE FAILED` with a hint.
+  A refusal is never retried.
 - Backstop when the machine slept or rebooted: `allbox ls` flags expired boxes (`expired: true`, a hint line)
   and `allbox reap` deletes every own expired box (live labels checked). Never a foreign one.
 - `extend BOX MIN` sets `expires = now + MIN` (cost-checked again; a provider max life counts from create).
@@ -204,7 +218,11 @@ Users can add their own labels (`--label k=v`); keys `allbox` and `allbox-*` are
 - Create refuses (exit 4) when `rate x TTL` (a kept box: `rate x 24 h`) is over the cap. The cap is
   `--max-usd`, else `ALLBOX_MAX_USD`, else config `max_usd`, else **$5**. Raising it is always explicit: the
   error says the exact `--max-usd` that would pass.
-- `extend` checks the new window the same way.
+- `extend` checks the new window the same way, and also the box's **total**: spend so far + the new window must
+  stay under `max_total_usd` (config; default 4 x the cap the box was created under), so repeated extends can
+  not keep a box alive forever under a per-window cap. A larger `--max-usd` on the CLI raises the total to 4 x it.
+- A provider that gives a bigger box than asked has the cap checked again at the real size; over it, the box
+  is deleted and the create fails with exit 4.
 - `allbox cost` shows per box run hours, spend so far (rate x run time) and the projection to its TTL.
 - `--dry-run` on create prints the plan, price and estimate and creates nothing.
 
@@ -229,13 +247,21 @@ Row fields:
 | `labels` | user labels |
 | `created`, `expires` | RFC 3339 UTC; `expires` null = kept |
 | `cpu`, `mem_gib`, `disk_gib`, `network` | the size given and the mode |
-| `rate_usd_h`, `max_usd` | list price per hour, the cap it was created under |
+| `rate_usd_h`, `max_usd`, `max_total_usd` | list price per hour, the per-window cap, the total cap across extends |
+| `url`, `ssh`, `host` | access hints from create, with tokens stripped (query strings, URL users, token ssh users) |
 | `pending` | true from before the create call until the id is written |
-| `reaper_pid` | the live reaper for this row |
+| `reaper_pid`, `reaper_token` | the live reaper for this row; only the reaper holding the token acts |
+| `reap_error`, `reap_failed_at` | the last failed delete of an expired box (`ls` flags it) |
+| `orphan` | a failed create left a box (`box_id` in the error): the row is live and expired, so reap deletes it |
+| `unknown` | a pending row no list can resolve (provider without labels): kept visible, never silently closed |
 | `deleted`, `note` | when and why it ended (`removed`, `TTL reached`, `gone`, `create failed: ...`) |
 
 The row is written **before** the provider create call, so a crash mid-create leaves a pending row with the
-ref: `ls`/`reap` find the box by its `allbox-ref` label (providers with labels) or give up after an hour.
+ref. A create error closes the row only when its kind proves no box was made (`auth`, `credit`, `quota`, `size`,
+`image`, `bad_request`, `unsupported`, `rate`); after `outage`, `transfer` or `other` it stays pending. `ls`/`reap`
+then find the box by its `allbox-ref` label; on a provider with labels whose list shows no such box for an hour
+the row is closed. On a provider without labels the row turns `unknown` after an hour, with a note naming the
+console and the box name: delete it there, then `allbox rm KEY --forget` drops the row.
 
 ## Keys
 
@@ -247,8 +273,9 @@ ref: `ls`/`reap` find the box by its `allbox-ref` label (providers with labels) 
   configured (no `pass`/`cmd` run).
 - Never printed: every resolved key is remembered in-process and `scrub()` replaces it with `<secret>` in every
   error, plug-in answer and reaper log line; common token shapes (Bearer headers, `api_key=...`, known key
-  prefixes) are masked too. Plug-ins get the key in env `ALLBOX_SECRET`, the reaper over stdin. The local
-  provider strips `*_API_KEY`, `*_TOKEN`, `*_SECRET` from a box's env.
+  prefixes) are masked too. Plug-ins get the key in env `ALLBOX_SECRET` (and no other provider's key), the
+  reaper over stdin. A local subprocess box gets only `PATH`, `LANG`, `LC_*`, `TERM`, `TZ`, `TMPDIR`, `SHELL`,
+  `USER`, `LOGNAME` from the host env (an allow list), its own `HOME`, and what the exec request sets.
 
 ## Routing
 
@@ -286,7 +313,7 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox exec BOX [--cwd --env K=V --timeout S] -- CMD...` | run, streaming stdout/stderr, exit with its code (`--json`: collect) |
 | `allbox put BOX LOCAL REMOTE [--skip PATH]` / `allbox get BOX REMOTE LOCAL` | copy in / out |
 | `allbox ls [--all] [-p NAME]` | own boxes, expired flagged; `--all` adds foreign ones read-only |
-| `allbox rm BOX... \| --mine [-p NAME] [--dry-run]` | delete own boxes only |
+| `allbox rm BOX... \| --mine [-p NAME] [--dry-run]` | delete own boxes only; `rm KEY --forget` drops an `unknown` pending row |
 | `allbox extend BOX MIN \| --keep [--max-usd]` | new TTL from now |
 | `allbox cost [BOX] [--all]` | spend so far and to TTL |
 | `allbox route ...` | pick a provider, with reasons for the rest |
@@ -300,7 +327,15 @@ Optional TOML at `$ALLBOX_CONFIG` or `~/.config/allbox/config.toml`:
 
 ```toml
 max_usd = 5.0
+max_total_usd = 20.0               # per box across extends (default 4 x its create cap)
 default_ttl_min = 60
+reaper_deadline_h = 24             # the reaper retries a failed delete this long past the TTL
+
+[mcp]
+root = "~/agent-files"             # MCP put/get local paths must sit under it
+allow_local = false                # let MCP create boxes on the local provider (no isolation)
+allow_cap_override = false         # let MCP raise the cost cap (with max_usd_reason)
+max_usd_limit = 50.0               # optional ceiling for such an override
 
 [providers.e2b]
 key = "env:E2B_API_KEY"            # env:, pass:, cmd:, file:
@@ -312,9 +347,24 @@ off = true
 
 [providers.myco]
 plugin = "/usr/local/bin/my-provider"   # an external plug-in under any name
+env = ["MYCO_CONFIG_DIR"]               # extra host env names this plug-in may see
 ```
 
 State dir: `$ALLBOX_STATE_DIR`, else `$XDG_STATE_HOME/allbox`, else `~/.local/state/allbox`.
+
+## MCP server
+
+`allbox mcp` serves the `Client` ops as MCP tools over stdio (extra `mcp`, SDK 1.7 or later). Same guards as
+the CLI, plus rules for an agent caller:
+
+- No `keep`, no `--all` delete: `ttl_min` is required and over 0, `extend` minutes over 0.
+- `put` / `get` local paths are relative to (or must resolve inside) one root folder: config `mcp.root`, default
+  `$XDG_DATA_HOME/allbox/work` (else `~/.local/share/allbox/work`, made 0700). Symlinks are resolved and a path
+  that leads out is refused (exit 2). `get` refuses an existing local path unless `overwrite=true`, and never
+  writes through a symlink inside the target.
+- `create` with `provider = "local"` (no isolation) is refused unless config `mcp.allow_local = true`.
+- A cost cap above the configured one needs config `mcp.allow_cap_override = true` **and** a written
+  `max_usd_reason` (stored on the row); `mcp.max_usd_limit` bounds it when set. A lower cap never needs either.
 
 ## Adding a provider
 

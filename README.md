@@ -8,15 +8,15 @@ Same commands on every provider, and the same safety rules:
 - **Owner ledger + owner label** on every box. Commands only act on boxes this install created; a foreign box
   is refused (exit 2), and a list with one foreign box is refused whole.
 - **TTL auto-delete** on every box (default 60 min), by the provider itself or a detached reaper, with
-  `allbox reap` as the backstop. No-end boxes need `--ttl 0 --keep`.
+  `allbox reap` as the backstop; a failed delete is retried and flagged in `allbox ls`. No-end boxes need `--keep`.
 - **Cost cap** per create: list price x TTL over the cap (default $5) is refused (exit 4) unless you raise it
-  with `--max-usd`.
+  with `--max-usd`; a total cap per box (default 4 x its create cap) bounds repeated `extend`.
 - **Network modes** `none | package | open`, only where the provider really enforces them.
 - **Keys never printed**: read from env vars (or `pass:` / `cmd:` sources), scrubbed from every error.
 - **Plug-ins in any language**: providers speak JSON over stdin/stdout; drop `allbox-provider-<name>` on PATH.
 
-Status: core, CLI and the `local` provider work; the cloud providers are being filled in
-(`allbox providers` shows which are built). See [docs/SPEC.md](docs/SPEC.md) and [FEATURES.json](FEATURES.json).
+Status: core, CLI, MCP server, agent skills and every built-in provider (e2b, daytona, depot, luxor, nirvana,
+dedalus, azure, blacksmith, local) work, each with offline tests; `allbox providers` lists them. See [docs/SPEC.md](docs/SPEC.md) and [FEATURES.json](FEATURES.json).
 
 ## Install
 
@@ -70,9 +70,11 @@ Other clients (JSON config):
 
 Tools: `providers`, `route`, `create`, `exec`, `put`, `get`, `ls`, `rm`, `extend`, `cost`, `reap`, `doctor`.
 They go through the same `Client` as the CLI, so the guards are the same: only boxes this install created,
-a TTL on every box (`create` requires `ttl_min > 0`; no-end boxes are CLI only), and the cost cap. The one
-override is a higher cap: `max_usd` above the configured cap needs a `max_usd_reason`, which is stored on the
-box's ledger row. Errors come back as tool errors with the CLI's JSON `{"error","kind","exit"}`; `exec`
+a TTL on every box (`create` requires `ttl_min > 0`; no-end boxes are CLI only), and the cost cap. On top:
+`put`/`get` local paths stay inside one folder (config `mcp.root`, default `~/.local/share/allbox/work`; `get`
+never overwrites unless `overwrite=true`), the `local` provider is refused unless config `mcp.allow_local = true`,
+and a cap above the configured one needs config `mcp.allow_cap_override = true` plus a `max_usd_reason`, stored
+on the box's ledger row. Errors come back as tool errors with the CLI's JSON `{"error","kind","exit"}`; `exec`
 output keeps the last 20,000 characters per stream (`max_output_chars`).
 
 ## Agent skills
