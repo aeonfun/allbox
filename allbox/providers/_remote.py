@@ -400,11 +400,9 @@ def pack(local: str, skip: list | None = None) -> tuple[bytes, bool]:
 def unpack_remote_cmd(tgz: str, remote: str, is_dir: bool, name: str) -> str:
     q, t = shlex.quote(remote), shlex.quote(tgz)
     if is_dir:
-        return f"mkdir -p {q} && tar -xzf {t} -C {q} && rm -f {t}"
+        return f"mkdir -p {q} && tar --no-same-owner -xzf {t} -C {q} && rm -f {t}"
     d = shlex.quote(os.path.dirname(remote) or "/")
-    return (
-        f'set -e; x=$(mktemp -d); tar -xzf {t} -C "$x"; mkdir -p {d}; mv "$x"/{shlex.quote(name)} {q}; rm -rf "$x" {t}'
-    )
+    return f'set -e; x=$(mktemp -d); tar --no-same-owner -xzf {t} -C "$x"; mkdir -p {d}; mv "$x"/{shlex.quote(name)} {q}; rm -rf "$x" {t}'
 
 
 def pack_remote_cmd(remote: str, tgz: str) -> str:
