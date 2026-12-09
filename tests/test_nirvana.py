@@ -1,0 +1,234 @@
+"""Offline tests for the nirvana provider: HTTP and ssh are faked."""
+
+from __future__ import annotations
+
+import itertools
+
+import pytest
+
+from allbox import keys
+from allbox.contract import ProviderError
+from allbox.providers import nirvana as N
+from tests.fakehttp import FakeHttp
+
+SECRET = "nirvana-secret-key-abcdefgh"
+
+
+class Cloud:
+    def __init__(self):
+        self.vms: dict[str, dict] = {}
+        self.vpcs: dict[str, dict] = {}
+        self.rules: dict[str, dict] = {}
+        self.ids = itertools.count(1)
+        self.fail_delete_vpc = 0
+
+    def op(self, rid, kind="vm"):
+        return 200, {"id": f"op-{next(self.ids)}", "status": "done", "resource_id": rid, "kind": kind}
+
+    def __call__(self, method, path, q, body):
+        p = path.removeprefix("/v1")
+        if p == "/projects":
+            return 200, {"items": [{"id": "proj-1", "name": "Default"}]}
+        if p == "/instance_types":
+            return 200, {
+                "items": [
+                    {"name": "n1-highcpu-2", "vcpu": 2, "memory_gb": 4, "available": True},
+                    {"name": "n1-standard-2", "vcpu": 2, "memory_gb": 8, "available": True},
+                    {"name": "n1-highcpu-64", "vcpu": 64, "memory_gb": 128, "available": False},
+                ]
+            }
+        if p == "/compute/vms/os_images":
+            return 200, {"items": [{"name": "ubuntu-noble-2026-01-01"}, {"name": "ubuntu-noble-2026-06-01"}]}
+        if p == "/networking/vpcs" and method == "GET":
+            return 200, {"items": list(self.vpcs.values())}
+        if p == "/networking/vpcs" and method == "POST":
+            vid = f"vpc-{next(self.ids)}"
+            self.vpcs[vid] = {
+                "id": vid,
+                "name": body["name"],
+                "tags": body["tags"],
+                "status": "ready",
+                "subnet": {"id": "sub-" + vid, "cidr": "10.0.0.0/24"},
+            }
+            return self.op(vid, "vpc")
+        if p.startswith("/networking/vpcs/"):
+            parts = p.split("/")
+            vpc = parts[3]
+            if len(parts) == 4 and method == "DELETE":
+                if self.fail_delete_vpc:
+                    self.fail_delete_vpc -= 1
+                    return 409, {"message": "in use"}
+                self.vpcs.pop(vpc, None)
+                return self.op(vpc, "vpc")
+            if len(parts) == 5 and method == "GET":
+                return 200, {"items": [r for r in self.rules.values() if r["vpc"] == vpc]}
+            if len(parts) == 5 and method == "POST":
+                rid = f"fw-{next(self.ids)}"
+                self.rules[rid] = {"id": rid, "vpc": vpc, **body, "status": "ready"}
+                return self.op(rid, "rule")
+            if len(parts) == 6 and method == "PATCH":
+                self.rules[parts[5]].update(body)
+                return self.op(parts[5], "rule")
+            if len(parts) == 6 and method == "DELETE":
+                self.rules.pop(parts[5], None)
+                return self.op(parts[5], "rule")
+        if p == "/compute/vms" and method == "GET":
+            return 200, {"items": list(self.vms.values()), "pagination": {}}
+        if p == "/compute/vms" and method == "POST":
+            vid = f"vm-{next(self.ids)}"
+            vpc = next(v for v in self.vpcs.values() if v["subnet"].get("id") == body["subnet_id"])
+            self.vms[vid] = {
+                "id": vid,
+                "name": body["name"],
+                "tags": body["tags"],
+                "status": "ready",
+                "public_ip": "203.0.113.9",
+                "private_ip": "10.0.0.5",
+                "vpc_id": vpc["id"],
+                "created_at": "2026-01-01T00:00:00Z",
+            }
+            return self.op(vid)
+        if p.startswith("/compute/vms/"):
+            vid = p.split("/")[3]
+            if vid not in self.vms:
+                return 404, {"type": "not_found", "message": "vm not found"}
+            if method == "GET":
+                return 200, self.vms[vid]
+            if method == "DELETE":
+                self.vms.pop(vid)
+                return self.op(vid)
+        if p.startswith("/operations/"):
+            return 200, {"id": p.split("/")[-1], "status": "done"}
+        return 404, {"message": f"no route {method} {path}"}
+
+
+class SshLog:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, timeout, on_output=None, stdin=None):
+        self.calls.append(argv)
+        remote = argv[-1]
+        if "exit 7" in remote:
+            return 7, b"", b"boom"
+        return 0, b"hi\n", b""
+
+
+@pytest.fixture
+def prov(monkeypatch):
+    cloud = Cloud()
+    http = FakeHttp(cloud)
+    ssh = SshLog()
+    monkeypatch.setattr(N.NirvanaProvider, "opener", staticmethod(http))
+    monkeypatch.setattr(N.NirvanaProvider, "ssh_runner", staticmethod(ssh))
+    monkeypatch.setattr(N.NirvanaProvider, "sleep", staticmethod(lambda s: None))
+    monkeypatch.setattr(N.R, "my_ip", lambda urls=None, opener=None: "198.51.100.7")
+    monkeypatch.setattr(N.R, "box_key", _fake_key)
+    p = N.NirvanaProvider(secret=keys.remember(SECRET))
+    p.cloud, p.http, p.sshlog = cloud, http, ssh
+    return p
+
+
+def _fake_key(provider, box):
+    from allbox.providers._remote import safe_name, state
+
+    d = state(provider) / "keys" / safe_name(box)
+    d.mkdir(parents=True, exist_ok=True)
+    k = d / "id_ed25519"
+    k.write_text("PRIVATE")
+    (d / "id_ed25519.pub").write_text("ssh-ed25519 AAAA test")
+    return k
+
+
+LABELS = {"allbox": "1", "allbox-owner": "0123456789abcdef", "allbox-ref": "fedcba9876543210", "team": "x y"}
+
+
+def test_tags_round_trip():
+    tags = N.label_tags(LABELS)
+    assert "al:allbox:1" in tags and any(t.startswith("alx:") for t in tags)  # "x y" has a space: hex form
+    assert N.labels_of(tags) == LABELS
+
+
+def test_create_request_shape_vpc_rule_and_list(prov):
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "disk_gib": 0, "network": "open", "labels": LABELS})
+    assert out["cpu"] == 2 and out["mem_gib"] == 4 and out["disk_gib"] == 64
+    post = prov.http.find("POST", "/compute/vms")[0]["body"]
+    assert post["instance_type"] == "n1-highcpu-2"  # cheapest type that fits
+    assert post["os_image_name"] == "ubuntu-noble-2026-06-01"
+    assert post["name"].startswith("allbox-") and "allbox" in post["tags"]
+    assert post["boot_volume"] == {"size": 64, "type": "abs"}
+    # key only in the header, never in a body or URL
+    for c in prov.http.calls:
+        assert SECRET not in c["url"] and SECRET not in str(c["body"])
+        assert c["headers"].get("Authorization") == "Bearer " + SECRET
+    vpc = next(iter(prov.cloud.vpcs.values()))
+    assert vpc["name"] == "allbox-vpc"
+    rule = next(iter(prov.cloud.rules.values()))
+    assert rule["source_address"] == "198.51.100.7/32" and rule["destination_address"] == "10.0.0.5/32"
+    assert rule["destination_ports"] == ["22"]
+    boxes = prov.call("list", {"labels": {"allbox-ref": "fedcba9876543210"}})["boxes"]
+    assert [b["id"] for b in boxes] == [out["id"]] and boxes[0]["labels"] == LABELS
+
+
+def test_vpc_reused_then_deleted_with_last_box(prov):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    b = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert len(prov.http.find("POST", "/networking/vpcs")) == 1 + 2  # one VPC create + two rule creates
+    assert len(prov.cloud.vpcs) == 1
+    prov.call("destroy", {"id": a["id"]})
+    assert len(prov.cloud.vpcs) == 1  # b still in it
+    prov.call("destroy", {"id": b["id"]})
+    assert prov.cloud.vpcs == {} and prov.cloud.rules == {}
+
+
+def test_other_vpc_and_foreign_vm_never_touched(prov):
+    prov.cloud.vpcs["other"] = {"id": "other", "name": "someone-vpc", "tags": [], "status": "ready", "subnet": {}}
+    prov.cloud.vms["vm-x"] = {"id": "vm-x", "name": "prod-db", "tags": [], "status": "ready", "vpc_id": "other"}
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    with pytest.raises(ProviderError):
+        prov.call("destroy", {"id": "vm-x"})
+    with pytest.raises(ProviderError):
+        prov.call("exec", {"id": "vm-x", "cmd": "true"})
+    prov.call("destroy", {"id": a["id"]})
+    assert "vm-x" in prov.cloud.vms and "other" in prov.cloud.vpcs
+    # foreign VM shows in list {} with no labels, so the core refuses it
+    boxes = prov.call("list", {})["boxes"]
+    assert boxes == [{"id": "vm-x", "labels": {}, "created": "", "state": "ready"}]
+
+
+def test_exec_repoints_rule_when_ip_moves(prov, monkeypatch):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov._ip = "192.0.2.44"
+    out = prov.call("exec", {"id": a["id"], "cmd": "echo hi", "cwd": "/work", "env": {"A": "b c"}, "timeout_s": 30})
+    assert out["exit"] == 0 and out["stdout"] == "hi\n"
+    rule = next(iter(prov.cloud.rules.values()))
+    assert rule["source_address"] == "192.0.2.44/32"
+    assert len(prov.http.find("PATCH", "/firewall_rules/")) == 1
+    remote = prov.sshlog.calls[-1][-1]
+    assert remote.startswith("timeout -k 10 30 bash -lc ") and "export A=" in remote and "b c" in remote
+    assert prov.call("exec", {"id": a["id"], "cmd": "exit 7"})["exit"] == 7
+
+
+def test_destroy_gone_is_success_and_errors_scrubbed(prov):
+    assert prov.call("destroy", {"id": "vm-missing"}) == {}
+
+    def bad(method, path, q, body):
+        return 401, {"message": f"bad key {SECRET}"}
+
+    prov.http.handler = bad
+    with pytest.raises(ProviderError) as ei:
+        prov.call("list", {})
+    assert ei.value.kind == "auth" and SECRET not in str(ei.value)
+
+
+def test_network_none_refused(prov):
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "network": "none", "labels": LABELS})
+    assert ei.value.kind == "unsupported"
+    assert prov.http.calls == []
+
+
+def test_no_key_is_auth():
+    with pytest.raises(ProviderError) as ei:
+        N.NirvanaProvider(secret="").call("list", {})
+    assert ei.value.kind == "auth"
