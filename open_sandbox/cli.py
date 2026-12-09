@@ -1,0 +1,373 @@
+"""The `osb` command line. Every command takes --json (one JSON object on stdout).
+
+Exit codes: 0 ok; 1 provider or other error; 2 refused by a guard (foreign box, TTL, bad label);
+4 refused by the cost cap; 64 usage error. `osb exec` exits with the command's own exit code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from . import CLI, NAME, __version__, keys
+from .contract import ProviderError
+from .core import Client
+from .guard import Refused
+from .router import Requirements
+
+
+class Usage(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):  # usage errors exit 64, so 2 stays "refused"
+        raise Usage(message)
+
+
+def kv(items: list[str] | None, what: str) -> dict:
+    out = {}
+    for it in items or []:
+        if "=" not in it:
+            raise Usage(f"{what} {it!r}: want K=V")
+        k, _, v = it.partition("=")
+        out[k] = v
+    return out
+
+
+def emit(args, obj, text: str | None = None) -> None:
+    if args.json:
+        sys.stdout.write(json.dumps(obj, indent=None, default=str) + "\n")
+    elif text is not None:
+        sys.stdout.write(text + ("\n" if text and not text.endswith("\n") else ""))
+
+
+def _table(rows: list[list[str]]) -> str:
+    if not rows:
+        return ""
+    w = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
+    return "\n".join("  ".join(str(c).ljust(w[i]) for i, c in enumerate(r)).rstrip() for r in rows)
+
+
+def build() -> Parser:
+    common = argparse.ArgumentParser(add_help=False)  # --json after the command too, never resetting one before it
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="one JSON object on stdout")
+    p = Parser(prog=CLI, description=f"{NAME}: one safe CLI for many sandbox providers")
+    p.add_argument("--json", action="store_true", help="one JSON object on stdout")
+    p.add_argument("--version", action="version", version=f"{NAME} {__version__}")
+    sub = p.add_subparsers(dest="cmd", parser_class=Parser)
+
+    def add(name, help_):
+        return sub.add_parser(name, help=help_, parents=[common])
+
+    def size(sp):
+        sp.add_argument("--cpu", type=float, default=1, help="vCPUs (default 1)")
+        sp.add_argument("--mem", type=float, default=1, metavar="GIB", help="RAM GiB (default 1)")
+        sp.add_argument("--disk", type=float, default=0, metavar="GIB", help="disk GiB (0 = provider default)")
+        sp.add_argument(
+            "--network",
+            choices=["none", "package", "open"],
+            default="open",
+            help="none | package (registries only) | open (default); refused where not enforced",
+        )
+        sp.add_argument("--arch", choices=["x64", "arm64"], default="")
+        sp.add_argument("--ttl", type=float, default=None, metavar="MIN", help="minutes until auto-delete (default 60)")
+        sp.add_argument("--max-usd", type=float, default=None, help="cost cap for TTL x list price (default 5)")
+
+    c = add("create", "create a box (labels it as yours, sets a TTL, checks the cost cap)")
+    c.add_argument("--provider", "-p", help="provider name (default: `osb route` pick)")
+    size(c)
+    c.add_argument("--image", default="", help="image or template (provider specific)")
+    c.add_argument("--keep", action="store_true", help="with --ttl 0: no auto-delete (bills until `osb rm`)")
+    c.add_argument("--name", default="")
+    c.add_argument("--label", action="append", default=[], metavar="K=V")
+    c.add_argument("--host", action="append", default=[], help="extra allowed host for --network package")
+    c.add_argument("--dry-run", action="store_true", help="print the plan and price, create nothing")
+
+    e = add("exec", "run a command in a box; streams output, exits with its code")
+    e.add_argument("target")
+    e.add_argument("command", nargs="*", help="command; put it after -- when it has options")
+    e.add_argument("--cwd", default="")
+    e.add_argument("--env", action="append", default=[], metavar="K=V")
+    e.add_argument("--timeout", type=float, default=600, help="seconds (default 600, 0 = none); exit 124 on timeout")
+
+    pu = add("put", "copy a local file or directory into a box")
+    pu.add_argument("target")
+    pu.add_argument("local")
+    pu.add_argument("remote")
+    pu.add_argument("--skip", action="append", default=[], help="path inside a directory put to leave out")
+
+    g = add("get", "copy a file or directory out of a box")
+    g.add_argument("target")
+    g.add_argument("remote")
+    g.add_argument("local")
+
+    ls = add("ls", "your boxes (expired ones flagged); --all also shows foreign boxes, read-only")
+    ls.add_argument("--all", action="store_true")
+    ls.add_argument("--provider", "-p")
+
+    r = add("rm", "delete your boxes (a foreign target refuses the whole list)")
+    r.add_argument("targets", nargs="*")
+    r.add_argument("--mine", action="store_true", help="every live box of yours")
+    r.add_argument("--provider", "-p", help="with --mine: only this provider")
+    r.add_argument("--dry-run", action="store_true")
+
+    x = add("extend", "new TTL from now (cost-checked again)")
+    x.add_argument("target")
+    x.add_argument("minutes", type=float, nargs="?", default=0)
+    x.add_argument("--keep", action="store_true", help="drop the TTL (providers with no life cap only)")
+    x.add_argument("--max-usd", type=float, default=None)
+
+    co = add("cost", "spend so far per box (list price x run time) and total")
+    co.add_argument("target", nargs="?")
+    co.add_argument("--all", action="store_true", help="include deleted boxes")
+
+    ro = add("route", "pick a provider for these requirements")
+    size(ro)
+    for f in ("gpu", "docker", "snapshots", "pause", "persistent", "image"):
+        ro.add_argument(f"--{f}", action="store_true")
+    ro.add_argument("--allow", action="append", default=[], help="allow a non-general provider (blacksmith, local)")
+
+    add("providers", "every provider: capabilities, key present, implemented")
+    rp = add("reap", "delete your boxes past their TTL (never foreign ones)")
+    rp.add_argument("--dry-run", action="store_true")
+    add("doctor", "check keys, CLIs and SDKs per provider")
+    return p
+
+
+def run(argv: list[str], client: Client | None = None) -> int:
+    p = build()
+    tail: list[str] | None = None
+    if "--" in argv:  # everything after the first -- is the exec command, untouched
+        i = argv.index("--")
+        argv, tail = argv[:i], argv[i + 1 :]
+    args = p.parse_args(argv)
+    if tail is not None:
+        if args.cmd != "exec":
+            raise Usage("-- is only for `exec`")
+        args.command = list(args.command) + tail
+    if not args.cmd:
+        p.print_help()
+        return 64
+    client = client or Client()
+    cmd = args.cmd
+
+    if cmd == "create":
+        out = client.create(
+            provider=args.provider,
+            cpu=args.cpu,
+            mem_gib=args.mem,
+            disk_gib=args.disk,
+            network=args.network,
+            image=args.image,
+            arch=args.arch,
+            ttl_min=args.ttl,
+            keep=args.keep,
+            max_usd=args.max_usd,
+            name=args.name,
+            labels=kv(args.label, "--label"),
+            hosts=args.host,
+            dry_run=args.dry_run,
+        )
+        if out.get("dry_run"):
+            emit(args, out, json.dumps(out, indent=2))
+        else:
+            emit(
+                args,
+                out,
+                f"{out['provider']} {out['id']} {out.get('name', '')} expires "
+                f"{out.get('expires') or 'never (--keep)'} ~${out.get('rate_usd_h', 0)}/h",
+            )
+        return 0
+
+    if cmd == "exec":
+        command = args.command
+        if not command:
+            raise Usage("exec needs a command after --")
+        line = command[0] if len(command) == 1 else " ".join(_quote(c) for c in command)
+
+        def stream(name, data):
+            (sys.stdout if name == "stdout" else sys.stderr).write(data)
+            (sys.stdout if name == "stdout" else sys.stderr).flush()
+
+        out = client.exec(
+            args.target,
+            line,
+            cwd=args.cwd,
+            env=kv(args.env, "--env"),
+            timeout_s=args.timeout,
+            on_output=None if args.json else stream,
+        )
+        emit(args, out)
+        return int(out["exit"])
+
+    if cmd == "put":
+        out = client.put(args.target, args.local, args.remote, skip=args.skip)
+        emit(args, out, f"put {out['local']} -> {out['id']}:{out['remote']}")
+        return 0
+
+    if cmd == "get":
+        out = client.get(args.target, args.remote, args.local)
+        emit(args, out, f"get {out['id']}:{out['remote']} -> {out['local']}")
+        return 0
+
+    if cmd == "ls":
+        out = client.ls(all_boxes=args.all, provider=args.provider)
+        rows = [["PROVIDER", "ID", "NAME", "EXPIRES", "USD", "STATE"]]
+        for b in out["boxes"]:
+            rows.append(
+                [
+                    b.get("provider", ""),
+                    b.get("id") or "(pending)",
+                    b.get("name", ""),
+                    b.get("expires") or "never",
+                    f"{b['usd']:.3f}",
+                    "EXPIRED" if b["expired"] else "live",
+                ]
+            )
+        for b in out.get("foreign", []):
+            rows.append([b["provider"], b.get("id", ""), "", "", "", "foreign (read-only)"])
+        text = _table(rows)
+        if out["expired"]:
+            text += f"\n{out['expired']} box(es) past TTL: `{CLI} reap` deletes them"
+        emit(args, out, text)
+        return 0
+
+    if cmd == "rm":
+        out = client.rm(args.targets, mine=args.mine, dry_run=args.dry_run, provider=args.provider)
+        emit(
+            args,
+            out,
+            "\n".join(
+                f"{x['provider']} {x['id']} {x.get('state') or x.get('would')} ${x['usd']:.3f}" for x in out["removed"]
+            )
+            or "nothing to remove",
+        )
+        return 0
+
+    if cmd == "extend":
+        if not args.minutes and not args.keep:
+            raise Usage("extend needs minutes (or --ttl 0 style --keep)")
+        out = client.extend(args.target, minutes=args.minutes, keep=args.keep, max_usd=args.max_usd)
+        emit(args, out, f"{out['id']} expires {out.get('expires') or 'never'}")
+        return 0
+
+    if cmd == "cost":
+        out = client.cost(args.target, include_deleted=args.all)
+        rows = [["PROVIDER", "ID", "RUN_H", "USD", "TO_TTL"]]
+        for b in out["boxes"]:
+            rows.append(
+                [
+                    b.get("provider", ""),
+                    b.get("id") or "",
+                    f"{b['run_h']:.2f}",
+                    f"{b['usd']:.3f}",
+                    "" if b["projected_usd_to_ttl"] is None else f"{b['projected_usd_to_ttl']:.3f}",
+                ]
+            )
+        emit(args, out, _table(rows) + f"\ntotal ${out['total_usd']:.3f} ({out['note']})")
+        return 0
+
+    if cmd == "route":
+        req = Requirements(
+            cpu=args.cpu,
+            mem_gib=args.mem,
+            disk_gib=args.disk,
+            network=args.network,
+            arch=args.arch,
+            ttl_min=60 if args.ttl is None else args.ttl,
+            gpu=args.gpu,
+            docker=args.docker,
+            snapshots=args.snapshots,
+            pause=args.pause,
+            persistent=args.persistent,
+            image=args.image,
+            max_usd=args.max_usd,
+            allow=args.allow,
+        )
+        out = client.route(req)
+        lines = [f"pick: {out['pick'] or 'none fits'}"]
+        lines += [
+            f"  {i + 1}. {r['name']}  ~${r['rate_usd_h']}/h  est ${r['est_usd']}" for i, r in enumerate(out["ranked"])
+        ]
+        lines += [f"  out {x['name']}: {'; '.join(x['why'])}" for x in out["excluded"]]
+        emit(args, out, "\n".join(lines))
+        return 0 if out["pick"] else 1
+
+    if cmd == "providers":
+        out = client.providers()
+        rows = [["NAME", "KEY", "BUILT", "NETWORK", "ARCH", "MAX CPU/GiB", "MAX LIFE", "SOURCE"]]
+        for r in out:
+            cp = r.get("capabilities") or {}
+            life = cp.get("max_life_s")
+            rows.append(
+                [
+                    r["name"],
+                    "yes" if r.get("key_present") else "no",
+                    "yes" if r.get("implemented") else "stub",
+                    ",".join(cp.get("network", [])),
+                    ",".join(cp.get("arch", [])),
+                    f"{cp.get('max_cpu', 0):g}/{cp.get('max_mem_gib', 0):g}",
+                    "none" if life is None else f"{life // 3600}h",
+                    r.get("source", ""),
+                ]
+            )
+        emit(args, {"providers": out}, _table(rows))
+        return 0
+
+    if cmd == "reap":
+        out = client.reap(dry_run=args.dry_run)
+        lines = [f"{x['provider']} {x['id']} {x.get('state') or x.get('would')}" for x in out["reaped"]]
+        lines += [f"error {x.get('id')}: {x.get('refused') or x.get('error')}" for x in out["errors"]]
+        emit(args, out, "\n".join(lines) or "nothing expired")
+        return 1 if out["errors"] else 0
+
+    if cmd == "doctor":
+        out = client.doctor()
+        lines = []
+        for r in out:
+            lines.append(
+                f"{'ok ' if r['ok'] else 'NO '} {r['name']}" + ("" if r["ok"] else ": " + "; ".join(r["problems"]))
+            )
+        emit(args, {"providers": out}, "\n".join(lines))
+        return 0
+    raise Usage(f"unknown command {cmd}")
+
+
+def _quote(s: str) -> str:
+    import shlex
+
+    return shlex.quote(s)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    want_json = "--json" in (argv[: argv.index("--")] if "--" in argv else argv)
+    try:
+        return run(argv)
+    except Usage as e:
+        return _err(want_json, str(e), "usage", 64)
+    except Refused as e:
+        return _err(want_json, str(e), e.kind, e.exit_code)
+    except ProviderError as e:
+        return _err(want_json, str(e), e.kind, 1)
+    except KeyError as e:
+        return _err(want_json, str(e.args[0]) if e.args else str(e), "bad_request", 1)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:  # noqa: BLE001
+        return _err(want_json, f"{type(e).__name__}: {e}", "other", 1)
+
+
+def _err(want_json: bool, msg: str, kind: str, code: int) -> int:
+    msg = keys.scrub(msg)
+    if want_json:
+        sys.stdout.write(json.dumps({"error": msg, "kind": kind, "exit": code}) + "\n")
+    else:
+        sys.stderr.write(f"{CLI}: {msg}\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

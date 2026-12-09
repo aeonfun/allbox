@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "open-sandbox"
+version = "0.1.0"
+description = "One safe CLI and library for many cloud sandbox providers: owner labels, TTL auto-delete, cost caps, network modes."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Aeon Inc" }]
+keywords = ["sandbox", "microvm", "e2b", "daytona", "agents", "mcp"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX",
+    "Intended Audience :: Developers",
+]
+dependencies = [
+    "tomli>=1.1; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+e2b = ["e2b>=2.0"]
+daytona = ["daytona>=0.20"]
+luxor = ["luxor-ai>=1.7"]
+depot = []
+nirvana = []
+dedalus = []
+azure = []
+blacksmith = []
+all = ["e2b>=2.0", "daytona>=0.20", "luxor-ai>=1.7"]
+dev = ["pytest>=7", "ruff>=0.5"]
+
+[project.scripts]
+osb = "open_sandbox.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["open_sandbox"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
