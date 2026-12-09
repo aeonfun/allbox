@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -303,11 +304,14 @@ class Ssh:
         return out
 
     def exec(self, req: dict, on_output: OutputFn | None = None, sudo: bool = False) -> dict:
-        """The exec op over ssh: `timeout -k 10 N bash -lc CMD`, so a command past timeout_s exits 124."""
-        t = int(req.get("timeout_s") or 600)
+        """The exec op over ssh: `timeout -k 10 N bash -lc CMD`, so a command past timeout_s exits 124.
+
+        timeout_s 0 or missing = no timeout; fractions round up to whole seconds.
+        """
+        t = math.ceil(float(req.get("timeout_s") or 0))
         line = shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", req.get("env"))
-        remote = f"timeout -k 10 {t} bash -lc {shlex.quote(line)}"
-        code, out, err = self.run(remote, t + 60, on_output)
+        remote = f"timeout -k 10 {t} bash -lc {shlex.quote(line)}" if t > 0 else f"bash -lc {shlex.quote(line)}"
+        code, out, err = self.run(remote, t + 60 if t > 0 else None, on_output)
         e = err.decode("utf-8", "replace")
         if code == 255 and SSH_FAIL.search(e):
             raise ProviderError(keys.scrub(f"ssh to {self.host} failed: {e.strip()[-300:]}"), "outage")

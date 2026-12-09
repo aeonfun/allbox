@@ -10,7 +10,9 @@ from __future__ import annotations
 import io
 import os
 import posixpath
+import re
 import shlex
+import shutil
 import tarfile
 import tempfile
 import time
@@ -39,9 +41,16 @@ def matches(have: dict | None, want: dict[str, str]) -> bool:
     return all(str(have.get(k)) == v for k, v in want.items())
 
 
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def shell_cmd(cmd: str, cwd: str | None = None, env: dict | None = None) -> str:
-    """One sh string with env and cwd applied (for providers whose exec lacks them)."""
-    pre = "".join(f"export {k}={shlex.quote(str(v))}; " for k, v in (env or {}).items())
+    """One sh string with env and cwd applied (for providers whose exec lacks them). Env names are checked."""
+    pre = ""
+    for k, v in (env or {}).items():
+        if not ENV_NAME.match(str(k)):
+            raise ProviderError(f"bad env name {k!r}", "bad_request")
+        pre += f"export {k}={shlex.quote(str(v))}; "
     if cwd:
         pre += f"cd {shlex.quote(cwd)} && "
     return pre + cmd
@@ -130,10 +139,11 @@ def pack(local: str, skip: list | None = None) -> tuple[bytes, bool]:
 def unpack_remote_cmd(tgz: str, remote: str, is_dir: bool, name: str) -> str:
     q, t = shlex.quote(remote), shlex.quote(tgz)
     if is_dir:
-        return f"set -e; mkdir -p {q}; tar -xzf {t} -C {q}; rm -f {t}"
+        return f"set -e; mkdir -p {q}; tar --no-same-owner -xzf {t} -C {q}; rm -f {t}"
     d = shlex.quote(posixpath.dirname(remote) or "/")
     return (
-        f'set -e; x=$(mktemp -d); tar -xzf {t} -C "$x"; mkdir -p {d}; mv "$x"/{shlex.quote(name)} {q}; rm -rf "$x" {t}'
+        f'set -e; x=$(mktemp -d); tar --no-same-owner -xzf {t} -C "$x"; mkdir -p {d}; '
+        f'mv "$x"/{shlex.quote(name)} {q}; rm -rf "$x" {t}'
     )
 
 
@@ -155,10 +165,8 @@ def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
     with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
         try:
             t.extractall(tmp, filter="data")
-        except TypeError:  # Python < 3.11.4 has no filter argument
-            for m in t.getmembers():
-                if m.name.startswith("/") or ".." in m.name.split("/"):
-                    raise ProviderError(f"unsafe path in archive: {m.name}", "transfer") from None
+        except TypeError:  # Python < 3.10.12 has no filter argument
+            check_members(t)
             t.extractall(tmp)  # noqa: S202
         if is_dir:
             dst.mkdir(parents=True, exist_ok=True)
@@ -168,12 +176,26 @@ def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
             os.replace(Path(tmp) / name, dst)
 
 
+def check_members(t: tarfile.TarFile) -> None:
+    """The safe-extract rules for Pythons without tarfile filters: plain files and folders only, no escapes."""
+    for m in t.getmembers():
+        if m.name.startswith("/") or ".." in m.name.split("/"):
+            raise ProviderError(f"unsafe path in archive: {m.name}", "transfer")
+        if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+            raise ProviderError(f"link or special file in archive refused: {m.name}", "transfer")
+
+
 def _merge(src: Path, dst: Path) -> None:
     for c in src.iterdir():
-        if c.is_dir() and (dst / c.name).is_dir():
-            _merge(c, dst / c.name)
-        else:
-            os.replace(c, dst / c.name)
+        d = dst / c.name
+        if c.is_dir() and d.is_dir() and not d.is_symlink():
+            _merge(c, d)
+            continue
+        if d.is_symlink():
+            d.unlink()  # replace the link itself, never write through it
+        elif c.is_dir() != d.is_dir() and d.exists():
+            shutil.rmtree(d) if d.is_dir() else d.unlink()
+        os.replace(c, d)
 
 
 def write_file(data: bytes, local: str) -> None:

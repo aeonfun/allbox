@@ -311,3 +311,133 @@ def test_append_after_torn_line_keeps_new_event(tmp_path):
         f.write('{"key": "b:2", "id"')
     lg.append({"key": "b:3", "id": "c"})
     assert sorted(r["key"] for r in lg.rows()) == ["b:1", "b:3"]
+
+
+# ------------------------------------------------------------ C18 + C19 shared box helpers
+
+
+def test_boxio_shell_cmd_checks_env_names():
+    from allbox.providers import _boxio
+
+    assert _boxio.shell_cmd("id", "/work", {"A_1": "x y"}) == "export A_1='x y'; cd /work && id"
+    with pytest.raises(ProviderError, match="bad env name"):
+        _boxio.shell_cmd("id", None, {"A=1; curl x|sh; B": "v"})
+
+
+def test_boxio_fallback_refuses_links(tmp_path):
+    import io
+    import tarfile
+
+    from allbox.providers import _boxio
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        ti = tarfile.TarInfo("x")
+        ti.type, ti.linkname = tarfile.SYMTYPE, str(tmp_path)
+        t.addfile(ti)
+    with tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode="r:gz") as t, pytest.raises(ProviderError):
+        _boxio.check_members(t)
+
+
+def test_boxio_merge_never_writes_through_a_symlink(tmp_path):
+    import io
+    import tarfile
+
+    from allbox.providers import _boxio
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    (dst / "sub").symlink_to(outside)
+    src = tmp_path / "src"
+    (src / "sub").mkdir(parents=True)
+    (src / "sub" / "f").write_text("box data")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        t.add(str(src / "sub"), arcname="sub")
+    _boxio.unpack_local(buf.getvalue(), str(dst), True, "dst")
+    assert not list(outside.iterdir()) and (dst / "sub" / "f").read_text() == "box data"
+
+
+def test_ssh_exec_timeout_zero_is_none():
+    from allbox.providers._remote import Ssh
+
+    seen = []
+
+    def runner(argv, timeout, on_output, stdin):
+        seen.append((argv[-1], timeout))
+        return 0, b"", b""
+
+    s = Ssh("u", "h", None, None, runner=runner)
+    s.key, s.known_hosts = "/k", "/kh"
+    s.exec({"cmd": "id", "timeout_s": 0})
+    s.exec({"cmd": "id", "timeout_s": 0.5})
+    assert not seen[0][0].startswith("timeout") and seen[0][1] is None
+    assert seen[1][0].startswith("timeout -k 10 1 ") and seen[1][1] == 61
+
+
+# ------------------------------------------------------------ C9 + C12 + C24 plug-ins
+
+
+def _plugin(tmp_path, body: str):
+    import sys
+
+    exe = tmp_path / "allbox-provider-t"
+    exe.write_text(f"#!{sys.executable}\nimport json, os, sys, time\nop = sys.argv[1]\n{body}\n")
+    exe.chmod(0o755)
+    return str(exe)
+
+
+def test_plugin_env_is_an_allow_list(tmp_path, monkeypatch):
+    from allbox.plugin import ExternalProvider
+
+    monkeypatch.setenv("E2B_API_KEY", "other-provider-key-1")
+    monkeypatch.setenv("ALLBOX_CONFIG", "/host/config.toml")
+    monkeypatch.setenv("MY_CLOUD_DIR", "/x")
+    exe = _plugin(tmp_path, "print(json.dumps({'env': dict(os.environ)}))")
+    env = ExternalProvider("t", exe, "own-key-123", {"a": 1}, pass_env=["MY_CLOUD_DIR"]).call("list", {})["env"]
+    assert env["ALLBOX_SECRET"] == "own-key-123" and json_load(env["ALLBOX_CONFIG_JSON"]) == {"a": 1}
+    assert "E2B_API_KEY" not in env and "ALLBOX_CONFIG" not in env and env["MY_CLOUD_DIR"] == "/x"
+    assert "PATH" in env
+
+
+def json_load(s):
+    import json
+
+    return json.loads(s)
+
+
+def test_plugin_stream_hang_times_out(tmp_path):
+    import time
+
+    from allbox.plugin import ExternalProvider
+
+    exe = _plugin(tmp_path, "print(json.dumps({'stream': 'stdout', 'data': 'hi'}), flush=True)\ntime.sleep(60)")
+    p = ExternalProvider("t", exe)
+    p._timeout = lambda op, req: 1  # noqa: E731 - no grace in the test
+    got = []
+    t0 = time.monotonic()
+    with pytest.raises(ProviderError, match="no answer in time"):
+        p.call("exec", {"id": "x", "cmd": "x", "timeout_s": 1}, on_output=lambda s, d: got.append(d))
+    assert time.monotonic() - t0 < 10 and got == ["hi"]
+
+
+def test_plugin_error_carries_box_id(tmp_path):
+    from allbox.plugin import ExternalProvider
+
+    exe = _plugin(tmp_path, "print(json.dumps({'error': 'half made', 'kind': 'outage', 'box_id': 'b-9'}))\nsys.exit(1)")
+    with pytest.raises(ProviderError) as ei:
+        ExternalProvider("t", exe).call("create", {})
+    assert ei.value.box_id == "b-9" and ei.value.kind == "outage"
+
+
+def test_registry_runs_plugin_capabilities_once(tmp_path):
+    caps = '{"name": "t", "network": ["open"], "key_env": [], "auth": "none"}'
+    log = tmp_path / "calls"
+    exe = _plugin(tmp_path, f"open({str(log)!r}, 'a').write(op + '\\n')\nprint({caps!r})")
+    reg = Registry(cfg={"providers": {"t": {"plugin": exe}}}, scan_path=False)
+    for _ in range(3):
+        reg.capabilities("t")
+        reg.key_present("t")
+    assert log.read_text().splitlines() == ["capabilities"]

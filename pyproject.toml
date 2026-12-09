@@ -30,9 +30,9 @@ nirvana = []
 dedalus = []
 azure = []
 blacksmith = []
-mcp = ["mcp>=1.2"]
-all = ["e2b>=2.67; python_version >= '3.11'", "daytona[v0-sdk]>=2.8,<3", "luxor-ai>=1.7,<2", "mcp>=1.2"]
-dev = ["pytest>=7", "ruff>=0.5", "mcp>=1.2"]
+mcp = ["mcp>=1.7"]
+all = ["e2b>=2.67; python_version >= '3.11'", "daytona[v0-sdk]>=2.8,<3", "luxor-ai>=1.7,<2", "mcp>=1.7"]
+dev = ["pytest>=7", "ruff==0.17.6", "mcp>=1.7"]
 
 [project.scripts]
 allbox = "allbox.cli:main"

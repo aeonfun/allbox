@@ -271,7 +271,7 @@ def test_put_get_round_trip(fake, tmp_path):
     fake.run_answer = lambda c: (cmds.append(c), (0, "", ""))[1]
     prov().call("put", {"id": sid, "local": str(src), "remote": "/work/a.txt"})
     tgz = [p for p in fake.files][0]
-    assert tgz.startswith("/tmp/allbox-") and "tar -xzf" in cmds[0] and "/work/a.txt" in cmds[0]
+    assert tgz.startswith("/tmp/allbox-") and "-xzf" in cmds[0] and "/work/a.txt" in cmds[0]
 
     buf = stdio.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:

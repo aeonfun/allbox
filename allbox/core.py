@@ -126,7 +126,7 @@ class Client:
                 caps = self.registry.capabilities(n)
             except Exception:  # noqa: BLE001 - a broken plug-in is left out of routing
                 continue
-            stub = bool(getattr(self.registry._make(n, ""), "stub", False))
+            stub = bool(getattr(self.registry.bare(n), "stub", False))
             out.append(Candidate(n, caps, self.registry.key_present(n), self.registry.off(n), not stub))
         return out
 
@@ -140,7 +140,7 @@ class Client:
                 caps = self.registry.capabilities(n)
                 row["key_present"] = self.registry.key_present(n)
                 row["capabilities"] = caps.to_json()
-                row["implemented"] = not getattr(self.registry._make(n, ""), "stub", False)
+                row["implemented"] = not getattr(self.registry.bare(n), "stub", False)
             except Exception as e:  # noqa: BLE001
                 row["error"] = keys.scrub(str(e))
             out.append(row)
@@ -182,7 +182,7 @@ class Client:
                         f"pip install '{_dist()}[{caps.extra}]'" if kind == "py" and caps.extra else f"install {what}"
                     )
                     problems.append(f"missing {need} ({hint})")
-            stub = getattr(self.registry._make(n, ""), "stub", False)
+            stub = getattr(self.registry.bare(n), "stub", False)
             if stub:
                 problems.append("provider not implemented yet (stub)")
             out.append({**row, "ok": not problems, "checks": checks, "problems": problems})
