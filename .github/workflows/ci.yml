@@ -30,4 +30,4 @@ jobs:
       - run: ruff format --check .
       - run: python -m pytest -q
         env:
-          OSB_NO_REAPER: "1"
+          ALLBOX_NO_REAPER: "1"

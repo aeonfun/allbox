@@ -4,10 +4,10 @@ from datetime import timedelta
 
 import pytest
 
-from open_sandbox import guard
-from open_sandbox.contract import ProviderError
-from open_sandbox.guard import CostRefused, Refused
-from open_sandbox.ledger import iso, now
+from allbox import guard
+from allbox.contract import ProviderError
+from allbox.guard import CostRefused, Refused
+from allbox.ledger import iso, now
 
 from .conftest import FakeProvider
 
@@ -83,7 +83,7 @@ def test_cost_cap_refuses_and_override_allows(client):
 
 
 def test_cost_cap_env(client, monkeypatch):
-    monkeypatch.setenv("OSB_MAX_USD", "0.01")
+    monkeypatch.setenv("ALLBOX_MAX_USD", "0.01")
     with pytest.raises(CostRefused):
         client.create(provider="fake", cpu=1, mem_gib=1, ttl_min=60)
 

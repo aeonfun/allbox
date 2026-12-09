@@ -1,6 +1,6 @@
 """local: boxes on this machine, for tests and offline use.
 
-Two backends, picked by option `backend` (or env OSB_LOCAL_BACKEND): "subprocess" (default) or "docker".
+Two backends, picked by option `backend` (or env ALLBOX_LOCAL_BACKEND): "subprocess" (default) or "docker".
 
 subprocess: NO ISOLATION. A box is a temp dir under the state dir (box/work, box/home). Commands run
 as you with your files and network. "/work" in cmd, cwd and put/get paths maps to the box dir, HOME is
@@ -10,7 +10,7 @@ docker: a container (`docker run -d`, image option `image`, default python:3.12-
 the box labels; exec = `docker exec`, put/get = `docker cp`. network none = `--network none`,
 open = default bridge. package is not enforced. cpu and memory go to --cpus / --memory.
 
-Neither backend ends a box on its own (native_ttl False): the reaper and `osb reap` do.
+Neither backend ends a box on its own (native_ttl False): the reaper and `allbox reap` do.
 """
 
 from __future__ import annotations

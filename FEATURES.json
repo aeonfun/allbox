@@ -10,7 +10,7 @@
  },
  {
   "id": "core.registry",
-  "feature": "built-ins + osb-provider-<name> plug-ins on PATH + config plugin path",
+  "feature": "built-ins + allbox-provider-<name> plug-ins on PATH + config plugin path",
   "providers": [
    "*"
   ],
@@ -28,7 +28,7 @@
  },
  {
   "id": "core.owner_labels",
-  "feature": "owner id + osb/osb-owner/osb-ref labels on every box; reserved label keys refused",
+  "feature": "owner id + allbox/allbox-owner/allbox-ref labels on every box; reserved label keys refused",
   "providers": [
    "*"
   ],
@@ -55,7 +55,7 @@
  },
  {
   "id": "core.reaper",
-  "feature": "detached TTL reaper (key over stdin) + osb reap backstop + ls flags expired",
+  "feature": "detached TTL reaper (key over stdin) + allbox reap backstop + ls flags expired",
   "providers": [
    "*"
   ],
@@ -73,7 +73,7 @@
  },
  {
   "id": "core.cost",
-  "feature": "osb cost: spend so far per box + projection to TTL",
+  "feature": "allbox cost: spend so far per box + projection to TTL",
   "providers": [
    "*"
   ],
@@ -100,7 +100,7 @@
  },
  {
   "id": "core.router",
-  "feature": "osb route from requirements + routing order + capabilities + keys",
+  "feature": "allbox route from requirements + routing order + capabilities + keys",
   "providers": [
    "*"
   ],
@@ -109,7 +109,7 @@
  },
  {
   "id": "core.doctor",
-  "feature": "osb doctor: keys, CLIs, SDKs per provider with install hints",
+  "feature": "allbox doctor: keys, CLIs, SDKs per provider with install hints",
   "providers": [
    "*"
   ],
@@ -118,7 +118,7 @@
  },
  {
   "id": "core.providers",
-  "feature": "osb providers: capabilities, key present, implemented",
+  "feature": "allbox providers: capabilities, key present, implemented",
   "providers": [
    "*"
   ],
@@ -991,7 +991,7 @@
  },
  {
   "id": "skills.agent",
-  "feature": "agent skills (SKILL.md) for osb",
+  "feature": "agent skills (SKILL.md) for allbox",
   "providers": [
    "*"
   ],

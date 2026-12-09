@@ -2,13 +2,13 @@
 
 Plug-in side (serve): an executable answers `<exe> <op>` with the request JSON on stdin and one
 response JSON line on stdout, exit 0. On failure it prints {"error": "...", "kind": "..."} and exits
-non-zero. The key arrives in env OSB_SECRET, the provider's config table as JSON in OSB_CONFIG.
+non-zero. The key arrives in env ALLBOX_SECRET, the provider's config table as JSON in ALLBOX_CONFIG.
 `<exe> capabilities` prints the Capabilities JSON. An exec request with "stream": true may print
 event lines {"stream": "stdout"|"stderr", "data": "..."} before its final response line.
 
 Host side (ExternalProvider): runs such an executable for each op.
 
-Any built-in provider can run as a plug-in too: `python -m open_sandbox.plugin <provider> <op>`.
+Any built-in provider can run as a plug-in too: `python -m allbox.plugin <provider> <op>`.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def serve(provider: Provider, argv: list[str] | None = None) -> int:
 
 
 def serve_env(provider_cls: type[Provider], argv: list[str] | None = None) -> int:
-    """serve() a provider class built from the plug-in env (OSB_SECRET, OSB_CONFIG_JSON)."""
+    """serve() a provider class built from the plug-in env (ALLBOX_SECRET, ALLBOX_CONFIG_JSON)."""
     secret = os.environ.pop(SECRET_ENV, "")
     cfg = json.loads(os.environ.get(CONFIG_ENV) or "{}")
     return serve(provider_cls(secret=secret, config=cfg), argv)
@@ -76,7 +76,7 @@ def _parse_last(text: str) -> dict | None:
 
 
 class ExternalProvider(Provider):
-    """A provider backed by an executable on PATH (osb-provider-<name>) or a configured path."""
+    """A provider backed by an executable on PATH (allbox-provider-<name>) or a configured path."""
 
     def __init__(self, name: str, exe: str, secret: str = "", config: dict | None = None):
         super().__init__(secret, config)
@@ -183,12 +183,12 @@ class ExternalProvider(Provider):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """python -m open_sandbox.plugin <builtin provider> <op>"""
+    """python -m allbox.plugin <builtin provider> <op>"""
     from .registry import builtin_class
 
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) < 2:
-        print("usage: python -m open_sandbox.plugin <provider> <op>", file=sys.stderr)
+        print("usage: python -m allbox.plugin <provider> <op>", file=sys.stderr)
         return 64
     cls = builtin_class(argv[0])
     if cls is None:

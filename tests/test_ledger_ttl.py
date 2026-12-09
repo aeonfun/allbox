@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from datetime import timedelta
 
-from open_sandbox.ledger import Ledger, iso, now
+from allbox.ledger import Ledger, iso, now
 
 from .conftest import FakeProvider
 
@@ -75,7 +75,7 @@ def test_reap_dry_run_deletes_nothing(client):
 def test_reap_refuses_relabelled_box(client):
     a = client.create(provider="fake", ttl_min=30)
     _expire(client, a["key"])
-    FakeProvider.BOXES[a["id"]]["labels"]["osb-ref"] = "other"
+    FakeProvider.BOXES[a["id"]]["labels"]["allbox-ref"] = "other"
     out = client.reap()
     assert not out["reaped"] and out["errors"][0]["refused"]
     assert a["id"] in FakeProvider.BOXES

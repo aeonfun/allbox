@@ -1,4 +1,4 @@
-"""`osb route`: pick a provider from requirements.
+"""`allbox route`: pick a provider from requirements.
 
 A provider is out when it is off, has no key, is not a general box (CI runners) and was not
 named, cannot enforce the network mode, lacks the arch / gpu / docker / snapshots / pause /

@@ -146,7 +146,7 @@ class Capabilities:
     key_env: list[str] = field(default_factory=list)  # env vars that hold the key, first wins
     auth: str = "key"  # "key" (key_env), "cli" (a logged-in CLI, e.g. az), "none"
     needs: list[str] = field(default_factory=list)  # "bin:ssh", "py:e2b" for doctor
-    extra: str = ""  # pip extra: pip install open-sandbox[extra]
+    extra: str = ""  # pip extra: pip install allbox[extra]
     notes: str = ""
 
     def to_json(self) -> dict:

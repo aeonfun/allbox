@@ -62,7 +62,7 @@ def check_ttl(caps: Capabilities, ttl_min: float, keep: bool) -> int | None:
         raise Refused("TTL cannot be negative")
     if ttl_min == 0:
         if not keep:
-            raise Refused("--ttl 0 (no auto-delete) needs --keep: the box bills until `osb rm`")
+            raise Refused("--ttl 0 (no auto-delete) needs --keep: the box bills until `allbox rm`")
         if caps.max_life_s is not None:
             raise Refused(f"{caps.name} ends every box after {caps.max_life_s // 60} min: --keep is not possible")
         return None

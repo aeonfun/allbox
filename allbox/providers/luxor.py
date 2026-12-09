@@ -1,6 +1,6 @@
 """Luxor Agent Cloud sandboxes (Ubuntu VMs, 1 to 32 vCPU, memory-keeping pause).
 
-To build: Python SDK `luxor-ai` (extra `open-sandbox[luxor]`), key LUXOR_API_KEY.
+To build: Python SDK `luxor-ai` (extra `allbox[luxor]`), key LUXOR_API_KEY.
 - Labels = session metadata (keys that look like secrets, e.g. "token", are rejected: use the ref label, never "token").
 - life_s = max duration; at the end Luxor PAUSES the box, then drops it.
 - network none = allow_outbound False; package = per-box allow_domains, only when the workspace has egress allow lists

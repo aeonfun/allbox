@@ -3,7 +3,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "open-sandbox"
+name = "allbox"
 version = "0.1.0"
 description = "One safe CLI and library for many cloud sandbox providers: owner labels, TTL auto-delete, cost caps, network modes."
 readme = "README.md"
@@ -34,10 +34,10 @@ all = ["e2b>=2.0", "daytona>=0.20", "luxor-ai>=1.7"]
 dev = ["pytest>=7", "ruff>=0.5"]
 
 [project.scripts]
-osb = "open_sandbox.cli:main"
+allbox = "allbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["open_sandbox"]
+packages = ["allbox"]
 
 [tool.ruff]
 line-length = 120

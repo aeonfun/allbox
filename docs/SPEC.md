@@ -1,21 +1,21 @@
 # Spec
 
-One CLI (`osb`) and one Python library (`open_sandbox`) to create, use and delete sandboxes on many
+One CLI (`allbox`) and one Python library (`allbox`) to create, use and delete sandboxes on many
 providers, with the same safety rules on every one of them.
 
 ## Architecture
 
 ```
- osb CLI  /  MCP server  /  library users
+ allbox CLI  /  MCP server  /  library users
             |
           Client (core.py)  -- guard.py (owner labels, refuse foreign, TTL, cost cap)
             |                -- ledger.py (JSONL owner ledger, file lock)
             |                -- router.py (route: pick a provider)
-            |                -- reaper.py (detached TTL reaper) + `osb reap`
+            |                -- reaper.py (detached TTL reaper) + `allbox reap`
             |                -- keys.py (key resolution, scrubbing)
           Registry (registry.py)
-            |-- built-in providers: open_sandbox/providers/<name>.py, called in-process
-            |-- external plug-ins: any executable `osb-provider-<name>` on PATH (any language)
+            |-- built-in providers: allbox/providers/<name>.py, called in-process
+            |-- external plug-ins: any executable `allbox-provider-<name>` on PATH (any language)
 ```
 
 Every surface (CLI, MCP, library) goes through `Client`, so the safety rules can not be skipped by
@@ -25,7 +25,7 @@ Files:
 
 | file | what |
 |---|---|
-| `open_sandbox/__init__.py` | `NAME`, `CLI` and the names derived from them (env prefix, label keys, plug-in prefix) |
+| `allbox/__init__.py` | `NAME`, `CLI` and the names derived from them (env prefix, label keys, plug-in prefix) |
 | `contract.py` | ops, error kinds, `Capabilities`, `Price`, `Provider` base class, helpers |
 | `plugin.py` | the JSON protocol, both sides: `serve()` for plug-ins, `ExternalProvider` for the host |
 | `registry.py` | built-in table, PATH scan, config overrides, key lookup |
@@ -36,7 +36,7 @@ Files:
 | `router.py` | requirement matching and the routing order |
 | `keys.py` | key sources and scrubbing |
 | `config.py` | XDG paths, config file, owner id |
-| `cli.py` | the `osb` command |
+| `cli.py` | the `allbox` command |
 | `providers/*.py` | one file per provider |
 
 ## Provider plug-in contract
@@ -46,17 +46,17 @@ A provider answers **ops**. Each op takes one JSON object and returns one JSON o
 - **Built-in** providers subclass `contract.Provider` and implement `op_<name>(req) -> dict`
   (`op_exec(req, on_output=None)` may stream). They run in-process.
 - **External** plug-ins are executables called as `<exe> <op>`: request JSON on stdin, one response JSON
-  line on stdout, exit 0. Found as `osb-provider-<name>` on PATH, or set by config
-  `providers.<name>.plugin = "/path"`. Python plug-ins can reuse `open_sandbox.plugin.serve_env(MyProvider)`.
-- Every built-in also runs as a plug-in: `python -m open_sandbox.plugin <name> <op>` (used by the
+  line on stdout, exit 0. Found as `allbox-provider-<name>` on PATH, or set by config
+  `providers.<name>.plugin = "/path"`. Python plug-ins can reuse `allbox.plugin.serve_env(MyProvider)`.
+- Every built-in also runs as a plug-in: `python -m allbox.plugin <name> <op>` (used by the
   contract tests, and handy to debug a provider by hand).
 
 Plug-in process env:
 
 | env | value |
 |---|---|
-| `OSB_SECRET` | the provider key (never on argv; empty for `auth = cli/none`) |
-| `OSB_CONFIG_JSON` | the provider's `options` table from config, as JSON |
+| `ALLBOX_SECRET` | the provider key (never on argv; empty for `auth = cli/none`) |
+| `ALLBOX_CONFIG_JSON` | the provider's `options` table from config, as JSON |
 
 Failure: exit non-zero and print `{"error": "text", "kind": "KIND"}` on stdout (or as the last stderr line).
 The host scrubs the text again before showing it.
@@ -140,8 +140,8 @@ Declared once per provider (`Capabilities` in `contract.py`). Config can lower `
 | `price` | object | list price per hour: `vcpu_hour`, `gib_hour`, `disk_gib_hour`, `flat_hour` |
 | `key_env` | list | env vars that may hold the key, first set wins |
 | `auth` | string | `key`, `cli` (a logged-in CLI like `az`), `none` |
-| `needs` | list | `bin:NAME` and `py:MODULE` that `osb doctor` checks |
-| `extra` | string | pip extra: `pip install 'open-sandbox[e2b]'` |
+| `needs` | list | `bin:NAME` and `py:MODULE` that `allbox doctor` checks |
+| `extra` | string | pip extra: `pip install 'allbox[e2b]'` |
 
 Built-in table (defaults; plan limits vary, lower them in config):
 
@@ -165,18 +165,18 @@ Each install has a random **owner id** (`STATE/owner-id`). Every box gets three 
 
 | label | value |
 |---|---|
-| `osb` | `1` |
-| `osb-owner` | the owner id |
-| `osb-ref` | a random token for this box (also in the ledger) |
+| `allbox` | `1` |
+| `allbox-owner` | the owner id |
+| `allbox-ref` | a random token for this box (also in the ledger) |
 
-Users can add their own labels (`--label k=v`); keys `osb` and `osb-*` are reserved and refused.
+Users can add their own labels (`--label k=v`); keys `allbox` and `allbox-*` are reserved and refused.
 
 ### Refusing foreign boxes
 
 - Every command that names a box (`exec`, `put`, `get`, `rm`, `extend`, `cost <box>`) resolves it through
   the ledger: a box not created by this install (not in the ledger, or in it under another owner id) is
   refused with exit 2. A pending row (create never finished) is refused until `ls` resolves it.
-- `rm`, `extend` and the reaper also check the **live** labels (`list` filtered on `osb-ref`): a box whose
+- `rm`, `extend` and the reaper also check the **live** labels (`list` filtered on `allbox-ref`): a box whose
   labels no longer match is refused, never deleted. A box missing from the provider is marked deleted, no
   destroy is sent.
 - `rm A B C` resolves every target first: one foreign target refuses the whole list before anything is touched.
@@ -188,24 +188,24 @@ Users can add their own labels (`--label k=v`); keys `osb` and `osb-*` are reser
 - Every create has a TTL (`--ttl MIN`, default 60). `--ttl 0` means no end and needs `--keep`; it is refused
   on a provider with a `max_life_s`. A TTL over `max_life_s` is refused.
 - The TTL is sent as `life_s`, so a provider with `native_ttl` ends the box itself.
-- For other providers, create spawns a **detached reaper** (`python -m open_sandbox.reaper KEY`, new session,
+- For other providers, create spawns a **detached reaper** (`python -m allbox.reaper KEY`, new session,
   so it outlives the CLI). The key goes over its stdin, never argv, env or a file. It sleeps until `expires`,
-  then deletes the box through the same guarded path as `osb reap`. It quits early when the row is deleted,
+  then deletes the box through the same guarded path as `allbox reap`. It quits early when the row is deleted,
   the TTL is dropped, or a newer reaper took over (`extend` writes a new `reaper_pid`). Log: `STATE/reaper.log`.
-- Backstop when the machine slept or rebooted: `osb ls` flags expired boxes (`expired: true`, a hint line)
-  and `osb reap` deletes every own expired box (live labels checked). Never a foreign one.
+- Backstop when the machine slept or rebooted: `allbox ls` flags expired boxes (`expired: true`, a hint line)
+  and `allbox reap` deletes every own expired box (live labels checked). Never a foreign one.
 - `extend BOX MIN` sets `expires = now + MIN` (cost-checked again; a provider max life counts from create).
-- `OSB_NO_REAPER=1` turns the detached reaper off (tests, CI).
+- `ALLBOX_NO_REAPER=1` turns the detached reaper off (tests, CI).
 
 ### Cost model and cap
 
 - `rate_usd_h = cpu x vcpu_hour + mem_gib x gib_hour + disk_gib x disk_gib_hour + flat_hour` from the
   provider's list `price`. It is an estimate, never a bill (credits, discounts and free tiers are not known).
 - Create refuses (exit 4) when `rate x TTL` (a kept box: `rate x 24 h`) is over the cap. The cap is
-  `--max-usd`, else `OSB_MAX_USD`, else config `max_usd`, else **$5**. Raising it is always explicit: the
+  `--max-usd`, else `ALLBOX_MAX_USD`, else config `max_usd`, else **$5**. Raising it is always explicit: the
   error says the exact `--max-usd` that would pass.
 - `extend` checks the new window the same way.
-- `osb cost` shows per box run hours, spend so far (rate x run time) and the projection to its TTL.
+- `allbox cost` shows per box run hours, spend so far (rate x run time) and the projection to its TTL.
 - `--dry-run` on create prints the plan, price and estimate and creates nothing.
 
 ### Network modes
@@ -235,7 +235,7 @@ Row fields:
 | `deleted`, `note` | when and why it ended (`removed`, `TTL reached`, `gone`, `create failed: ...`) |
 
 The row is written **before** the provider create call, so a crash mid-create leaves a pending row with the
-ref: `ls`/`reap` find the box by its `osb-ref` label (providers with labels) or give up after an hour.
+ref: `ls`/`reap` find the box by its `allbox-ref` label (providers with labels) or give up after an hour.
 
 ## Keys
 
@@ -247,13 +247,13 @@ ref: `ls`/`reap` find the box by its `osb-ref` label (providers with labels) or 
   configured (no `pass`/`cmd` run).
 - Never printed: every resolved key is remembered in-process and `scrub()` replaces it with `<secret>` in every
   error, plug-in answer and reaper log line; common token shapes (Bearer headers, `api_key=...`, known key
-  prefixes) are masked too. Plug-ins get the key in env `OSB_SECRET`, the reaper over stdin. The local
+  prefixes) are masked too. Plug-ins get the key in env `ALLBOX_SECRET`, the reaper over stdin. The local
   provider strips `*_API_KEY`, `*_TOKEN`, `*_SECRET` from a box's env.
 
 ## Routing
 
-`osb route [--cpu N --mem GIB --disk GIB --network M --arch A --ttl MIN --gpu --docker --snapshots --pause
---persistent --image --allow NAME]` and `osb create` without `--provider`.
+`allbox route [--cpu N --mem GIB --disk GIB --network M --arch A --ttl MIN --gpu --docker --snapshots --pause
+--persistent --image --allow NAME]` and `allbox create` without `--provider`.
 
 A provider is **out** when: off in config; not implemented (stub); no key; not general (unless `--allow`);
 cannot enforce the network mode; lacks the arch, GPU, Docker, snapshots, pause, persistent disk or image
@@ -282,21 +282,21 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 
 | command | does |
 |---|---|
-| `osb create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run]` | create (routes when no `-p`) |
-| `osb exec BOX [--cwd --env K=V --timeout S] -- CMD...` | run, streaming stdout/stderr, exit with its code (`--json`: collect) |
-| `osb put BOX LOCAL REMOTE [--skip PATH]` / `osb get BOX REMOTE LOCAL` | copy in / out |
-| `osb ls [--all] [-p NAME]` | own boxes, expired flagged; `--all` adds foreign ones read-only |
-| `osb rm BOX... \| --mine [-p NAME] [--dry-run]` | delete own boxes only |
-| `osb extend BOX MIN \| --keep [--max-usd]` | new TTL from now |
-| `osb cost [BOX] [--all]` | spend so far and to TTL |
-| `osb route ...` | pick a provider, with reasons for the rest |
-| `osb providers` | capabilities, key present, implemented or stub, source |
-| `osb reap [--dry-run]` | delete own expired boxes |
-| `osb doctor` | keys, CLIs and SDKs per provider, with install hints |
+| `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run]` | create (routes when no `-p`) |
+| `allbox exec BOX [--cwd --env K=V --timeout S] -- CMD...` | run, streaming stdout/stderr, exit with its code (`--json`: collect) |
+| `allbox put BOX LOCAL REMOTE [--skip PATH]` / `allbox get BOX REMOTE LOCAL` | copy in / out |
+| `allbox ls [--all] [-p NAME]` | own boxes, expired flagged; `--all` adds foreign ones read-only |
+| `allbox rm BOX... \| --mine [-p NAME] [--dry-run]` | delete own boxes only |
+| `allbox extend BOX MIN \| --keep [--max-usd]` | new TTL from now |
+| `allbox cost [BOX] [--all]` | spend so far and to TTL |
+| `allbox route ...` | pick a provider, with reasons for the rest |
+| `allbox providers` | capabilities, key present, implemented or stub, source |
+| `allbox reap [--dry-run]` | delete own expired boxes |
+| `allbox doctor` | keys, CLIs and SDKs per provider, with install hints |
 
 ## Config
 
-Optional TOML at `$OSB_CONFIG` or `~/.config/open-sandbox/config.toml`:
+Optional TOML at `$ALLBOX_CONFIG` or `~/.config/allbox/config.toml`:
 
 ```toml
 max_usd = 5.0
@@ -314,11 +314,11 @@ off = true
 plugin = "/usr/local/bin/my-provider"   # an external plug-in under any name
 ```
 
-State dir: `$OSB_STATE_DIR`, else `$XDG_STATE_HOME/open-sandbox`, else `~/.local/state/open-sandbox`.
+State dir: `$ALLBOX_STATE_DIR`, else `$XDG_STATE_HOME/allbox`, else `~/.local/state/allbox`.
 
 ## Adding a provider
 
-1. Fill `open_sandbox/providers/<name>.py`: subclass `Provider` (drop `StubProvider`), keep the `CAPS` table
+1. Fill `allbox/providers/<name>.py`: subclass `Provider` (drop `StubProvider`), keep the `CAPS` table
    true to what you enforce, implement the required ops, raise `ProviderError(msg, kind)`.
-2. Or ship an executable `osb-provider-<name>` in any language speaking the protocol above.
+2. Or ship an executable `allbox-provider-<name>` in any language speaking the protocol above.
 3. Add offline tests with a fake SDK or HTTP layer, and tick its rows in `FEATURES.json`.

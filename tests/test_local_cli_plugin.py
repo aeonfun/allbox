@@ -11,11 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from open_sandbox import cli
-from open_sandbox.contract import ProviderError
-from open_sandbox.core import Client
-from open_sandbox.plugin import ExternalProvider
-from open_sandbox.registry import Registry
+from allbox import cli
+from allbox.contract import ProviderError
+from allbox.core import Client
+from allbox.plugin import ExternalProvider
+from allbox.registry import Registry
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -102,34 +102,32 @@ def test_cli_dry_run_creates_nothing(client):
     assert not client.ledger.rows()
 
 
-def _osb(args, env_extra=None):
+def _allbox(args, env_extra=None):
     env = {**os.environ, **(env_extra or {}), "PYTHONPATH": str(ROOT)}
-    return subprocess.run(
-        [sys.executable, "-m", "open_sandbox", *args], capture_output=True, text=True, env=env, timeout=60
-    )
+    return subprocess.run([sys.executable, "-m", "allbox", *args], capture_output=True, text=True, env=env, timeout=60)
 
 
 def test_cli_process_exit_codes_and_json_errors():
-    p = _osb(["--json", "rm", "nope-box"])
+    p = _allbox(["--json", "rm", "nope-box"])
     assert p.returncode == 2
     err = json.loads(p.stdout)
     assert err["kind"] == "refused"
-    p = _osb(["--json", "create", "-p", "local", "--ttl", "0"])
+    p = _allbox(["--json", "create", "-p", "local", "--ttl", "0"])
     assert p.returncode == 2 and "--keep" in json.loads(p.stdout)["error"]
-    p = _osb(["--json", "create", "-p", "e2b"])
+    p = _allbox(["--json", "create", "-p", "e2b"])
     assert p.returncode == 1 and json.loads(p.stdout)["kind"] in ("unsupported", "auth")
-    p = _osb(["create", "--bogus"])
+    p = _allbox(["create", "--bogus"])
     assert p.returncode == 64
 
 
 def test_cli_process_local_exec_streams_and_exits():
-    p = _osb(["--json", "create", "-p", "local", "--ttl", "5"])
+    p = _allbox(["--json", "create", "-p", "local", "--ttl", "5"])
     assert p.returncode == 0, p.stdout + p.stderr
     box = json.loads(p.stdout)
-    p = _osb(["exec", box["id"], "--", "echo out; echo bad >&2; exit 5"])
+    p = _allbox(["exec", box["id"], "--", "echo out; echo bad >&2; exit 5"])
     assert p.returncode == 5
     assert p.stdout.strip() == "out" and "bad" in p.stderr
-    p = _osb(["--json", "rm", "--mine"])
+    p = _allbox(["--json", "rm", "--mine"])
     assert p.returncode == 0 and json.loads(p.stdout)["removed"]
 
 
@@ -138,14 +136,14 @@ import sys
 sys.path.insert(0, {root!r})
 sys.path.insert(0, {tests!r})
 from conftest import FakeProvider
-from open_sandbox.plugin import serve_env
+from allbox.plugin import serve_env
 sys.exit(serve_env(FakeProvider))
 """
 
 
 @pytest.fixture
 def plugin_exe(tmp_path):
-    exe = tmp_path / "bin" / "osb-provider-ext"
+    exe = tmp_path / "bin" / "allbox-provider-ext"
     exe.parent.mkdir()
     exe.write_text(PLUGIN.format(py=sys.executable, root=str(ROOT), tests=str(ROOT / "tests")))
     exe.chmod(0o755)
@@ -179,11 +177,11 @@ def test_external_plugin_found_on_path(plugin_exe, monkeypatch):
 def test_builtin_runs_as_plugin(tmp_path):
     env = {**os.environ, "PYTHONPATH": str(ROOT)}
     p = subprocess.run(
-        [sys.executable, "-m", "open_sandbox.plugin", "e2b", "capabilities"], capture_output=True, text=True, env=env
+        [sys.executable, "-m", "allbox.plugin", "e2b", "capabilities"], capture_output=True, text=True, env=env
     )
     assert p.returncode == 0 and json.loads(p.stdout)["name"] == "e2b"
     p = subprocess.run(
-        [sys.executable, "-m", "open_sandbox.plugin", "local", "list"],
+        [sys.executable, "-m", "allbox.plugin", "local", "list"],
         input="{}",
         capture_output=True,
         text=True,
@@ -228,11 +226,11 @@ def test_local_docker_backend(tmp_path):
 def test_detached_reaper_deletes_expired_local_box(local, monkeypatch):
     from datetime import timedelta
 
-    from open_sandbox.ledger import iso, now
+    from allbox.ledger import iso, now
 
     box = local.create(provider="local", ttl_min=10)
     local.ledger.append({"key": box["key"], "expires": iso(now() - timedelta(seconds=1))})
-    monkeypatch.delenv("OSB_NO_REAPER")
+    monkeypatch.delenv("ALLBOX_NO_REAPER")
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
     pid = local.spawn_reaper(box["key"], "local")
     assert pid

@@ -1,7 +1,7 @@
-"""The `osb` command line. Every command takes --json (one JSON object on stdout).
+"""The `allbox` command line. Every command takes --json (one JSON object on stdout).
 
 Exit codes: 0 ok; 1 provider or other error; 2 refused by a guard (foreign box, TTL, bad label);
-4 refused by the cost cap; 64 usage error. `osb exec` exits with the command's own exit code.
+4 refused by the cost cap; 64 usage error. `allbox exec` exits with the command's own exit code.
 """
 
 from __future__ import annotations
@@ -76,10 +76,10 @@ def build() -> Parser:
         sp.add_argument("--max-usd", type=float, default=None, help="cost cap for TTL x list price (default 5)")
 
     c = add("create", "create a box (labels it as yours, sets a TTL, checks the cost cap)")
-    c.add_argument("--provider", "-p", help="provider name (default: `osb route` pick)")
+    c.add_argument("--provider", "-p", help="provider name (default: `allbox route` pick)")
     size(c)
     c.add_argument("--image", default="", help="image or template (provider specific)")
-    c.add_argument("--keep", action="store_true", help="with --ttl 0: no auto-delete (bills until `osb rm`)")
+    c.add_argument("--keep", action="store_true", help="with --ttl 0: no auto-delete (bills until `allbox rm`)")
     c.add_argument("--name", default="")
     c.add_argument("--label", action="append", default=[], metavar="K=V")
     c.add_argument("--host", action="append", default=[], help="extra allowed host for --network package")

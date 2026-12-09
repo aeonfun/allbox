@@ -3,7 +3,7 @@
 Lookup order for a name:
 1. config `providers.<name>.plugin = "/path/to/exe"`: that executable.
 2. a built-in in BUILTINS.
-3. an executable named osb-provider-<name> on PATH.
+3. an executable named allbox-provider-<name> on PATH.
 """
 
 from __future__ import annotations
@@ -18,15 +18,15 @@ from .contract import Capabilities, Provider
 from .plugin import ExternalProvider
 
 BUILTINS = {
-    "local": "open_sandbox.providers.local:LocalProvider",
-    "e2b": "open_sandbox.providers.e2b:E2BProvider",
-    "daytona": "open_sandbox.providers.daytona:DaytonaProvider",
-    "depot": "open_sandbox.providers.depot:DepotProvider",
-    "luxor": "open_sandbox.providers.luxor:LuxorProvider",
-    "nirvana": "open_sandbox.providers.nirvana:NirvanaProvider",
-    "dedalus": "open_sandbox.providers.dedalus:DedalusProvider",
-    "azure": "open_sandbox.providers.azure:AzureProvider",
-    "blacksmith": "open_sandbox.providers.blacksmith:BlacksmithProvider",
+    "local": "allbox.providers.local:LocalProvider",
+    "e2b": "allbox.providers.e2b:E2BProvider",
+    "daytona": "allbox.providers.daytona:DaytonaProvider",
+    "depot": "allbox.providers.depot:DepotProvider",
+    "luxor": "allbox.providers.luxor:LuxorProvider",
+    "nirvana": "allbox.providers.nirvana:NirvanaProvider",
+    "dedalus": "allbox.providers.dedalus:DedalusProvider",
+    "azure": "allbox.providers.azure:AzureProvider",
+    "blacksmith": "allbox.providers.blacksmith:BlacksmithProvider",
 }
 
 
@@ -39,7 +39,7 @@ def builtin_class(name: str) -> type[Provider] | None:
 
 
 def external_plugins() -> dict[str, str]:
-    """name -> path of every osb-provider-<name> executable on PATH (first on PATH wins)."""
+    """name -> path of every allbox-provider-<name> executable on PATH (first on PATH wins)."""
     found: dict[str, str] = {}
     for d in os.environ.get("PATH", "").split(os.pathsep):
         try:
@@ -115,7 +115,7 @@ class Registry:
         exe = self._externals().get(name)
         if exe:
             return ExternalProvider(name, exe, secret, options)
-        raise KeyError(f"no provider named {name!r} (see `osb providers`)")
+        raise KeyError(f"no provider named {name!r} (see `allbox providers`)")
 
     def capabilities(self, name: str) -> Capabilities:
         """Capabilities with config `max` lowering the caps (never raising past the provider's)."""

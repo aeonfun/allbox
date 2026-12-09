@@ -89,7 +89,7 @@ class Client:
             raise Refused(f"{target}: matches {len(hits)} ledger rows, use the key or id")
         r = hits[0]
         if not r.get("id"):
-            raise Refused(f"{target}: create never finished (pending); run `osb ls` to resolve it")
+            raise Refused(f"{target}: create never finished (pending); run `allbox ls` to resolve it")
         return r
 
     def candidates(self) -> list[Candidate]:
@@ -519,7 +519,7 @@ class Client:
         caps = self.registry.capabilities(provider)
         env = {k: v for k, v in os.environ.items() if k not in caps.key_env}
         p = subprocess.Popen(
-            [sys.executable, "-m", "open_sandbox.reaper", key],
+            [sys.executable, "-m", "allbox.reaper", key],
             stdin=subprocess.PIPE,
             stdout=log,
             stderr=log,

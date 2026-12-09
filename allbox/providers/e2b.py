@@ -1,6 +1,6 @@
 """E2B (Firecracker microVMs). Default small throwaway box.
 
-To build: Python SDK `e2b` (extra `open-sandbox[e2b]`), key E2B_API_KEY.
+To build: Python SDK `e2b` (extra `allbox[e2b]`), key E2B_API_KEY.
 - E2B sizes a box by its TEMPLATE, not per create: pick the smallest template that fits cpu/mem
   (options.templates = [{name, cpu, mem_gib, disk_gib}]), or build a sized copy once (`e2b template`).
 - Labels = sandbox metadata; list filters on it server side (SandboxQuery).

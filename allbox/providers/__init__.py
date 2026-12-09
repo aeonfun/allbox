@@ -1,5 +1,5 @@
 """Built-in providers, one file each. A stub raises ProviderError(kind="unsupported") for every op
-but already declares its Capabilities, so routing and `osb providers` work before it is built."""
+but already declares its Capabilities, so routing and `allbox providers` work before it is built."""
 
 from __future__ import annotations
 

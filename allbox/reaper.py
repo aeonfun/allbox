@@ -1,10 +1,10 @@
-"""Detached TTL reaper: `python -m open_sandbox.reaper <ledger key>`, key on stdin.
+"""Detached TTL reaper: `python -m allbox.reaper <ledger key>`, key on stdin.
 
 Spawned by create and extend (start_new_session, so it outlives the CLI). It sleeps until the
-row's expires, then deletes the box through the same guarded path as `osb reap` (live labels
+row's expires, then deletes the box through the same guarded path as `allbox reap` (live labels
 must still match). It exits early when the row is deleted, has no TTL, or a newer reaper took
-over (row reaper_pid is not this process). If the machine sleeps or reboots, `osb reap` (and
-the expired flag in `osb ls`) is the backstop.
+over (row reaper_pid is not this process). If the machine sleeps or reboots, `allbox reap` (and
+the expired flag in `allbox ls`) is the backstop.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from .ledger import iso, now, parse_ts
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
-        print("usage: python -m open_sandbox.reaper <key>", file=sys.stderr)
+        print("usage: python -m allbox.reaper <key>", file=sys.stderr)
         return 64
     key = argv[0]
     secret = sys.stdin.readline().strip()

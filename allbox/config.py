@@ -1,7 +1,7 @@
 """Paths (XDG) and the optional config file.
 
-State (ledger, owner id, reaper log, local boxes): $OSB_STATE_DIR, else $XDG_STATE_HOME/<NAME>, else ~/.local/state/<NAME>.
-Config: $OSB_CONFIG, else $XDG_CONFIG_HOME/<NAME>/config.toml, else ~/.config/<NAME>/config.toml.
+State (ledger, owner id, reaper log, local boxes): $ALLBOX_STATE_DIR, else $XDG_STATE_HOME/<NAME>, else ~/.local/state/<NAME>.
+Config: $ALLBOX_CONFIG, else $XDG_CONFIG_HOME/<NAME>/config.toml, else ~/.config/<NAME>/config.toml.
 
 Config file (all optional):
 

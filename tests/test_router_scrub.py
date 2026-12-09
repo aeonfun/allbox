@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from open_sandbox import keys
-from open_sandbox.contract import Capabilities, Price, ProviderError, classify
-from open_sandbox.registry import BUILTINS, Registry
-from open_sandbox.router import Candidate, Requirements, route
+from allbox import keys
+from allbox.contract import Capabilities, Price, ProviderError, classify
+from allbox.registry import BUILTINS, Registry
+from allbox.router import Candidate, Requirements, route
 
 
 def caps(name, **kw):

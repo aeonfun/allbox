@@ -2,7 +2,7 @@
 
 To build: plain REST (no Python SDK), key NIRVANA_API_KEY, `ssh`, `scp`, `ssh-keygen` on PATH.
 - Labels = VM tags (owner + ref tags); name prefix too. list = VMs with our tag.
-- No max lifetime on the provider side: our reaper deletes at TTL (native_ttl False), `osb reap` is the backstop.
+- No max lifetime on the provider side: our reaper deletes at TTL (native_ttl False), `allbox reap` is the backstop.
 - network: outbound always open (no egress control). Inbound: SSH only from this machine's IP, per-VM firewall rule.
 - One shared VPC made on first use; per-VM SSH key generated locally; exec/put/get over SSH.
 - Price: about $0.016 per vCPU hour + $0.004 per GB hour, plus a public IP and the boot disk.
