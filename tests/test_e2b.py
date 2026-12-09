@@ -89,11 +89,11 @@ def make_sdk():
         def get_info_cls(cls, sid, **kw):
             if sid not in state["boxes"]:
                 raise NotFoundException(f"sandbox {sid} not found")
-            return types.SimpleNamespace(state=state["boxes"][sid]["state"])
+            return types.SimpleNamespace(state=state["boxes"][sid]["state"], end_at=state["boxes"][sid].get("end_at"))
 
         @classmethod
         def connect(cls, sid, **kw):
-            state["calls"].append(("connect", sid))
+            state["calls"].append(("connect", sid, {k: v for k, v in kw.items() if k != "api_key"}))
             state["boxes"][sid]["state"] = "running"
             return cls(sid)
 
@@ -261,7 +261,7 @@ def test_put_get_roundtrip(fake, tmp_path):
     assert (tmp_path / "out").read_bytes() == b"x"
     with pytest.raises(ProviderError) as e:
         p.call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "x")})
-    assert e.value.kind == "gone"
+    assert e.value.kind == "bad_request"
 
 
 def test_list_filters_labels_and_destroy_gone_ok(fake):
@@ -323,3 +323,73 @@ def test_foreign_box_refused_through_client(fake, tmp_path, monkeypatch):
     with pytest.raises(Refused):
         c.rm([row["id"]])
     assert row["id"] in state["boxes"] and foreign in state["boxes"]
+
+
+def test_resume_sets_timeout_to_life_left(fake, monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("ALLBOX_STATE_DIR", str(tmp_path))
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 2, "mem_gib": 0.5, "life_s": 3600})["id"]
+    state["boxes"][sid]["end_at"] = datetime.now(timezone.utc) + timedelta(seconds=1000)
+    p.call("pause", {"id": sid})
+    state["boxes"][sid]["end_at"] = None  # E2B shows no end while paused
+    p.call("resume", {"id": sid})
+    conn = [c for c in state["calls"] if c[0] == "connect"][-1]
+    assert 990 <= conn[2]["timeout"] <= 1000
+    st = [c for c in state["calls"] if c[0] == "set_timeout"][-1]  # no end read back: set again
+    assert st[1] == sid and 990 <= st[2] <= 1000
+    p.call("pause", {"id": sid})
+    p.call("resume", {"id": sid, "life_s": 120})  # the host's life_s wins
+    assert [c for c in state["calls"] if c[0] == "connect"][-1][2]["timeout"] == 120
+
+
+def test_from_snapshot_builds_no_template(fake):
+    _, state = fake
+    prov().call("create", {"cpu": 4, "mem_gib": 4, "from": "snap-1"})
+    assert not [c for c in state["calls"] if c[0] == "build"]
+    assert creates(state)[0]["template"] == "snap-1"
+
+
+def test_create_sends_idempotency_key_and_keeps_box_id_on_failed_cleanup(fake):
+    sdk, state = fake
+    p = prov()
+
+    def no_kill(sid, **kw):
+        raise TimeoutException("kill timed out")
+
+    sdk.Sandbox.kill = staticmethod(no_kill)
+    orig_run = p.run
+    p.run = lambda sb, cmd, *a, **kw: (1, "", "denied") if "mkdir" in cmd else orig_run(sb, cmd, *a, **kw)
+    with pytest.raises(ProviderError) as e:
+        p.call("create", {"cpu": 2, "mem_gib": 0.5, "labels": {"allbox-ref": "r1"}})
+    assert creates(state)[0]["idempotency_key"] == "r1"
+    assert e.value.box_id == "sb1"
+
+
+def test_real_sdk_call_shapes(fake):
+    """Every kwarg passed to the fake binds to the real e2b signatures (Python 3.11+ with the SDK)."""
+    import inspect
+
+    e2b = pytest.importorskip("e2b")
+    from e2b.sandbox_sync.commands.command import Commands
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+
+    _, state = fake
+    p = prov(deny_hosts=[])
+    sid = p.call("create", {"cpu": 2, "mem_gib": 0.5, "network": "package", "labels": {"allbox-ref": "r"}})["id"]
+    p.call("exec", {"id": sid, "cmd": "true", "cwd": "/work", "env": {"A": "1"}, "timeout_s": 5})
+    for c in state["calls"]:
+        if c[0] == "create":
+            inspect.signature(e2b.Sandbox.create).bind(**c[1])
+        elif c[0] == "run":
+            inspect.signature(Commands.run).bind(None, c[1], **c[2])
+        elif c[0] == "write":
+            inspect.signature(Filesystem.write).bind(None, c[1], b"", **c[2])
+        elif c[0] == "connect":
+            inspect.signature(e2b.Sandbox.connect).bind(None, **c[2])
+    inspect.signature(e2b.Sandbox.connect).bind(None, timeout=300, api_key="k")
+    inspect.signature(e2b.Sandbox.set_timeout).bind(None, 300, api_key="k")
+    inspect.signature(Filesystem.read).bind(None, "/x", format="bytes", user="user")
+    assert "end_at" in inspect.signature(e2b.SandboxInfo).parameters

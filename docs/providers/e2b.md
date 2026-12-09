@@ -45,3 +45,14 @@ Network: `none` = `allow_internet_access=False`; `package` = `network.allow_out`
 - Big uploads can outlast the SDK request timeout: allbox gives each upload 120 s plus 2 s per MiB (max 15 min)
   and retries on timeouts.
 - Region is per project, not per box.
+
+## Notes (2026-12-09)
+
+- Price (e2b.dev/pricing, checked 2026-12-09): $0.000014 per vCPU-second, $0.0000045 per GiB-second of memory
+  (0.0504 / 0.0162 per hour); disk is free (10 GiB Hobby, 20 GiB Pro).
+- `resume` sets the box's timeout to the life it had left at `pause` (kept in `STATE/providers/e2b/paused.json`),
+  or to the request's `life_s`, and reads it back. A box paused outside allbox resumes with 300 s.
+- create sends the box's ref as the idempotency key; a create that fails after the box was made finds it by ref and
+  kills it. With `from`, no sized template is built.
+- The e2b SDK 2.67+ needs Python 3.11 or newer; on 3.10 the provider says so instead of pointing at the extra.
+- `get` of a missing path fails with kind `bad_request` (`gone` means the box is gone).
