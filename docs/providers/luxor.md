@@ -1,0 +1,44 @@
+# luxor
+
+Luxor Agent Cloud (ex-Tenki): Ubuntu 24.04 VMs, 1 to 32 vCPU, up to 128 GiB, pause with memory kept.
+Install: `pip install 'allbox[luxor]'` (SDK `luxor-ai` 1.7, re-exports `tenki_sandbox`). Key: `LUXOR_API_KEY` (`lx_...`).
+
+## What allbox does
+
+| op | how |
+|---|---|
+| create | `Client.create(cpu_cores, memory_mb, disk_size_gb (min 5), max_duration=life_s, pause_retention, metadata=labels, tags=["allbox"], allow_inbound, allow_outbound)`, then makes `/work` for user `tenki` |
+| exec | `bash -lc` (login shell), cwd as `cd DIR &&`; streamed through `start(stream_only=True)`; timeout = 124, a signal kill = 128+N |
+| put / get | tar staged under `/home/tenki` (the file API is rooted there), moved by a shell; `get` with `file: true` under home reads one file with no tar |
+| list | `list(tags=["allbox"])`, filtered on metadata here, terminated boxes left out |
+| destroy | `terminate` (already gone = success) |
+| extend | `update(sticky=False, max_duration=life_s)`, counted from now |
+| pause / resume | `pause` / `resume` (memory and processes kept, about 1 s each) |
+| snapshot / drop_snapshot | `snapshot()` / `snapshots.delete`; create with `from` restores (memory included) |
+| url | `expose_port(port)` (needs `options.allow_inbound = true`); public with no auth |
+
+Network: `none` = `allow_outbound=False`; `open` = default; `package` = per-box `allow_domains` and is declared
+only with `options.egress_allowlist = true`, once Luxor support has enabled egress allow lists for the workspace.
+
+## Options
+
+| option | default | meaning |
+|---|---|---|
+| `egress_allowlist` | `false` | the workspace has egress allow lists: adds `package` |
+| `allow_inbound` | `false` | let `url` expose ports |
+| `pause_retention_s` | `3600` | how long a box paused at its TTL is kept before Luxor drops it |
+| `image` | Luxor base | a Luxor registry image (no Docker Hub refs) |
+| `url_ttl_s` | none | life of an exposed URL |
+| `api_url` | SDK default | API override |
+
+## Gotchas
+
+- At max duration Luxor PAUSES the box, it does not kill it: compute billing stops and the paused state is kept
+  until the pause retention ends. Paused time does not count toward max duration; a resumed box gets a fresh window.
+- `update(max_duration=...)` needs `sticky` set in the same call and counts from now, not from create.
+- Metadata keys that look like secrets (a key named `token`) are rejected: never call a label a token.
+- The 5 GB default disk has only about 2 GB free; ask `--disk 20` or more for repos and installs.
+- No Docker in the base image: `sudo apt-get install -y docker.io && sudo systemctl start docker`.
+- Prebuilt images have a minimum size (for example 2 vCPU / 4 GiB); a smaller ask is refused and no box is made.
+- exec refuses a paused box: resume restarts billing, so it is never done implicitly.
+- Never use the CLI's bulk terminate forms (`--tags`, `--paused`): they hit the whole workspace.
