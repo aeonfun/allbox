@@ -72,7 +72,7 @@ def serve_env(provider_cls: type[Provider], argv: list[str] | None = None) -> in
 
 
 def _err(obj: dict) -> ProviderError:
-    return ProviderError(keys.scrub(str(obj["error"])), str(obj.get("kind") or "other"), box_id=obj.get("box_id"))
+    return ProviderError.from_json({**obj, "error": keys.scrub(str(obj["error"]))})
 
 
 def _parse_last(text: str) -> dict | None:

@@ -113,6 +113,11 @@ class ProviderError(Exception):
             out["box_id"] = self.box_id
         return out
 
+    @classmethod
+    def from_json(cls, d: dict) -> ProviderError:
+        """The error line of a plug-in ({"error", "kind", "box_id"?}) as a ProviderError."""
+        return cls(str(d.get("error") or "error"), str(d.get("kind") or "other"), box_id=d.get("box_id"))
+
 
 @dataclass
 class Price:

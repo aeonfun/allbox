@@ -441,3 +441,10 @@ def test_registry_runs_plugin_capabilities_once(tmp_path):
         reg.capabilities("t")
         reg.key_present("t")
     assert log.read_text().splitlines() == ["capabilities"]
+
+
+def test_provider_error_json_round_trip_keeps_box_id():
+    e = ProviderError("half made", "outage", box_id="b-1")
+    back = ProviderError.from_json(e.to_json())
+    assert (str(back), back.kind, back.box_id) == ("half made", "outage", "b-1")
+    assert "box_id" not in ProviderError("x").to_json()

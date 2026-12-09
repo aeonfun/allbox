@@ -153,9 +153,9 @@ Built-in table (defaults; plan limits vary, lower them in config):
 | provider | network enforced | arch | max vCPU / GiB / disk | max life | labels | notes |
 |---|---|---|---|---|---|---|
 | e2b | none, package, open | x64 | 8 / 8 / 20 | 24 h | yes | snapshots, pause, public URL |
-| daytona | none, package, open | x64 | 32 / 32 / plan (current platform); 4 / 8 / 10 (older platform) | 24 h | yes | current platform by default (`options.platform = "v1"` or an older `api_url` picks the older one, which adds pause and snapshots); Docker, GPU, any image, set_network |
+| daytona | none, package, open | x64 | 32 / 32 / 0 (current platform, the default); 4 / 8 / 10 on the older platform (`options.tier_max`) | 24 h | yes | `options.platform = "v1"` or an older `api_url` picks the older platform (adds pause and snapshots); Docker, GPU, any image, set_network |
 | depot | open | x64, arm64 | 64 / 256 / 500 | 24 h | yes (in the box name) | Docker, snapshots, per vCPU billing; labels ride in the name `<name>--<owner>--<ref>` |
-| luxor | none, open (+package with allow lists) | x64 | 32 / 128 / 100 | 24 h | yes | memory pause, snapshots |
+| luxor | none, open (+package with allow lists) | x64 | 32 / 128 / 100 | 24 h | yes | memory pause, snapshots; no native TTL: the reaper ends boxes |
 | nirvana | open | x64 | 32 / 128 / 512 | none | yes (tags) | SSH, own IP; reaper ends boxes |
 | dedalus | open | x64 | 16 / 64 / 20 | none | no | persistent disk, sleep/wake |
 | azure | none, open | x64, arm64 | 64 / 512 / 1024 | none | yes (tags) | `az` login; reaper ends boxes |
