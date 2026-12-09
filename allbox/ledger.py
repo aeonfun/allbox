@@ -44,9 +44,12 @@ class Ledger:
             raise ValueError("ledger event needs a key")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(ev, sort_keys=True) + "\n"
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                line = "\n" + line  # a torn last line from a crash: end it, so this event is not glued onto it
             os.write(fd, line.encode())
             os.fsync(fd)
         finally:

@@ -43,6 +43,18 @@ def emit(args, obj, text: str | None = None) -> None:
         sys.stdout.write(text + ("\n" if text and not text.endswith("\n") else ""))
 
 
+def _state(b: dict) -> str:
+    if b.get("unknown"):
+        return "UNKNOWN (create never finished)"
+    if b.get("pending"):
+        return "pending"
+    if b["expired"] and b.get("reap_error"):
+        return "EXPIRED, DELETE FAILED"
+    if b.get("orphan"):
+        return "ORPHAN (create failed)"
+    return "EXPIRED" if b["expired"] else "live"
+
+
 def _table(rows: list[list[str]]) -> str:
     if not rows:
         return ""
@@ -79,7 +91,7 @@ def build() -> Parser:
     c.add_argument("--provider", "-p", help="provider name (default: `allbox route` pick)")
     size(c)
     c.add_argument("--image", default="", help="image or template (provider specific)")
-    c.add_argument("--keep", action="store_true", help="with --ttl 0: no auto-delete (bills until `allbox rm`)")
+    c.add_argument("--keep", action="store_true", help="no auto-delete (implies --ttl 0; bills until `allbox rm`)")
     c.add_argument("--name", default="")
     c.add_argument("--label", action="append", default=[], metavar="K=V")
     c.add_argument("--host", action="append", default=[], help="extra allowed host for --network package")
@@ -112,6 +124,9 @@ def build() -> Parser:
     r.add_argument("--mine", action="store_true", help="every live box of yours")
     r.add_argument("--provider", "-p", help="with --mine: only this provider")
     r.add_argument("--dry-run", action="store_true")
+    r.add_argument(
+        "--forget", action="store_true", help="drop pending rows (by key) that no list can find; delete the box by hand"
+    )
 
     x = add("extend", "new TTL from now (cost-checked again)")
     x.add_argument("target")
@@ -247,7 +262,7 @@ def run(argv: list[str], client: Client | None = None) -> int:
                     b.get("name", ""),
                     b.get("expires") or "never",
                     f"{b['usd']:.3f}",
-                    "EXPIRED" if b["expired"] else "live",
+                    _state(b),
                 ]
             )
         for b in out.get("foreign", []):
@@ -255,19 +270,25 @@ def run(argv: list[str], client: Client | None = None) -> int:
         text = _table(rows)
         if out["expired"]:
             text += f"\n{out['expired']} box(es) past TTL: `{CLI} reap` deletes them"
+        if out.get("reap_failed"):
+            text += f"\n{out['reap_failed']} box(es) past TTL whose auto-delete FAILED (still billing): `{CLI} reap`"
+        if out.get("unknown"):
+            text += (
+                f"\n{out['unknown']} create(s) never finished: see the note with --json, then `{CLI} rm KEY --forget`"
+            )
         emit(args, out, text)
         return 0
 
     if cmd == "rm":
-        out = client.rm(args.targets, mine=args.mine, dry_run=args.dry_run, provider=args.provider)
-        emit(
-            args,
-            out,
-            "\n".join(
-                f"{x['provider']} {x['id']} {x.get('state') or x.get('would')} ${x['usd']:.3f}" for x in out["removed"]
-            )
-            or "nothing to remove",
-        )
+        out = client.rm(args.targets, mine=args.mine, dry_run=args.dry_run, provider=args.provider, forget=args.forget)
+        lines = [
+            f"{x['provider']} {x['id']} {x.get('state') or x.get('would')} ${x['usd']:.3f}" for x in out["removed"]
+        ]
+        lines += [f"forgot {k}" for k in out.get("forgotten", [])]
+        lines += [f"error {x.get('id')}: {x.get('refused') or x.get('error')}" for x in out["errors"]]
+        emit(args, out, "\n".join(lines) or "nothing to remove")
+        if out["errors"]:
+            return 2 if all("refused" in x for x in out["errors"]) else 1
         return 0
 
     if cmd == "extend":

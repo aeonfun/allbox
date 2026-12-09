@@ -85,7 +85,9 @@ def check_size(caps: Capabilities, cpu: float, mem_gib: float, disk_gib: float) 
 def verify_live(provider: Provider, caps: Capabilities, row: dict, owner: str) -> str:
     """Check the live box still carries our labels. Returns "ok" or "gone"; raises Refused when it does not match.
 
-    Providers without labels (caps.labels False) are trusted on the ledger row alone.
+    Providers without labels (caps.labels False) are trusted on the ledger row alone. "gone" only means the
+    box is not in the provider's list (which may skip stopped boxes or paginate): callers still send destroy,
+    which is success for a box that really is gone.
     """
     if row.get("owner") != owner:
         raise Refused(f"{row.get('id')}: ledger row belongs to another owner id")
@@ -93,12 +95,12 @@ def verify_live(provider: Provider, caps: Capabilities, row: dict, owner: str) -
         return "ok"
     boxes = provider.call("list", {"labels": {REF_LABEL: row.get("ref", "")}}).get("boxes") or []
     for b in boxes:
-        if b.get("id") == row.get("id"):
+        if str(b.get("id")) == str(row.get("id")):
             if is_ours(b.get("labels") or {}, owner, row.get("ref")):
                 return "ok"
             raise Refused(f"{row.get('id')}: live labels do not match the ledger")
     every = provider.call("list", {}).get("boxes") or []
     for b in every:
-        if b.get("id") == row.get("id"):
+        if str(b.get("id")) == str(row.get("id")):
             raise Refused(f"{row.get('id')}: live labels do not match the ledger (not touched)")
     return "gone"

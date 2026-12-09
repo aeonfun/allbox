@@ -48,12 +48,14 @@ def test_live_label_mismatch_refused(client):
     assert box["id"] in FakeProvider.BOXES
 
 
-def test_gone_box_marked_deleted_without_destroy(client):
+def test_box_missing_from_list_still_gets_destroy(client):
     box = client.create(provider="fake", ttl_min=10)
     FakeProvider.BOXES.pop(box["id"])
     out = client.rm([box["id"]])
     assert out["removed"][0]["state"] == "gone"
-    assert not any(op == "destroy" for op, _ in FakeProvider.CALLS)
+    # a list may skip stopped boxes or paginate: destroy is still sent (gone = success)
+    assert any(op == "destroy" for op, _ in FakeProvider.CALLS)
+    assert client.ledger.get(box["key"])["deleted"]
 
 
 def test_other_owner_row_refused(client):
@@ -122,11 +124,12 @@ def test_duplicate_name_refused(client):
         client.create(provider="fake", name="same", ttl_min=5)
 
 
-def test_failed_create_marks_row_deleted(client):
+def test_failed_create_kind_other_keeps_row_pending(client):
     with pytest.raises(ProviderError):
         client.create(provider="fake", image="boom", ttl_min=5)
     rows = client.ledger.rows(include_deleted=True)
-    assert rows and rows[0]["deleted"] and "create failed" in rows[0]["note"]
+    # kind "other" after the call: a box may exist, so the row stays pending for ls to find by ref label
+    assert rows and not rows[0].get("deleted") and rows[0]["pending"]
     assert "fake-secret-value-123" not in rows[0]["note"]
 
 
