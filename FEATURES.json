@@ -1,0 +1,1001 @@
+[
+ {
+  "id": "core.contract",
+  "feature": "JSON op contract (stdin/stdout) + in-process Provider base, capabilities op",
+  "providers": [
+   "*"
+  ],
+  "source": "prior adapter contract",
+  "status": "done"
+ },
+ {
+  "id": "core.registry",
+  "feature": "built-ins + osb-provider-<name> plug-ins on PATH + config plugin path",
+  "providers": [
+   "*"
+  ],
+  "source": "prior adapter contract",
+  "status": "done"
+ },
+ {
+  "id": "core.ledger",
+  "feature": "JSONL owner ledger, flock, merged by key, pending row before create",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "core.owner_labels",
+  "feature": "owner id + osb/osb-owner/osb-ref labels on every box; reserved label keys refused",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "core.refuse_foreign",
+  "feature": "refuse a box not in the ledger or with mismatched live labels; one foreign target refuses the whole list",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "core.ttl",
+  "feature": "TTL on every create; --ttl 0 needs --keep; refuse TTL over provider max life",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "core.reaper",
+  "feature": "detached TTL reaper (key over stdin) + osb reap backstop + ls flags expired",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "core.cost_cap",
+  "feature": "rate x TTL cost cap, explicit --max-usd override, exit 4",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "core.cost",
+  "feature": "osb cost: spend so far per box + projection to TTL",
+  "providers": [
+   "*"
+  ],
+  "source": "nirvana vm.py cost",
+  "status": "done"
+ },
+ {
+  "id": "core.dry_run",
+  "feature": "create --dry-run prints request, price, estimate",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "core.keys",
+  "feature": "key resolution env/pass:/cmd:/file:, never printed, scrub from errors",
+  "providers": [
+   "*"
+  ],
+  "source": "prior vm.py tools + prior adapter contract",
+  "status": "done"
+ },
+ {
+  "id": "core.router",
+  "feature": "osb route from requirements + routing order + capabilities + keys",
+  "providers": [
+   "*"
+  ],
+  "source": "routing.md",
+  "status": "done"
+ },
+ {
+  "id": "core.doctor",
+  "feature": "osb doctor: keys, CLIs, SDKs per provider with install hints",
+  "providers": [
+   "*"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
+  "id": "core.providers",
+  "feature": "osb providers: capabilities, key present, implemented",
+  "providers": [
+   "*"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
+  "id": "core.json",
+  "feature": "--json on every command, JSON errors with kind and exit",
+  "providers": [
+   "*"
+  ],
+  "source": "prior adapter contract",
+  "status": "done"
+ },
+ {
+  "id": "core.pending_resolve",
+  "feature": "find a crashed create's box by its ref label, give up after 1 h",
+  "providers": [
+   "*"
+  ],
+  "source": "nirvana/depot/luxor vm.py resolve_pending",
+  "status": "done"
+ },
+ {
+  "id": "core.config_caps",
+  "feature": "config max lowers capabilities to the plan; off; options",
+  "providers": [
+   "*"
+  ],
+  "source": "prior adapter contract blocks",
+  "status": "done"
+ },
+ {
+  "id": "local.subprocess",
+  "feature": "local provider, subprocess backend, /work mapping, host keys stripped",
+  "providers": [
+   "local"
+  ],
+  "source": "prior adapter contract local",
+  "status": "done"
+ },
+ {
+  "id": "local.docker",
+  "feature": "local provider, docker backend (network none/open, docker cp)",
+  "providers": [
+   "local"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
+  "id": "e2b.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "e2b"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "e2b.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "e2b"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "e2b.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "e2b"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "e2b.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "e2b"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "daytona.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "daytona"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "daytona.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "daytona"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "daytona.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "daytona"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "daytona.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "daytona"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "depot.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "depot"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "depot.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "depot"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "depot.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "depot"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "depot.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "depot"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "luxor.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "luxor"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "luxor.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "luxor"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "luxor.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "luxor"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "luxor.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "luxor"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "nirvana.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "nirvana"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "nirvana.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "nirvana"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "nirvana.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "nirvana"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "nirvana.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "nirvana"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "dedalus.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "dedalus.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "dedalus.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "dedalus.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "azure.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "azure"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "azure.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "azure"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "azure.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "azure"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "azure.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "azure"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "blacksmith.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "blacksmith"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "blacksmith.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "blacksmith"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "blacksmith.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "blacksmith"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "blacksmith.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "blacksmith"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "exec.bg_logs",
+  "feature": "exec --bg detached job + logs <job> [--follow]",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "exec.sudo",
+  "feature": "exec --sudo / run as root",
+  "providers": [
+   "depot",
+   "luxor",
+   "nirvana"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "exec.user",
+  "feature": "exec --user",
+  "providers": [
+   "e2b"
+  ],
+  "source": "e2b vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "exec.stdin_file",
+  "feature": "exec --stdin-file",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "dedalus vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "put.sudo",
+  "feature": "put --sudo (write as root outside home)",
+  "providers": [
+   "luxor"
+  ],
+  "source": "luxor vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "put.via",
+  "feature": "put/get --via exec|ssh by size",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "dedalus vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "get.file",
+  "feature": "get with file:true through the provider file API (no tar in box)",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "net.none",
+  "feature": "network none enforced",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor",
+   "azure"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "net.package",
+  "feature": "network package allow list (+ hosts)",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "net.set_network",
+  "feature": "network op: change a running box's mode, read back",
+  "providers": [
+   "daytona"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "net.deny",
+  "feature": "deny hosts (deny_out IPs) in open mode",
+  "providers": [
+   "e2b"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "ls.ended",
+  "feature": "ls --all includes ended boxes",
+  "providers": [
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "ls.org",
+  "feature": "ls every box of the org/workspace/project read-only, ours tagged mine",
+  "providers": [
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "rm.mine",
+  "feature": "rm --mine and --dry-run",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith"
+  ],
+  "source": "prior vm.py tools",
+  "status": "done"
+ },
+ {
+  "id": "extend.op",
+  "feature": "extend a running box's provider-side timeout",
+  "providers": [
+   "e2b",
+   "depot",
+   "luxor"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "extend.sticky",
+  "feature": "--sticky / --unstick (no time limit) and --keep",
+  "providers": [
+   "luxor",
+   "nirvana"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "url.port",
+  "feature": "public URL for a port (expose, signed link, --expires, --header, --slug, --ttl)",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "pause.resume",
+  "feature": "pause/resume (memory kept), paused retention, on-timeout pause",
+  "providers": [
+   "e2b",
+   "luxor",
+   "daytona"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "pause.sleep",
+  "feature": "sleep/wake with disk kept, autosleep",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "dedalus vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "snap.create",
+  "feature": "snapshot a running box",
+  "providers": [
+   "e2b",
+   "depot",
+   "luxor",
+   "daytona"
+  ],
+  "source": "prior adapter contract + prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "snap.restore",
+  "feature": "create from snapshot (restore)",
+  "providers": [
+   "e2b",
+   "depot",
+   "luxor",
+   "daytona"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "snap.list_rm",
+  "feature": "list own snapshots, snapshot-rm / drop_snapshot",
+  "providers": [
+   "e2b",
+   "luxor",
+   "depot"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "size.info",
+  "feature": "size: limits, defaults, price, cheapest fitting type",
+  "providers": [
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "size.template",
+  "feature": "build or reuse a sized template (sizes by template)",
+  "providers": [
+   "e2b"
+  ],
+  "source": "e2b vm.py size",
+  "status": "todo"
+ },
+ {
+  "id": "quota",
+  "feature": "org quota left",
+  "providers": [
+   "nirvana",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "ssh",
+  "feature": "ssh line print / open interactive",
+  "providers": [
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "firewall.open",
+  "feature": "open inbound tcp ports from this machine's IP (open, allow-me, --any)",
+  "providers": [
+   "nirvana",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "resize",
+  "feature": "resize a live box (type, cpu, memory, disk) cost-guarded",
+  "providers": [
+   "nirvana",
+   "dedalus",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "autoresize",
+  "feature": "autoresize cpu/memory on with max",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "dedalus vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "update",
+  "feature": "update autosleep/storage/ttl",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "dedalus vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "restart",
+  "feature": "restart / power start-stop",
+  "providers": [
+   "nirvana",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "cleanup",
+  "feature": "delete expired boxes + orphan resources (rules, VPC, empty group)",
+  "providers": [
+   "nirvana",
+   "dedalus",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "images",
+  "feature": "list images / org images; any OCI image",
+  "providers": [
+   "daytona",
+   "dedalus",
+   "luxor"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "arch.arm64",
+  "feature": "native arm64 boxes",
+  "providers": [
+   "depot",
+   "azure",
+   "blacksmith"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "gpu",
+  "feature": "GPU boxes",
+  "providers": [
+   "daytona"
+  ],
+  "source": "daytona SKILL.md",
+  "status": "todo"
+ },
+ {
+  "id": "os.other",
+  "feature": "macOS / Windows boxes (paid reservation: explicit go only)",
+  "providers": [
+   "daytona",
+   "azure"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "azure.count_pool",
+  "feature": "create --count K in parallel, --pool stopped boxes, grab",
+  "providers": [
+   "azure"
+  ],
+  "source": "azure vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "azure.custom_data",
+  "feature": "cloud-init custom data on first boot",
+  "providers": [
+   "azure"
+  ],
+  "source": "azure vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "azure.region_auto",
+  "feature": "cheapest region and size that fits, try regions in order",
+  "providers": [
+   "azure"
+  ],
+  "source": "azure vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "depot.tailnet_cache",
+  "feature": "--tailnet join, --no-cache for untrusted code",
+  "providers": [
+   "depot"
+  ],
+  "source": "depot vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "luxor.inbound_outbound",
+  "feature": "--no-inbound / --no-outbound",
+  "providers": [
+   "luxor"
+  ],
+  "source": "luxor vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "daytona.idle",
+  "feature": "idle auto-delete minutes besides wall-clock TTL",
+  "providers": [
+   "daytona"
+  ],
+  "source": "daytona vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "profiles",
+  "feature": "more than one account/org key per provider (profile name)",
+  "providers": [
+   "daytona",
+   "*"
+  ],
+  "source": "daytona vm.py --org",
+  "status": "todo"
+ },
+ {
+  "id": "watch",
+  "feature": "watch a box's state for N seconds",
+  "providers": [
+   "dedalus"
+  ],
+  "source": "dedalus vm.py",
+  "status": "todo"
+ },
+ {
+  "id": "bs.testbox",
+  "feature": "testbox warmup/run/status/list/download/stop mapped to create/exec/get/destroy/list",
+  "providers": [
+   "blacksmith"
+  ],
+  "source": "blacksmith SKILL.md + prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "create.retry",
+  "feature": "create retries with lost-response detection (find by ref label before a second create)",
+  "providers": [
+   "nirvana",
+   "depot",
+   "luxor",
+   "dedalus"
+  ],
+  "source": "prior vm.py tools",
+  "status": "todo"
+ },
+ {
+  "id": "create.cleanup_failed",
+  "feature": "delete a box a failed create made anyway",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "retry.outage",
+  "feature": "retry outage-kind errors with backoff; outage in put/get = transfer",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "prebuilt",
+  "feature": "map a prebuilt image name to a provider image via options",
+  "providers": [
+   "e2b",
+   "luxor",
+   "daytona"
+  ],
+  "source": "prior adapter contract",
+  "status": "todo"
+ },
+ {
+  "id": "mcp.server",
+  "feature": "MCP server exposing Client ops with the same guards",
+  "providers": [
+   "*"
+  ],
+  "source": "brief",
+  "status": "todo"
+ },
+ {
+  "id": "skills.agent",
+  "feature": "agent skills (SKILL.md) for osb",
+  "providers": [
+   "*"
+  ],
+  "source": "brief",
+  "status": "todo"
+ }
+]
