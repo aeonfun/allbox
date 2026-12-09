@@ -46,28 +46,39 @@ IMAGES = {
 MIN_DISK = 32  # the Ubuntu image's own disk is 30 GiB
 DAY_S = 24 * 3600
 
-# Pay-as-you-go Linux list prices in eastus (USD per hour), a starting table: options.sizes replaces it.
+# Pay-as-you-go Linux list prices in eastus (USD per hour, retail prices API, 2026-12), a starting table:
+# options.sizes replaces it. Older families (F_v2, D_v5) are not offered to every subscription; arm64 sizes
+# are not offered in every region (set options.regions).
 SIZES = [
-    {"name": "Standard_F2s_v2", "cpu": 2, "mem_gib": 4, "arch": "x64", "usd_h": 0.0846},
-    {"name": "Standard_D2s_v5", "cpu": 2, "mem_gib": 8, "arch": "x64", "usd_h": 0.096},
-    {"name": "Standard_F4s_v2", "cpu": 4, "mem_gib": 8, "arch": "x64", "usd_h": 0.169},
-    {"name": "Standard_D4s_v5", "cpu": 4, "mem_gib": 16, "arch": "x64", "usd_h": 0.192},
-    {"name": "Standard_F8s_v2", "cpu": 8, "mem_gib": 16, "arch": "x64", "usd_h": 0.338},
-    {"name": "Standard_D8s_v5", "cpu": 8, "mem_gib": 32, "arch": "x64", "usd_h": 0.384},
-    {"name": "Standard_F16s_v2", "cpu": 16, "mem_gib": 32, "arch": "x64", "usd_h": 0.677},
-    {"name": "Standard_D16s_v5", "cpu": 16, "mem_gib": 64, "arch": "x64", "usd_h": 0.768},
-    {"name": "Standard_F32s_v2", "cpu": 32, "mem_gib": 64, "arch": "x64", "usd_h": 1.353},
-    {"name": "Standard_D32s_v5", "cpu": 32, "mem_gib": 128, "arch": "x64", "usd_h": 1.536},
-    {"name": "Standard_F64s_v2", "cpu": 64, "mem_gib": 128, "arch": "x64", "usd_h": 2.706},
-    {"name": "Standard_D64s_v5", "cpu": 64, "mem_gib": 256, "arch": "x64", "usd_h": 3.072},
-    {"name": "Standard_E64s_v5", "cpu": 64, "mem_gib": 512, "arch": "x64", "usd_h": 4.032},
-    {"name": "Standard_D2pls_v5", "cpu": 2, "mem_gib": 4, "arch": "arm64", "usd_h": 0.068},
-    {"name": "Standard_D2ps_v5", "cpu": 2, "mem_gib": 8, "arch": "arm64", "usd_h": 0.077},
-    {"name": "Standard_D4ps_v5", "cpu": 4, "mem_gib": 16, "arch": "arm64", "usd_h": 0.154},
-    {"name": "Standard_D8ps_v5", "cpu": 8, "mem_gib": 32, "arch": "arm64", "usd_h": 0.308},
-    {"name": "Standard_D16ps_v5", "cpu": 16, "mem_gib": 64, "arch": "arm64", "usd_h": 0.616},
-    {"name": "Standard_D32ps_v5", "cpu": 32, "mem_gib": 128, "arch": "arm64", "usd_h": 1.232},
-    {"name": "Standard_D64ps_v5", "cpu": 64, "mem_gib": 208, "arch": "arm64", "usd_h": 2.464},
+    {"name": "Standard_F1als_v7", "cpu": 1, "mem_gib": 2, "arch": "x64", "usd_h": 0.0605},
+    {"name": "Standard_F1as_v7", "cpu": 1, "mem_gib": 4, "arch": "x64", "usd_h": 0.0683},
+    {"name": "Standard_D2als_v7", "cpu": 2, "mem_gib": 4, "arch": "x64", "usd_h": 0.0804},
+    {"name": "Standard_D2as_v7", "cpu": 2, "mem_gib": 8, "arch": "x64", "usd_h": 0.0908},
+    {"name": "Standard_E2as_v7", "cpu": 2, "mem_gib": 16, "arch": "x64", "usd_h": 0.119},
+    {"name": "Standard_D4als_v7", "cpu": 4, "mem_gib": 8, "arch": "x64", "usd_h": 0.161},
+    {"name": "Standard_D4as_v7", "cpu": 4, "mem_gib": 16, "arch": "x64", "usd_h": 0.182},
+    {"name": "Standard_E4as_v7", "cpu": 4, "mem_gib": 32, "arch": "x64", "usd_h": 0.238},
+    {"name": "Standard_D8als_v7", "cpu": 8, "mem_gib": 16, "arch": "x64", "usd_h": 0.322},
+    {"name": "Standard_D8as_v7", "cpu": 8, "mem_gib": 32, "arch": "x64", "usd_h": 0.363},
+    {"name": "Standard_E8as_v7", "cpu": 8, "mem_gib": 64, "arch": "x64", "usd_h": 0.477},
+    {"name": "Standard_D16als_v7", "cpu": 16, "mem_gib": 32, "arch": "x64", "usd_h": 0.643},
+    {"name": "Standard_D16as_v7", "cpu": 16, "mem_gib": 64, "arch": "x64", "usd_h": 0.726},
+    {"name": "Standard_E16as_v7", "cpu": 16, "mem_gib": 128, "arch": "x64", "usd_h": 0.954},
+    {"name": "Standard_D32als_v7", "cpu": 32, "mem_gib": 64, "arch": "x64", "usd_h": 1.286},
+    {"name": "Standard_D32as_v7", "cpu": 32, "mem_gib": 128, "arch": "x64", "usd_h": 1.453},
+    {"name": "Standard_E32as_v7", "cpu": 32, "mem_gib": 256, "arch": "x64", "usd_h": 1.907},
+    {"name": "Standard_D48als_v7", "cpu": 48, "mem_gib": 96, "arch": "x64", "usd_h": 1.93},
+    {"name": "Standard_D64als_v7", "cpu": 64, "mem_gib": 128, "arch": "x64", "usd_h": 2.573},
+    {"name": "Standard_D64as_v7", "cpu": 64, "mem_gib": 256, "arch": "x64", "usd_h": 2.906},
+    {"name": "Standard_E64as_v7", "cpu": 64, "mem_gib": 512, "arch": "x64", "usd_h": 3.814},
+    {"name": "Standard_D2pls_v6", "cpu": 2, "mem_gib": 4, "arch": "arm64", "usd_h": 0.062},
+    {"name": "Standard_D2ps_v6", "cpu": 2, "mem_gib": 8, "arch": "arm64", "usd_h": 0.0702},
+    {"name": "Standard_D4ps_v6", "cpu": 4, "mem_gib": 16, "arch": "arm64", "usd_h": 0.14},
+    {"name": "Standard_D8ps_v6", "cpu": 8, "mem_gib": 32, "arch": "arm64", "usd_h": 0.281},
+    {"name": "Standard_D16ps_v6", "cpu": 16, "mem_gib": 64, "arch": "arm64", "usd_h": 0.562},
+    {"name": "Standard_D32ps_v6", "cpu": 32, "mem_gib": 128, "arch": "arm64", "usd_h": 1.123},
+    {"name": "Standard_D64ps_v6", "cpu": 64, "mem_gib": 256, "arch": "arm64", "usd_h": 2.246},
+    {"name": "Standard_E64ps_v6", "cpu": 64, "mem_gib": 512, "arch": "arm64", "usd_h": 2.95},
 ]
 
 # A region that refuses for one of these is skipped, not the whole create.
@@ -331,7 +342,7 @@ class AzureProvider(Provider):
                 rg = self._create_in(region, size, disk, image, ip, life_s, mode, labels)
             except AzError as e:
                 if REGION_REFUSED.search(str(e)):
-                    refused.append(f"{region}: {str(e)[:300]}")
+                    refused.append(f"{region}: {str(e)[:900]}")
                     continue
                 raise
             return {
@@ -474,7 +485,8 @@ class AzureProvider(Provider):
         ref = want.get(f"{LABEL}-ref")
         args += ["--tag", f"{LABEL}-ref={ref}"] if ref else ["--tag", f"{MARK_LABEL}=1"]
         boxes = []
-        for g in self.az(*args) or []:
+        groups = self.az(*args) or []
+        for g in groups:
             if not ours(g) or (g.get("properties") or {}).get("provisioningState") == "Deleting":
                 continue
             tags = g.get("tags") or {}
@@ -483,7 +495,7 @@ class AzureProvider(Provider):
                     {"id": g["name"], "labels": tags, "created": tags.get(f"{LABEL}-created", ""), "state": "ready"}
                 )
         if not want:  # every VM the login can see: the rest are foreign (read only)
-            mine = {b["id"].lower() for b in boxes}
+            mine = {str(g.get("name", "")).lower() for g in groups if ours(g)}  # deleting ones too
             for v in self.az("vm", "list", "--query", "[].{rg:resourceGroup, name:name}") or []:
                 if str(v.get("rg", "")).lower() not in mine:
                     boxes.append({"id": f"{v.get('rg')}/{v.get('name')}", "labels": {}, "created": "", "state": ""})

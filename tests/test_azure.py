@@ -154,14 +154,14 @@ def test_create_group_per_box_tags_nsg_before_vm_and_shutdown(prov, az):
     out = prov.call("create", {"cpu": 1, "mem_gib": 1, "network": "open", "life_s": 1800, "labels": LABELS})
     rg = out["id"]
     assert rg.startswith("allbox-") and len(rg) == len("allbox-") + 10
-    assert out == {"id": rg, "cpu": 2, "mem_gib": 4, "disk_gib": 32, "host": "203.0.113.5"}
+    assert out == {"id": rg, "cpu": 1, "mem_gib": 2, "disk_gib": 32, "host": "203.0.113.5"}
     g = az.groups[rg]
     assert g["tags"]["allbox"] == "1" and g["tags"]["allbox-ref"] == LABELS["allbox-ref"]
     assert g["tags"]["team"] == "x" and "allbox-created" in g["tags"]
     order = [" ".join(c[:4]) for c in az.calls]
     assert order.index("network nsg create -g") < order.index(f"vm create -g {rg}")
     vm = az.vms[rg]["args"]
-    assert _opt(vm, "--size") == "Standard_F2s_v2"  # cheapest that fits
+    assert _opt(vm, "--size") == "Standard_F1als_v7"  # cheapest that fits
     assert _opt(vm, "--nsg") == rg + "NSG" and _tags(vm)["allbox"] == "1"
     # SSH only from this machine
     (ssh,) = az.rules[rg + "NSG"]
@@ -195,8 +195,8 @@ def test_package_mode_and_snapshots_refused(prov, az):
 
 
 def test_arm64_and_size_table(prov):
-    assert prov.pick_size(2, 4, "arm64")["name"] == "Standard_D2pls_v5"
-    assert prov.pick_size(64, 300, "x64")["name"] == "Standard_E64s_v5"
+    assert prov.pick_size(2, 4, "arm64")["name"] == "Standard_D2pls_v6"
+    assert prov.pick_size(64, 300, "x64")["name"] == "Standard_E64as_v7"
     with pytest.raises(ProviderError) as ei:
         prov.pick_size(128, 1, "x64")
     assert ei.value.kind == "size"
@@ -253,6 +253,11 @@ def test_list_filters_on_tags_and_marks_foreign_vms(prov, az):
     ids = {b["id"]: b["labels"] for b in every}
     assert ids["prod-rg/prod-vm"] == {}  # foreign: no labels, so the core shows it read-only
     assert out["id"] in ids and "allbox-other" in ids
+    # a box being deleted is neither listed as ours nor as a foreign VM (az upper-cases its group)
+    prov.call("destroy", {"id": out["id"]})
+    az.vms[out["id"]]["rg"] = out["id"].upper()
+    ids = {b["id"] for b in prov.call("list", {})["boxes"]}
+    assert ids == {"allbox-other", "prod-rg/prod-vm"}
 
 
 def test_exec_moves_ssh_rule_when_ip_changes(prov, az):

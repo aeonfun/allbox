@@ -27,8 +27,8 @@ How it works:
   refused before anything is sent, so the rest of the subscription is never touched.
 - destroy deletes the whole group (`az group delete --no-wait`). A group Azure is still deleting counts as
   gone. Deletion takes a few minutes in the background.
-- Size: the cheapest table entry with at least the asked vCPU and memory for the arch (smallest is 2 vCPU /
-  4 GB). Disk: at least 32 GB (the Ubuntu image's own disk is 30 GB).
+- Size: the cheapest table entry with at least the asked vCPU and memory for the arch (smallest x64 is 1 vCPU /
+  2 GB, the v7 AMD families). Disk: at least 32 GB (the Ubuntu image's own disk is 30 GB).
 - Network `none`: the NSG is made with its rules **before** the VM, so the box never boots with a way out.
   It denies all outbound to the `Internet` service tag and to `AzurePlatformDNS` (Azure's resolver would
   recurse to the internet). Root in the box cannot change an NSG and the VM has no Azure identity.
