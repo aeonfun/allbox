@@ -15,9 +15,13 @@ Needs `az`, `ssh`, `ssh-keygen`.
 - Inbound: SSH (22) only from this machine's public IPv4; when that IP moves, exec/put/get move the rule.
 - Size: the cheapest entry of the size table (options.sizes replaces it) that fits cpu, memory and arch.
   Regions (options.regions) are tried in order; a region that refuses the size (capacity, SKU, quota) is
-  cleaned up and the next one tried.
-- Life: an Azure auto-shutdown (deallocate) at create + life_s as a daily UTC time (so at most 24 h
-  ahead) stops compute billing even when this machine is off; deletion at TTL is the allbox reaper.
+  cleaned up and the next one tried. If that cleanup fails, create stops with an error carrying the
+  group name (box_id), so the ledger keeps it and `allbox rm` / reap delete it.
+- Life: deletion at TTL is the allbox reaper. A TTL up to 24 h also sets an Azure auto-shutdown
+  (deallocate, a daily UTC time) at the TTL, which stops compute billing even when this machine is off.
+  A longer TTL or a kept box gets no auto-shutdown (it would deallocate the box every day mid-run);
+  extend sets it again or turns it off. exec/put/get start a box found deallocated or stopped.
+- A failed create deletes its group (tried again); if that fails, the error carries the group name.
 - Per box SSH key under STATE/providers/azure/keys/<group>/; the box's IP is cached beside it.
 """
 
@@ -174,8 +178,8 @@ class AzureProvider(Provider):
         auth="cli",
         needs=["bin:az", "bin:ssh", "bin:ssh-keygen"],
         extra="azure",
-        notes="Uses your az login; subscription core quota per region applies. Auto-shutdown stops compute "
-        "within a day even if the reaper never runs.",
+        notes="Uses your az login; subscription core quota per region applies. A TTL up to 24 h also sets an "
+        "Azure auto-shutdown at the TTL (compute stops even if the reaper never runs); longer TTLs rely on the reaper.",
         price=Price(vcpu_hour=0.035, gib_hour=0.0026, disk_gib_hour=0.0001, flat_hour=0.005),
     )
 
@@ -332,7 +336,7 @@ class AzureProvider(Provider):
             raise ProviderError("azure: snapshots are not supported here", "unsupported")
         size = self.pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1), arch)
         disk = max(MIN_DISK, int(-(-float(req.get("disk_gib") or 0) // 1)))
-        life_s = int(req.get("life_s") or 3600)
+        life_s = int(req["life_s"] if req.get("life_s") is not None else 3600)  # 0 = kept: no auto-shutdown
         ip = self.my_ip()
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         image = req.get("image") or self.config.get("image") or IMAGES[arch]
@@ -351,6 +355,7 @@ class AzureProvider(Provider):
                 "mem_gib": size["mem_gib"],
                 "disk_gib": disk,
                 "host": self._info(rg)["ip"],
+                "rate_usd_h": size.get("usd_h"),  # the size's own list price (CAPS.price is a rough fit)
             }
         kinds = [az_kind(r) for r in refused]
         kind = "quota" if "quota" in kinds else "size" if kinds and all(k == "size" for k in kinds) else "outage"
@@ -430,7 +435,7 @@ class AzureProvider(Provider):
                 "vm", "show", "-d", "-g", rg, "-n", rg, "--query", "publicIps", json_out=False
             )
             self._save(rg, ip=ip_box, region=region, size=size["name"])
-            self.set_shutdown(rg, life_s)
+            self.set_shutdown(rg, life_s, create=True)
             ready = (
                 # the box's own name in /etc/hosts, so sudo never waits on a DNS lookup a none box cannot make
                 '{ h=$(hostname); grep -qw "$h" /etc/hosts || echo "127.0.1.1 $h" | sudo -n tee -a /etc/hosts '
@@ -439,31 +444,60 @@ class AzureProvider(Provider):
             )
             deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
             R.wait_ssh(self.ssh(rg), deadline, ready, sleep=self.sleep)
-        except BaseException:
-            try:
-                self.op_destroy({"id": rg})
-            except Exception:  # noqa: BLE001 - `allbox ls` / reap find it by its ref tag
-                pass
+        except BaseException as e:
+            # retried; if the group still is not deleted, the error carries its name so the ledger keeps it
+            R.cleanup_failed_create(lambda: self.op_destroy({"id": rg}), rg, e, sleep=self.sleep)
             raise
         return rg
 
-    def set_shutdown(self, rg: str, life_s: int) -> None:
-        """Daily auto-shutdown (deallocate) at create + life_s, UTC clock time, so at most a day ahead."""
-        at = datetime.now(timezone.utc) + timedelta(seconds=max(300, min(life_s or DAY_S, DAY_S - 300)))
-        self.az("vm", "auto-shutdown", "-g", rg, "-n", rg, "--time", at.strftime("%H%M"), json_out=False)
+    def set_shutdown(self, rg: str, life_s: int, create: bool = False) -> None:
+        """Auto-shutdown (deallocate) at now + life_s when that is within a day (Azure's schedule is a daily
+        UTC clock time, rounded up to the minute). A longer or no TTL: no schedule (turned off on extend),
+        since a daily one would deallocate a long run every day."""
+        if 0 < life_s <= DAY_S - 300:
+            at = datetime.now(timezone.utc) + timedelta(seconds=max(300, life_s) + 60)
+            self.az("vm", "auto-shutdown", "-g", rg, "-n", rg, "--time", at.strftime("%H%M"), json_out=False)
+        elif not create:
+            self.az("vm", "auto-shutdown", "-g", rg, "-n", rg, "--off", json_out=False)
+
+    def power(self, rg: str) -> str:
+        return str(self.az("vm", "show", "-d", "-g", rg, "-n", rg, "--query", "powerState", json_out=False) or "")
+
+    def start_if_stopped(self, rg: str) -> bool:
+        """Start the VM when it is deallocated or stopped (auto-shutdown at the TTL, or by hand). True if
+        it was started; False when it is running (the failure was something else)."""
+        st = self.power(rg).lower()
+        if not any(w in st for w in ("deallocat", "stopp")):
+            return False
+        try:
+            self.az("vm", "start", "-g", rg, "-n", rg, json_out=False)
+        except ProviderError as e:
+            raise ProviderError(f"box {rg} is {st or 'stopped'} and could not be started: {e}", e.kind) from None
+        deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
+        R.wait_ssh(self.ssh(rg), deadline, "true", sleep=self.sleep)
+        return True
+
+    def on_box(self, rg: str, fn):
+        """fn(ssh); when ssh could not reach the box and the VM is found deallocated, start it, then once more."""
+        try:
+            return fn(self.ready(rg))
+        except ProviderError as e:
+            if e.kind not in ("outage", "transfer") or not self.start_if_stopped(rg):
+                raise
+        return fn(self.ssh(rg))
 
     # ------------------------------------------------------------ ops
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
-        return self.ready(str(req["id"])).exec(req, on_output)
+        return self.on_box(str(req["id"]), lambda s: s.exec(req, on_output))
 
     def op_put(self, req: dict) -> dict:
         if not os.path.exists(str(req["local"])):
             raise ProviderError(f"no such local path: {req['local']}", "bad_request")
-        return self.ready(str(req["id"])).put(req)
+        return self.on_box(str(req["id"]), lambda s: s.put(req))
 
     def op_get(self, req: dict) -> dict:
-        return self.ready(str(req["id"])).get(req)
+        return self.on_box(str(req["id"]), lambda s: s.get(req))
 
     def op_extend(self, req: dict) -> dict:
         rg = str(req["id"])
