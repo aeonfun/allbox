@@ -220,17 +220,17 @@ def test_failed_create_deletes_its_group(prov, az):
 
 
 def test_refuses_foreign_and_untagged_groups(prov, az):
-    az.add_group("mfs-workloads", {"owner": "someone"})
+    az.add_group("prod-workloads", {"owner": "someone"})
     az.add_group("allbox-untagged", {})
     az.add_group("allbox-wrongtag", {"allbox": "0"})
-    for rg in ("mfs-workloads", "allbox-untagged", "allbox-wrongtag", "allbox-../x"):
+    for rg in ("prod-workloads", "allbox-untagged", "allbox-wrongtag", "allbox-../x"):
         for op in ("destroy", "exec", "extend"):
             with pytest.raises(ProviderError) as ei:
                 prov.call(op, {"id": rg, "cmd": "true", "life_s": 60})
             assert "refused" in str(ei.value)
     assert az.cmds("group", "delete") == []
     # a group not named allbox-* is refused before any az call
-    assert all(c[3] != "mfs-workloads" for c in az.calls if len(c) > 3)
+    assert all(c[3] != "prod-workloads" for c in az.calls if len(c) > 3)
     assert {g["properties"]["provisioningState"] for g in az.groups.values()} == {"Succeeded"}
 
 
