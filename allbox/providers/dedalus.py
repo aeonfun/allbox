@@ -96,7 +96,9 @@ class DedalusProvider(Provider):
         needs=[],
         extra="dedalus",
         notes="Disk survives sleep, no 24 h cap. Plan caps the machine count (asleep ones too).",
-        price=Price(vcpu_hour=0.04536, gib_hour=0.01458),
+        # https://docs.dedaluslabs.ai/dcs/dm/pricing, checked 2026-12-09: $0.04536/vCPU-h, $0.01458/GiB-h while
+        # awake; storage past the plan allowance $0.0001/GiB-h, asleep too (counted here for all of it).
+        price=Price(vcpu_hour=0.04536, gib_hour=0.01458, disk_gib_hour=0.0001),
     )
 
     opener = None

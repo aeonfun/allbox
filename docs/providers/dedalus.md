@@ -22,8 +22,14 @@ How it works:
   own record (`STATE/providers/dedalus/boxes.jsonl`: id, labels, created_at) and writes
   `/var/lib/allbox/owner` in the guest. A machine not in that record is never acted on.
 - `allbox` sends every POST and DELETE with an `Idempotency-Key`, and sends it again with the same key
-  after a 5xx, 429 or lost answer, so a create never makes two machines.
+  after a 5xx, 429 or lost answer, so a create never makes two machines. A create is sent again for about
+  2 minutes, so a machine made while answers were lost is learned (the key replays it). If no answer ever
+  comes, the error names the Idempotency-Key so you can find a machine made all the same.
+- A failed create deletes its machine, tried 3 times. If that still fails, the error carries the machine
+  id (`box_id`), so the ledger keeps the row live and `allbox rm` / `allbox reap` delete it.
 - exec runs as root with `timeout -k 10 N`; past `--timeout` it exits 124. Output comes at the end.
+  `--env` values go in the execution's `stdin` field and are read by the shell, never in its `command`
+  (they still pass through the Dedalus API in that request body).
 - put/get move a tar.gz through executions (there is no file API): fine for a few MB, slow for big trees.
 - `pause` = sleep, `resume` = wake. exec, put and get wake a sleeping box first.
 - No provider lifetime: the allbox reaper (or `allbox reap`) deletes at TTL. Delete is `?force=true`
@@ -41,4 +47,6 @@ Gotchas seen live:
   back (the last 1 MiB is kept).
 - No egress control, no snapshots, no nested virtualization (`/dev/kvm`).
 - The API's CDN refuses Python's default user agent, so allbox sends its own.
-- Price: about $0.045 per vCPU hour and $0.015 per GiB hour while awake; asleep = storage only.
+- Price (https://docs.dedaluslabs.ai/dcs/dm/pricing, checked 2026-12-09): $0.04536 per vCPU hour and
+  $0.01458 per GiB hour while awake; storage past the plan allowance $0.0001 per GiB hour, asleep too.
+  The estimate counts the whole disk at that rate.

@@ -35,9 +35,21 @@ How it works:
   `open` = default outbound. `package` is not offered: an NSG matches IP ranges, not host names.
 - Inbound: SSH (22) only from this machine's public IPv4. When your IP moves, the next exec/put/get moves
   the rule.
-- Life: an Azure auto-shutdown (deallocate) at create + TTL, as a daily UTC time (so at most 24 h ahead),
-  stops compute billing even when this machine is off. Deletion at the TTL is the allbox reaper (or
-  `allbox reap`). `extend` moves the shutdown time.
+- Life: deletion at the TTL is the allbox reaper (or `allbox reap`). A TTL up to 24 h also sets an Azure
+  auto-shutdown (deallocate) at the TTL, which stops compute billing even when this machine is off (disk
+  and public IP still bill until the group is deleted). Azure's schedule is a daily UTC time, so a TTL over
+  24 h or a kept box gets **no** auto-shutdown (it would deallocate the box every day mid-run): the reaper
+  is then the only end. `extend` sets the new time, or turns the schedule off for a longer window.
+- exec/put/get that cannot reach a box check its power state: a deallocated or stopped VM is started
+  (`az vm start`, about 1 to 2 minutes) and the call runs once more; a start that fails says so.
+- A failed create deletes its group, tried 3 times. If that still fails, the error carries the group name
+  (`box_id`), so the ledger keeps it and `allbox rm` / `allbox reap` delete it. The same goes for the
+  group of a region that refused the size: create then stops instead of trying the next region.
+- exec env (`--env`) goes over ssh's stdin as `export` lines and is read by the remote shell: it is never
+  in the remote command line or the guest's process list. get streams the archive to a local file, so
+  any size works.
+- SSH trusts the box's host key on first use (`StrictHostKeyChecking=accept-new`, a per-box known_hosts
+  file dropped at destroy): a man in the middle on the very first connection after create is not caught.
 - A per-box SSH key and the box IP live under `STATE/providers/azure/keys/<group>/`, removed at destroy.
 - `ls --all` also shows every other VM the login can see as `group/vm`, read only.
 
@@ -46,5 +58,8 @@ Gotchas:
 - A new subscription has a small regional core quota (often 10 or 20 vCPU per family); big sizes fail with
   kind `quota` until you raise it in the portal.
 - Create takes about 2 to 4 minutes (group, NSG, VM, cloud-init).
-- Prices in the size table are eastus pay-as-you-go list prices, an estimate only; the cost cap uses
-  the per vCPU and per GB rates in `CAPS.price`.
+- Prices in the size table are eastus pay-as-you-go Linux list prices (retail prices API, checked
+  2026-12-09), an estimate only. The cost cap uses the per vCPU and per GB rates in `CAPS.price`; create
+  also answers the chosen size's own rate as `rate_usd_h`.
+- `az vm create` in a new VNet can make Azure create `NetworkWatcherRG` / `NetworkWatcher_<region>` in
+  the subscription (Azure's own, free). allbox did not ask for it and never deletes it.
