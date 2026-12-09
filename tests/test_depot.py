@@ -154,7 +154,9 @@ def fake(monkeypatch):
 
 def prov(**cfg):
     p = mod.DepotProvider(KEY, cfg)
-    p.sleep = lambda s: None
+    now = [0.0]
+    p.clock = lambda: now[0]
+    p.sleep = lambda s: now.__setitem__(0, now[0] + s)
     return p
 
 
@@ -229,18 +231,32 @@ def test_create_kills_box_when_mkwork_fails(fake):
 
 def test_exec_cwd_env_timeout_stream(fake):
     sid = fake.add(ours())
-    fake.run_answer = lambda c: (7, "out\n", "err\n")
+    secret = "s3cr3t-value"
+    fake.run_answer = lambda c: (
+        (0, "/tmp/allbox-env.Ab12Cd34\n", "") if c.startswith("mktemp") else (7, "out\n", "err\n")
+    )
     got = []
     r = prov().call(
         "exec",
-        {"id": sid, "cmd": "make", "cwd": "/work", "env": {"A": "1"}, "timeout_s": 30},
+        {"id": sid, "cmd": "make", "cwd": "/work", "env": {"A": secret}, "timeout_s": 30},
         lambda s, d: got.append(s),
     )
     assert r == {"exit": 7, "stdout": "out\n", "stderr": "err\n"}
-    args = [b for m, b in fake.calls if m == "RunCommand"][0][0]["args"]
+    runs = [b[0]["args"] for m, b in fake.calls if m == "RunCommand"]
+    args = runs[-1]
     assert args[:3] == ["-k", "10", "30"] and args[3:5] == ["/bin/bash", "-lc"]
-    assert args[5] == "export A=1; cd /work && make"
+    assert args[5] == ". /tmp/allbox-env.Ab12Cd34/env || exit 125; rm -rf /tmp/allbox-env.Ab12Cd34; cd /work && make"
+    assert fake.files["/tmp/allbox-env.Ab12Cd34/env"] == f"export A={secret}\n".encode()
+    assert secret not in json.dumps(runs)  # never in a RunCommand request
     assert got == ["stdout", "stderr"]
+
+
+def test_exec_refuses_bad_env_name(fake):
+    sid = fake.add(ours())
+    with pytest.raises(ProviderError) as e:
+        prov().call("exec", {"id": sid, "cmd": "true", "env": {"A;rm -rf /": "1"}})
+    assert e.value.kind == "bad_request"
+    assert not [m for m, _ in fake.calls if m == "RunCommand"]
 
 
 def test_exec_timeout_is_124(fake):
@@ -278,7 +294,7 @@ def test_put_get_round_trip(fake, tmp_path):
         t.add(str(src), arcname="a.txt")
 
     def pack(c):
-        if c.startswith("set -e; test -e"):
+        if "tar -czf" in c:
             fake.files[c.split("tar -czf ")[1].split()[0]] = buf.getvalue()
             return 0, "FILE\n", ""
         return 0, "", ""
@@ -289,12 +305,101 @@ def test_put_get_round_trip(fake, tmp_path):
     assert dst.read_text() == "hello"
 
 
-def test_get_missing_path_is_gone(fake, tmp_path):
+def test_get_missing_path_is_bad_request(fake, tmp_path):
     sid = fake.add(ours())
-    fake.run_answer = lambda c: (3, "", "")
+    seen = []
+    fake.run_answer = lambda c: (seen.append(c), (3, "", ""))[1]
     with pytest.raises(ProviderError) as e:
         prov().call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "x")})
-    assert e.value.kind == "gone"
+    assert e.value.kind == "bad_request"
+    # live: a login bash on Depot exits 1 for `set -e; test -e X || exit 3`, so the check runs before set -e
+    assert seen[0].startswith("test -e /nope || exit 3; set -e;")
+
+
+def test_list_all_drops_a_just_killed_box_the_list_still_shows(fake):
+    """Live smoke: `ls --all` right after rm still showed the box (ListSandboxes lags a kill)."""
+    sid = fake.add(ours())
+    fake.add("foreign-box")
+    fake.boxes[sid]["status"] = "SANDBOX_STATUS_CANCELLED"
+    orig = fake.h_ListSandboxes
+    fake.h_ListSandboxes = lambda b: json.dumps(
+        {"sandboxes": [{**s, "status": "SANDBOX_STATUS_RUNNING"} for s in fake.boxes.values()]}
+    ).encode()
+    try:
+        ids = [b["id"] for b in prov().call("list", {})["boxes"]]
+    finally:
+        fake.h_ListSandboxes = orig
+    assert sid not in ids and len(ids) == 1
+
+
+def test_create_lost_answer_waits_for_lagging_list(fake):
+    """ListSandboxes shows the box only after ~30 s: still found, CreateSandbox sent once."""
+    seen = {"lists": 0}
+
+    def lost(b):
+        sid = fake.add(b["name"], env=b["env"])
+        fake.boxes[sid]["status"] = "HIDDEN"  # not listed yet
+        raise http_err(504, "deadline_exceeded", "timeout")
+
+    orig_list = fake.h_ListSandboxes
+
+    def lagging(b):
+        seen["lists"] += 1
+        if seen["lists"] == 6:
+            for s in fake.boxes.values():
+                if s["status"] == "HIDDEN":
+                    s["status"] = "SANDBOX_STATUS_RUNNING"
+        return orig_list(b)
+
+    fake.h_CreateSandbox = lost
+    fake.h_ListSandboxes = lagging
+    out = prov().call("create", create_req())
+    assert out["id"] == "sb-1"
+    assert sum(1 for m, _ in fake.calls if m == "CreateSandbox") == 1
+
+
+def test_create_resend_kills_twin(fake):
+    """The lost box shows up only after the resend made a second one: the twin is killed, one box lives."""
+    orig = fake.h_CreateSandbox
+    state = {"n": 0}
+
+    def flaky(b):
+        state["n"] += 1
+        if state["n"] == 1:
+            sid = fake.add(b["name"], env=b["env"])
+            fake.boxes[sid]["status"] = "HIDDEN"
+            raise http_err(503, "unavailable", "down")
+        for s in fake.boxes.values():  # now the first one is listed too
+            if s["status"] == "HIDDEN":
+                s["status"] = "SANDBOX_STATUS_RUNNING"
+        return orig(b)
+
+    fake.h_CreateSandbox = flaky
+    out = prov().call("create", create_req())
+    live = [s for s in fake.boxes.values() if s["status"] == "SANDBOX_STATUS_RUNNING"]
+    assert [s["sandboxId"] for s in live] == [out["id"]]
+
+
+def test_create_cleanup_failure_carries_box_id(fake):
+    fake.run_answer = lambda c: (1, "", "denied")
+    fake.fail["KillSandbox"] = [http_err(503, "unavailable", "down")] * 3
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", create_req())
+    assert e.value.box_id == "sb-1" and "cleanup of box sb-1 failed" in str(e.value)
+
+
+def test_put_5mb_round_trip_in_chunks(fake, tmp_path):
+    import os
+
+    sid = fake.add(ours())
+    src = tmp_path / "big.bin"
+    src.write_bytes(os.urandom(5 * 1024 * 1024))
+    prov().call("put", {"id": sid, "local": str(src), "remote": "/work/big.bin"})
+    writes = [b for m, b in fake.calls if m == "WriteFile"]
+    assert len(writes[0]) > 5  # init + several 1 MiB chunks
+    data = list(fake.files.values())[0]
+    with tarfile.open(fileobj=stdio.BytesIO(data), mode="r:gz") as t:
+        assert t.extractfile("big.bin").read() == src.read_bytes()
 
 
 def test_get_file_api(fake, tmp_path):

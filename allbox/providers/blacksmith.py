@@ -4,8 +4,9 @@ See docs/providers/blacksmith.md.
 Driven through the `blacksmith` CLI on your own login (`blacksmith auth login`; auth "cli", no key handled
 here). Needs `blacksmith` and `git`. Options: repo (owner/name, required), workflow (a Testbox workflow on
 that repo, default blacksmith-testbox.yml; template in docs/providers/blacksmith-testbox.yml), ref (main),
-org (the repo's owner), job, size {cpu, mem_gib, disk_gib} (the runner label's size), arch (x64),
-wait (a command's wait for a fresh box, 15m), cli.
+org (the repo's owner), job, size {cpu, mem_gib, disk_gib} (the runner label's size; it sets the caps, so a
+bigger label raises them and config max can only lower them), arch (x64), wait (a command's wait for a fresh
+box, 15m), cli.
 
 - create = `testbox warmup <workflow> --ref R --idle-timeout MIN` (prints a tbx_ id), then a setup run that
   makes /work. exec = `testbox run --id ID SCRIPT`; get = `testbox download`; destroy = `testbox stop`;
@@ -17,15 +18,19 @@ wait (a command's wait for a fresh box, 15m), cli.
 - A Testbox has no labels: caps.labels is False and the allbox ledger is the owner record. This provider
   also keeps its own record (STATE/providers/blacksmith/boxes.json) and acts only on tbx_ ids; list shows
   others' running boxes on the workflow with no labels (read only).
-- Life: life_s becomes the idle timeout (rounded up to minutes); the workflow's timeout-minutes (120 in the
-  template) ends a busy box. network open only (an Actions runner).
+- Life: native_ttl is False, so the host's reaper stops the box at its TTL (testbox stop). The warmup's idle
+  timeout is a backstop that never runs past the TTL (life_s rounded down to minutes, at least 1); the
+  workflow's timeout-minutes (120 in the template) is the hard end. network open only (an Actions runner).
+- exec env goes in its own file next to the script (both in a fresh 0700 dir in the box), sourced and removed
+  before the command: no value is ever on a command line or in the CLI's argv.
+- Price (www.blacksmith.sh/pricing, checked 2026-12-09): x64 $0.004 a minute per 2 vCPU = 0.12 per
+  vCPU-hour; arm64 $0.0025 a minute per 2 vCPU = 0.075 per vCPU-hour.
 """
 
 from __future__ import annotations
 
 import fcntl
 import json
-import math
 import os
 import re
 import secrets
@@ -39,10 +44,14 @@ import time
 from .. import LABEL, keys
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, cap_text, need_mode
 from . import _remote as R
+from . import _safe
 
 BOX_ID = re.compile(r"\btbx_[A-Za-z0-9_-]+\b")
 LIVE = {"queued", "pending", "starting", "in_progress", "ready", "running", "hydrating"}
 DEFAULT_SIZE = {"cpu": 2, "mem_gib": 7, "disk_gib": 74}  # blacksmith-2vcpu-ubuntu-2404
+# Per vCPU-hour, www.blacksmith.sh/pricing (checked 2026-12-09): x64 $0.004/min and arm64 $0.0025/min per 2 vCPU.
+VCPU_HOUR = {"x64": 0.12, "arm64": 0.075}
+NO_PATH = 3  # get: exit code of the box script when the path is missing
 
 
 def run_cli(argv: list[str], cwd: str | None, timeout: float) -> tuple[int, str, str]:
@@ -84,7 +93,7 @@ class BlacksmithProvider(Provider):
         ops=["create", "exec", "put", "get", "destroy", "list"],
         labels=False,
         docker=True,
-        native_ttl=True,
+        native_ttl=False,
         general=False,
         max_cpu=2,
         max_mem_gib=7,
@@ -94,15 +103,28 @@ class BlacksmithProvider(Provider):
         auth="cli",
         needs=["bin:blacksmith", "bin:git"],
         extra="blacksmith",
-        notes="Runner size follows the testbox workflow's runner label; set options.size and config max to match.",
-        price=Price(vcpu_hour=0.12),
+        notes="Caps follow options.size (the workflow's runner label) and options.arch; config max only lowers them.",
+        price=Price(vcpu_hour=VCPU_HOUR["x64"]),
     )
 
     runner = staticmethod(run_cli)  # tests swap these
     popen = staticmethod(subprocess.Popen)
 
     def capabilities(self) -> Capabilities:
-        return self.CAPS
+        """Caps from options.size and options.arch: a bigger runner label raises them, config max lowers them."""
+        from dataclasses import replace
+
+        if not (self.config.get("size") or self.config.get("arch")):
+            return self.CAPS
+        size, arch = self.size(), self.arch()
+        return replace(
+            self.CAPS,
+            arch=[arch],
+            max_cpu=size["cpu"],
+            max_mem_gib=size["mem_gib"],
+            max_disk_gib=size["disk_gib"],
+            price=Price(vcpu_hour=VCPU_HOUR.get(arch, VCPU_HOUR["x64"])),
+        )
 
     def call(self, op: str, req: dict, on_output: OutputFn | None = None) -> dict:
         try:
@@ -132,6 +154,12 @@ class BlacksmithProvider(Provider):
     def size(self) -> dict:
         s = {**DEFAULT_SIZE, **(self.config.get("size") or {})}
         return {k: float(s[k]) if float(s[k]) % 1 else int(float(s[k])) for k in DEFAULT_SIZE}
+
+    def arch(self) -> str:
+        a = str(self.config.get("arch") or "x64")
+        if a not in VCPU_HOUR:
+            raise ProviderError(f"blacksmith: options.arch must be x64 or arm64, not {a!r}", "bad_request")
+        return a
 
     def exe(self) -> str:
         return str(self.config.get("cli") or "blacksmith")
@@ -188,6 +216,13 @@ class BlacksmithProvider(Provider):
             raise ProviderError(f"refused {bid!r}: not a Testbox id (tbx_...)", "bad_request")
         return bid
 
+    def lock_file(self, bid: str):
+        """The per-box lock, in our 0700 state dir (never a shared /tmp path), opened without following links."""
+        d = R.state(self.name) / "locks"
+        d.mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(str(d / f"{self.check_id(bid)}.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        return os.fdopen(fd, "r+")
+
     # ------------------------------------------------------------ box status
 
     def status(self, bid: str) -> str:
@@ -234,7 +269,7 @@ class BlacksmithProvider(Provider):
             f'{{ {lim}bash "$d"/{name}; rc=$?; cd /; rm -rf "$d"; exit $rc; }}'
         )
         d = self.repo_dir({name: script.encode(), **(extra or {})})
-        lk = open(os.path.join(tempfile.gettempdir(), f"{LABEL}-blacksmith-{bid}.lock"), "w")  # noqa: SIM115
+        lk = self.lock_file(bid)
         fcntl.flock(lk, fcntl.LOCK_EX)
         argv = [self.exe(), "testbox", "run", "--id", bid, "--org", self.org()]
         argv += ["--wait-timeout", str(self.config.get("wait") or "15m"), wrapper]
@@ -302,7 +337,7 @@ class BlacksmithProvider(Provider):
     def op_create(self, req: dict) -> dict:
         need_mode(self.CAPS, req.get("network") or "open")
         arch = req.get("arch") or "x64"
-        if arch != str(self.config.get("arch") or "x64"):
+        if arch != self.arch():
             raise ProviderError(f"the Testbox workflow's runner is not {arch} (options.arch)", "unsupported")
         if req.get("image") or req.get("from"):
             raise ProviderError("a Testbox runs the workflow's runner image only (no image or snapshot)", "image")
@@ -310,7 +345,7 @@ class BlacksmithProvider(Provider):
         for k in ("cpu", "mem_gib", "disk_gib"):
             if float(req.get(k) or 0) > float(size[k]):
                 raise ProviderError(f"asked {k} {req.get(k)} > the Testbox runner's {size[k]}", "size")
-        idle = max(1, math.ceil(int(req.get("life_s") or 3600) / 60))
+        idle = max(1, int(req.get("life_s") or 3600) // 60)  # backstop only: never past the TTL
         args = ["testbox", "warmup", self.workflow(), "--ref", self.ref(), "--idle-timeout", str(idle)]
         if self.config.get("job"):
             args += ["--job", str(self.config["job"])]
@@ -336,19 +371,21 @@ class BlacksmithProvider(Provider):
             c, _, e = self.run_box(bid, f"set -e\n{R.MKWORK}\n", 300)
             if c:
                 raise ProviderError(f"box setup (mkdir /work) failed: {e[-300:]}", "other")
-        except BaseException:
-            try:
-                self.op_destroy({"id": bid})
-            except Exception:  # noqa: BLE001 - the idle timeout ends it anyway
-                pass
+        except BaseException as e:  # never leave a half made box: stop it, or hand its id back
+            _safe.cleanup_or_raise(e, bid, lambda: self.op_destroy({"id": bid}))
             raise
         return {"id": bid, **size}
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         bid = self.check_id(str(req["id"]))
         t = int(req.get("timeout_s") or 600)
-        line = R.shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", req.get("env"))
-        code, out, err = self.run_box(bid, line, t, on_output=on_output)
+        env = _safe.check_env(req.get("env"))
+        extra, line = {}, R.shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", None)
+        if env:  # values in a file beside the script (the run's 0700 dir), sourced and removed first
+            name = f".{LABEL}-{secrets.token_hex(6)}.env"
+            extra[name] = _safe.env_file(env)
+            line = f". ./{name} || exit 125; rm -f ./{name}; {line}"
+        code, out, err = self.run_box(bid, line, t, extra, on_output=on_output)
         return {"exit": code, "stdout": cap_text(out), "stderr": cap_text(err)}
 
     def op_put(self, req: dict) -> dict:
@@ -372,9 +409,12 @@ class BlacksmithProvider(Provider):
         bid = self.check_id(str(req["id"]))
         remote = str(req["remote"])
         tgz = f"/var/tmp/{LABEL}-{secrets.token_hex(6)}.tgz"
-        code, out, err = self.run_box(bid, R.pack_remote_cmd(remote, tgz), 1800)
+        q = shlex.quote(remote.rstrip("/") or "/")
+        code, out, err = self.run_box(bid, f"test -e {q} || exit {NO_PATH}; " + R.pack_remote_cmd(remote, tgz), 1800)
+        if code == NO_PATH:
+            raise ProviderError(keys.scrub(f"no such path in the box: {remote}"), "bad_request")
         if code:
-            raise ProviderError(keys.scrub(f"get {remote}: no such path or tar failed: {err[-300:]}"), "gone")
+            raise ProviderError(keys.scrub(f"get {remote}: tar failed: {err[-300:]}"), "transfer")
         tmp = tempfile.mkdtemp(prefix=f"{LABEL}-bs-get-")
         try:
             try:

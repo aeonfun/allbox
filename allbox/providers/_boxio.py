@@ -59,7 +59,10 @@ def shell_cmd(cmd: str, cwd: str | None = None, env: dict | None = None) -> str:
 def wrap(op: str, e: BaseException, name: str) -> ProviderError:
     """Any SDK or HTTP error as a ProviderError: scrubbed text, kind from classify(), outage in put/get = transfer."""
     if isinstance(e, ProviderError):
-        return ProviderError(keys.scrub(str(e)), e.kind)
+        out = ProviderError(keys.scrub(str(e)), e.kind)
+        if getattr(e, "box_id", None):  # a failed create whose box is still there (see _safe.orphan)
+            out.box_id = e.box_id
+        return out
     kind = classify(e)
     if kind == "outage" and op in TRANSFER_OPS:
         kind = "transfer"

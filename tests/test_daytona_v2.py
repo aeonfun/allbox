@@ -290,7 +290,7 @@ def test_put_get(fake, tmp_path):
     fake["answer"] = lambda argv: (3, "", "")
     with pytest.raises(ProviderError) as e:
         prov().call("get", {"id": sb, "remote": "/nope", "local": str(tmp_path / "x")})
-    assert e.value.kind == "gone"
+    assert e.value.kind == "bad_request"
 
 
 def test_list_filter_destroy_gone(fake):
@@ -332,3 +332,98 @@ def test_errors_kinds_scrubbed(fake, monkeypatch):
     with pytest.raises(ProviderError) as e:
         mod.DaytonaV2(KEY, {}).call("create", create_req(network="weird"))
     assert e.value.kind == "bad_request"
+
+
+def test_create_from_snapshot_applies_closed_network(fake):
+    out = prov().call("create", create_req(network="none", **{"from": "snap-1"}))
+    pol = [c for c in fake["calls"] if c[0] == "policy"]
+    assert pol and pol[0][1]["block_all"] is True and pol[0][2] == "e1"
+    assert ("delete", out["id"]) not in fake["calls"]
+    order = [c[0] for c in fake["calls"]]
+    assert order.index("policy") < order.index("start")  # network closed before anything runs in the box
+
+
+def test_create_error_after_box_made_deletes_it_by_ref(fake, monkeypatch):
+    import allbox.providers.daytona as m
+
+    sdk = m._sdk2()
+    client = sdk.root.Daytona({"api_key": KEY}).v2
+    cls = type(client)
+    orig = cls.create
+
+    def made_then_timeout(self, image=None, **kw):
+        orig(self, image, **kw)
+        raise ServiceUnavailableError("wait for started ran out")
+
+    monkeypatch.setattr(cls, "create", made_then_timeout)
+    with pytest.raises(ProviderError):
+        prov().call("create", create_req())
+    assert ("delete", "sb-1") in fake["calls"]
+
+
+def test_create_cleanup_failure_keeps_box_id(fake, monkeypatch):
+    fake["answer"] = lambda argv: (1, "", "denied")  # mkdir /work fails
+    import allbox.providers.daytona as m
+
+    cls = type(m._sdk2().root.Daytona({"api_key": KEY}).v2)
+
+    def no_delete(self, sid, timeout=60):
+        raise ServiceUnavailableError("down")
+
+    monkeypatch.setattr(cls, "delete", no_delete)
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", create_req())
+    assert e.value.box_id == "sb-1" and "cleanup of box sb-1 failed" in str(e.value)
+
+
+def test_put_5mb_round_trip(fake, tmp_path):
+    import io as _io
+    import os
+    import tarfile
+
+    sid = prov().call("create", create_req())["id"]
+    src = tmp_path / "big.bin"
+    src.write_bytes(os.urandom(5 * 1024 * 1024))
+    prov().call("put", {"id": sid, "local": str(src), "remote": "/work/big.bin"})
+    data = [v for k, v in fake["files"].items() if k.endswith(".tgz")][0]
+    with tarfile.open(fileobj=_io.BytesIO(data), mode="r:gz") as t:
+        assert t.extractfile("big.bin").read() == src.read_bytes()
+
+
+def test_real_sdk_call_shapes(fake):
+    """Every kwarg the provider passed to the fake binds to the real 2.x SDK's signature."""
+    import inspect
+
+    pytest.importorskip("daytona")
+    real = pytest.importorskip("daytona.v2")
+    from daytona.v2._sync.daytona import Daytona as RealClient
+
+    prov().call("create", create_req(network="package", hosts=["a.example"], disk_gib=5))
+    prov().call("create", create_req(**{"from": "snap-1"}))
+    p = prov()
+    sid = p.call("create", create_req())["id"]
+    p.call("exec", {"id": sid, "cmd": "true", "cwd": "/work", "env": {"A": "1"}, "timeout_s": 5})
+    p.call("network", {"id": sid, "network": "none"})
+    p.call("extend", {"id": sid, "life_s": 600})
+    for c in fake["calls"]:
+        if c[0] == "create":
+            inspect.signature(RealClient.create).bind(None, c[1], **c[2])
+        elif c[0] == "create_from_snapshot":
+            inspect.signature(RealClient.create_from_snapshot).bind(None, c[1], **c[2])
+        elif c[0] == "start":
+            inspect.signature(real.ProcessService.start).bind(None, argv=c[1], cwd=c[2], env=c[3])
+        elif c[0] == "policy":
+            inspect.signature(real.Sandbox.update_network_policy).bind(None, network_policy=c[1], if_match=c[2])
+        elif c[0] == "lifecycle":
+            inspect.signature(real.Sandbox.update_lifecycle_policy).bind(
+                None, timeout_seconds=c[1], on_timeout="delete"
+            )
+    inspect.signature(RealClient.delete).bind(None, "sb-1", timeout=120)
+    inspect.signature(real.FileSystemService.write_bytes).bind(None, "/tmp/x", b"x")
+    inspect.signature(real.FileSystemService.read_bytes).bind(None, "/tmp/x")
+    inspect.signature(real.ProcessHandle.stream_logs).bind(None, cursor=None)
+    inspect.signature(real.ProcessHandle.wait).bind(None, timeout=30)
+    inspect.signature(real.ProcessHandle.kill).bind(None, signal="KILL")
+    inspect.signature(real.PortsService.signed_preview_link).bind(None, 8080, expires_in_seconds=3600)
+    inspect.signature(real.Sandbox.wait).bind(None, until="started", timeout=120)
+    inspect.signature(real.Resources).bind(cpu=1, memory=1, disk=5)

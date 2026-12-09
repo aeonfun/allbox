@@ -48,12 +48,13 @@ from urllib.parse import urlparse
 
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode, package_hosts
 from . import _boxio as io
+from . import _safe
 
 DEFAULT_API_URL = "https://app.daytona.io/api"
 DEFAULT_IMAGE = "python:3.12-slim"
 DEFAULT_SNAPSHOT_SIZE = (1, 1, 3)  # vCPU, GiB, GiB disk of Daytona's default snapshot
 MAX_PACKAGE_HOSTS = 100  # Daytona's limit on domain_allow_list entries
-DONE = {"destroyed", "destroying", "error", "build_failed"}
+DONE = {"destroyed", "destroying"}  # error and build_failed boxes are listed and deleted (they may hold disk)
 SYNC_MAX = 60
 POLL_CALL_S = 30
 GRACE_S = 60
@@ -90,18 +91,42 @@ V2_ERROR_KINDS = (
 
 
 def _sdk():
-    """The 0.x-style module: `daytona` 0.x itself, or `daytona.v0` in a 2.x SDK."""
+    """The 0.x-style types: `daytona` 0.x itself, or `daytona.v0` in a 2.x SDK (whose root raises ImportError,
+    not AttributeError, for a name it does not export)."""
     try:
         import daytona
     except ImportError as e:  # pragma: no cover - depends on the extra
         raise ProviderError("daytona SDK missing: pip install 'allbox[daytona]'", "unsupported") from e
-    if hasattr(daytona, "CreateSandboxFromSnapshotParams"):
+    if _is_0x(daytona):
         return daytona
     try:
         import daytona.v0 as v0  # type: ignore[import-not-found]
     except ImportError as e:  # pragma: no cover
-        raise ProviderError("this daytona SDK has no 0.x client: pip install 'daytona<1'", "unsupported") from e
+        raise ProviderError("this daytona SDK has no 0.x client: pip install 'daytona[v0-sdk]'", "unsupported") from e
     return v0
+
+
+def _v1_client(secret: str, url: str, target: str):
+    """The older platform's client: a 0.x SDK's Daytona, or a 2.x SDK's `Daytona(...).v0` (app.daytona.io only)."""
+    import daytona
+
+    if _is_0x(daytona):
+        return daytona.Daytona(daytona.DaytonaConfig(api_key=secret, api_url=url, target=target))
+    _sdk()  # the v0 extra is there
+    if url.rstrip("/") != str(getattr(daytona, "V0_API_URL", DEFAULT_API_URL)).rstrip("/"):
+        raise ProviderError(
+            f"daytona api_url {url} needs the 0.x SDK (the 2.x SDK's v0 client talks to app.daytona.io only): "
+            "pip install 'daytona<1'",
+            "unsupported",
+        )
+    return daytona.Daytona(daytona.DaytonaConfig(api_key=secret)).v0  # target goes per create (see op_create)
+
+
+def _is_0x(mod) -> bool:
+    try:
+        return getattr(mod, "CreateSandboxFromSnapshotParams", None) is not None
+    except ImportError:
+        return False
 
 
 def _sdk2():
@@ -154,8 +179,9 @@ CAPS_V1 = Capabilities(
     key_env=["DAYTONA_API_KEY"],
     needs=["py:daytona"],
     extra="daytona",
-    notes="Default org tier caps 4 vCPU / 8 GiB / 10 GiB; higher tiers allow more (set config max).",
-    price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
+    notes="Default org tier caps 4 vCPU / 8 GiB / 10 GiB; a higher tier: options.tier_max = {cpu, mem_gib, disk_gib}.",
+    # www.daytona.io/pricing, checked 2026-12-09: $0.0504/vCPU-h, $0.0162/GiB-h, disk $0.000108/GiB-h past 5 GiB free
+    price=Price(vcpu_hour=0.0504, gib_hour=0.0162, disk_gib_hour=0.000108),
 )
 
 
@@ -179,7 +205,8 @@ CAPS_V2 = Capabilities(
     needs=["py:daytona"],
     extra="daytona",
     notes="Current platform (api.daytona.com). options.platform = v1 for the older app.daytona.io API.",
-    price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
+    # www.daytona.io/pricing, checked 2026-12-09: $0.0504/vCPU-h, $0.0162/GiB-h, disk $0.000108/GiB-h past 5 GiB free
+    price=Price(vcpu_hour=0.0504, gib_hour=0.0162, disk_gib_hour=0.000108),
 )
 
 
@@ -230,11 +257,23 @@ class DaytonaV1(DaytonaProvider):
 
     # ------------------------------------------------------------ helpers
 
+    def capabilities(self) -> Capabilities:
+        """options.tier_max = {cpu, mem_gib, disk_gib} raises the per-box caps to a higher org tier's."""
+        tm = self.config.get("tier_max") or {}
+        if not tm:
+            return self.CAPS
+        from dataclasses import replace
+
+        return replace(
+            self.CAPS,
+            max_cpu=float(tm.get("cpu") or self.CAPS.max_cpu),
+            max_mem_gib=float(tm.get("mem_gib") or self.CAPS.max_mem_gib),
+            max_disk_gib=float(tm.get("disk_gib") or self.CAPS.max_disk_gib),
+        )
+
     def client(self):
-        sdk = _sdk()
         url = self.config.get("api_url") or os.environ.get("DAYTONA_API_URL") or DEFAULT_API_URL
-        d = sdk.Daytona(sdk.DaytonaConfig(api_key=self.secret, api_url=url, target=self.config.get("target") or "us"))
-        return d
+        return _v1_client(self.secret, url, self.config.get("target") or "us")
 
     def box(self, sid: str):
         try:
@@ -352,6 +391,7 @@ class DaytonaV1(DaytonaProvider):
             auto_delete_interval=-1,
             ttl_minutes=life_min,
             name=req.get("name") or None,
+            target=self.config.get("target") or "us",
         )
         if mode == "none":
             common["network_block_all"] = True
@@ -372,7 +412,13 @@ class DaytonaV1(DaytonaProvider):
         else:
             params = sdk.CreateSandboxFromSnapshotParams(snapshot=snap or None, **common)
         d = self.client()
-        sb = d.create(params, timeout=float(self.config.get("create_timeout_s", 300)))
+        try:
+            sb = d.create(params, timeout=float(self.config.get("create_timeout_s", 300)))
+        except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
+            made = self._find_ref(d, sdk, common["labels"])
+            if made is not None:
+                _safe.cleanup_or_raise(e, made.id, lambda: d.delete(made, timeout=120))
+            raise
         try:
             if not image and (sb.cpu < cpu or sb.memory < mem or sb.disk < disk):
                 raise ProviderError(
@@ -381,15 +427,47 @@ class DaytonaV1(DaytonaProvider):
             r = sb.process.exec(f"sh -c {shlex.quote(io.MKWORK)}", timeout=60)
             if r.exit_code:
                 raise ProviderError("mkdir /work failed: " + (r.result or "")[-300:], "other")
-        except BaseException:
-            d.delete(sb, timeout=120)  # never leave a half made box billing
+        except BaseException as e:  # never leave a half made box billing
+            _safe.cleanup_or_raise(e, sb.id, lambda: d.delete(sb, timeout=120))
             raise
         return {"id": sb.id, "cpu": sb.cpu, "mem_gib": sb.memory, "disk_gib": sb.disk}
+
+    def _find_ref(self, d, sdk, labels: dict):
+        """The box carrying this create's allbox-ref label, or None (also when the listing fails)."""
+        from ..guard import REF_LABEL
+
+        ref = labels.get(REF_LABEL)
+        if not ref:
+            return None
+        try:
+            for sb in d.list(sdk.ListSandboxesQuery(labels={REF_LABEL: ref})):
+                if (sb.labels or {}).get(REF_LABEL) == ref and _state(sb) not in DONE:
+                    return sb
+        except Exception:  # noqa: BLE001 - the pending ledger row still finds it by ref later
+            return None
+        return None
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         sb = self.box(str(req["id"]))
         timeout = req.get("timeout_s") or 0
-        code, out, err = self.sh(sb, io.shell_cmd(str(req["cmd"]), req.get("cwd"), req.get("env")), timeout, on_output)
+        env = _safe.check_env(req.get("env"))
+        env_dir = None
+        if env:  # values go through a 0700 file, never the exec request's command (see _safe)
+            env_dir = _safe.env_dir_of(self.short(sb, _safe.MKENVDIR))
+            try:
+                io.retry(lambda: sb.fs.upload_file(_safe.env_file(env), env_dir + "/env"), sleep=self.sleep)
+            except BaseException:
+                self.short(sb, f"rm -rf {shlex.quote(env_dir)}")
+                raise
+        try:
+            code, out, err = self.sh(sb, _safe.sourced(str(req["cmd"]), req.get("cwd"), env_dir), timeout, on_output)
+        except BaseException:
+            if env_dir:
+                try:
+                    self.short(sb, f"rm -rf {shlex.quote(env_dir)}")
+                except Exception:  # noqa: BLE001 - cleanup only
+                    pass
+            raise
         if code == 124 and timeout:
             err += f"\n[timed out after {timeout}s]"
         return {"exit": int(code), "stdout": out[-CAP:], "stderr": err[-CAP:]}
@@ -408,12 +486,13 @@ class DaytonaV1(DaytonaProvider):
     def op_get(self, req: dict) -> dict:
         sb = self.box(str(req["id"]))
         if req.get("file"):  # one file through the toolbox file API, no tar in the box
-            io.write_file(bytes(sb.fs.download_file(str(req["remote"]))), str(req["local"]))
+            data = _path_read(str(req["remote"]), lambda: sb.fs.download_file(str(req["remote"])))
+            io.write_file(bytes(data), str(req["local"]))
             return {}
         tgz = io.tmp_name()
         code, out, err = self.sh(sb, io.pack_remote_cmd(str(req["remote"]), tgz), 600)
         if code == 3:
-            raise ProviderError(f"no such path in the box: {req['remote']}", "gone")
+            raise ProviderError(f"no such path in the box: {req['remote']}", "bad_request")
         if code:
             raise ProviderError(f"tar of {req['remote']} failed: {err[-300:]}", "transfer")
         data = bytes(sb.fs.download_file(tgz))
@@ -636,24 +715,35 @@ class DaytonaV2(DaytonaProvider):
         )
         d = self.client()
         sdk2 = _sdk2()
-        if req.get("from"):
-            sb = d.create_from_snapshot(str(req["from"]), **kw)
-        else:
-            if mode != "open":
-                kw["network_policy"] = self.policy(mode, req)
-            sb = d.create(
-                req.get("image") or self.config.get("image") or V2_IMAGE, resources=sdk2.v2.Resources(**res), **kw
-            )
+        want = self.policy(mode, req)
+        try:
+            if req.get("from"):  # create_from_snapshot takes no network_policy: it is set right after, below
+                sb = d.create_from_snapshot(str(req["from"]), **kw)
+            else:
+                if mode != "open":
+                    kw["network_policy"] = want
+                sb = d.create(
+                    req.get("image") or self.config.get("image") or V2_IMAGE, resources=sdk2.v2.Resources(**res), **kw
+                )
+        except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
+            ref = labels.get(REF_LABEL)
+            made = self._find_ref(d, ref) if ref else None
+            if made is not None:
+                _safe.cleanup_or_raise(e, made.id, lambda: d.delete(made.id, timeout=120))
+            raise
         try:
             sb.wait(until="started", timeout=120)
             sb.refresh_data()  # the create answer may lack the resources given
+            if req.get("from") and mode != "open":
+                info = sb.get_network_policy()
+                sb.update_network_policy(network_policy=want, if_match=info.etag)
             if mode != "open" or req.get("from"):
-                self.check_policy(sb, mode, self.policy(mode, req))
+                self.check_policy(sb, mode, want)
             code, _, err = self.sh(sb, io.MKWORK, 60)
             if code:
                 raise ProviderError("mkdir /work failed: " + err[-300:], "other")
-        except BaseException:
-            d.delete(sb.id, timeout=120)  # never leave a half made box billing
+        except BaseException as e:  # never leave a half made box billing
+            _safe.cleanup_or_raise(e, sb.id, lambda: d.delete(sb.id, timeout=120))
             raise
         return {
             "id": sb.id,
@@ -662,10 +752,22 @@ class DaytonaV2(DaytonaProvider):
             "disk_gib": _num(sb.disk),
         }
 
+    def _find_ref(self, d, ref: str):
+        """The box carrying this allbox-ref label, or None (also when the listing fails)."""
+        from ..guard import REF_LABEL
+
+        try:
+            for sb in d.iter():
+                if (sb.labels or {}).get(REF_LABEL) == ref and _state(sb) not in DONE_V2:
+                    return sb
+        except Exception:  # noqa: BLE001 - the pending ledger row still finds it by ref later
+            return None
+        return None
+
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         sb = self.box(str(req["id"]))
         timeout = req.get("timeout_s") or 0
-        env = {str(k): str(v) for k, v in (req.get("env") or {}).items()}
+        env = _safe.check_env(req.get("env"))
         code, out, err = self.sh(sb, str(req["cmd"]), timeout, on_output, req.get("cwd"), env)
         if code == 124 and timeout:
             err += f"\n[timed out after {timeout}s]"
@@ -687,12 +789,12 @@ class DaytonaV2(DaytonaProvider):
         sb = self.box(str(req["id"]))
         remote = str(req["remote"])
         if req.get("file"):
-            io.write_file(bytes(sb.fs.read_bytes(remote)), str(req["local"]))
+            io.write_file(bytes(_path_read(remote, lambda: sb.fs.read_bytes(remote))), str(req["local"]))
             return {}
         tgz = io.tmp_name()
         code, out, err = self.sh(sb, io.pack_remote_cmd(remote, tgz), 600)
         if code == 3:
-            raise ProviderError(f"no such path in the box: {remote}", "gone")
+            raise ProviderError(f"no such path in the box: {remote}", "bad_request")
         if code:
             raise ProviderError(f"tar of {remote} failed: {err[-300:]}", "transfer")
         try:
@@ -769,6 +871,16 @@ def _policy_mode(got, want: dict) -> bool:
     if want["block_all"]:
         return block and not domains
     return not block and not domains
+
+
+def _path_read(remote: str, fn):
+    """fn() reading a path in a box already looked up: a not-found is the path, not the box (bad_request)."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        if classify(_kinded(e)) == "gone":
+            raise ProviderError(f"no such path in the box: {remote}", "bad_request") from None
+        raise
 
 
 def _num(v) -> float | int:

@@ -5,8 +5,10 @@ See docs/providers/luxor.md.
 
 - Labels = session metadata plus the tag "allbox"; list filters on metadata here. Metadata keys that look like
   secrets ("token") are rejected by Luxor, so the ref label is never called a token.
-- life_s = max_duration. At max duration Luxor PAUSES the box (no compute billing), it does not kill it; the paused
-  box is dropped after options.pause_retention_s (default 1 h). destroy terminates it either way.
+- TTL: at max_duration Luxor PAUSES a box (it never terminates it), a resume gives it a fresh window and a user pause
+  stops its clock. So allbox does not count on it: native_ttl is off and the host's reaper terminates the box at its
+  TTL. max_duration = life_s stays as a backstop (compute stops then even with no reaper), and the paused box is
+  dropped after options.pause_retention_s (default 600, clamped to 60 s .. 24 h).
 - extend = update(max_duration=life_s), which counts from now (checked live).
 - network none = allow_outbound False; package = per-box allow_domains, only when the workspace has egress allow
   lists enabled by Luxor support (options.egress_allowlist = true adds "package"); open = default.
@@ -23,8 +25,9 @@ import shlex
 import threading
 from datetime import datetime, timezone
 
-from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, need_mode, package_hosts
+from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode, package_hosts
 from . import _boxio as io
+from . import _safe
 
 TERMINAL = {"TERMINATED", "TERMINATING", "FAILED", "ERROR"}
 CREATED = "allbox-created"  # extra metadata key: when the box was made (not a label; list drops it)
@@ -67,7 +70,7 @@ class LuxorProvider(Provider):
         pause=True,
         public_url=True,
         labels=True,
-        native_ttl=True,
+        native_ttl=False,  # max_duration pauses, never terminates: the reaper ends the box at its TTL
         max_cpu=32,
         max_mem_gib=128,
         max_disk_gib=100,
@@ -76,7 +79,9 @@ class LuxorProvider(Provider):
         needs=["py:luxor_ai"],
         extra="luxor",
         notes="package mode only once the workspace has egress allow lists (options.egress_allowlist).",
-        price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
+        # luxor.ai/docs/pricing, checked 2026-12-09: $0.000014/vCPU-s, $0.0000045/GiB-s, disk $0.00000003/GiB-s
+        # past 5 GiB free (per hour: 0.0504, 0.0162, 0.000108)
+        price=Price(vcpu_hour=0.0504, gib_hour=0.0162, disk_gib_hour=0.000108),
     )
 
     def capabilities(self) -> Capabilities:
@@ -163,7 +168,7 @@ class LuxorProvider(Provider):
             metadata=md,
             tags=[TAG],
             max_duration=int(req.get("life_s") or 3600),
-            pause_retention=int(self.config.get("pause_retention_s", 3600)),
+            pause_retention=retention(self.config),
             disable_tailnet=True,
         )
         if mode == "package":  # Luxor's words: "*.name" is "name" plus "**.name"
@@ -176,14 +181,21 @@ class LuxorProvider(Provider):
             kw["snapshot_id"] = str(req["from"])
         elif req.get("image") or self.config.get("image"):
             kw["image"] = req.get("image") or self.config["image"]
-        sb = self.client().create(**kw)
+        c = self.client()
+        try:
+            sb = c.create(**kw)
+        except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
+            made = self._find_ref(c, md)
+            if made is not None:
+                _safe.cleanup_or_raise(e, made.id, made.terminate)
+            raise
         try:
             code, _, err = self.sh(sb, io.MKWORK, 60)
             if code:
                 raise ProviderError("mkdir /work failed: " + err[-300:], "other")
             sb.refresh()
-        except BaseException:
-            sb.terminate()  # never leave a half made box billing
+        except BaseException as e:  # never leave a half made box billing
+            _safe.cleanup_or_raise(e, sb.id, sb.terminate)
             raise
         i = sb.info
         mem = i.memory_mb / 1024
@@ -194,12 +206,27 @@ class LuxorProvider(Provider):
             "disk_gib": i.disk_size_gb,
         }
 
+    def _find_ref(self, c, md: dict):
+        """The box carrying this create's allbox-ref, or None (also when the listing fails)."""
+        from ..guard import REF_LABEL
+
+        ref = md.get(REF_LABEL)
+        if not ref:
+            return None
+        try:
+            for sb in c.list(tags=[TAG]):
+                if (sb.info.metadata or {}).get(REF_LABEL) == ref and str(sb.info.state) not in TERMINAL:
+                    return sb
+        except Exception:  # noqa: BLE001 - the pending ledger row still finds it by ref later
+            return None
+        return None
+
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         sb = self.box(str(req["id"]), running=True)
         cmd = str(req["cmd"])
         if req.get("cwd"):
             cmd = f"cd {shlex.quote(str(req['cwd']))} && {cmd}"
-        env = {str(k): str(v) for k, v in (req.get("env") or {}).items()}
+        env = _safe.check_env(req.get("env"))  # sent in the API's env field, not the command
         code, out, err = self.sh(sb, cmd, req.get("timeout_s") or 0, env, on_output, login=True)
         return {"exit": code, "stdout": out[-CAP:], "stderr": err[-CAP:]}
 
@@ -224,12 +251,18 @@ class LuxorProvider(Provider):
         sb = self.box(str(req["id"]), running=True)
         remote = posixpath.normpath(str(req["remote"]))
         if req.get("file") and remote.startswith(HOME + "/"):  # the fs API reads only under HOME
-            io.write_file(b"".join(sb.fs.read_stream(remote)), str(req["local"]))
+            try:
+                data = b"".join(sb.fs.read_stream(remote))
+            except Exception as e:  # noqa: BLE001
+                if classify(_kinded(e)) == "gone" or "not found" in str(e).lower() or "no such" in str(e).lower():
+                    raise ProviderError(f"no such path in the box: {remote}", "bad_request") from None
+                raise
+            io.write_file(data, str(req["local"]))
             return {}
         tgz = f"{HOME}/.allbox-{io.tmp_name('').rsplit('-', 1)[-1]}.tgz"
         code, out, err = self.sh(sb, io.pack_remote_cmd(remote, tgz))
         if code == 3:
-            raise ProviderError(f"no such path in the box: {req['remote']}", "gone")
+            raise ProviderError(f"no such path in the box: {req['remote']}", "bad_request")
         if code:
             raise ProviderError(f"tar of {req['remote']} failed: {err[-300:]}", "transfer")
         data = b"".join(sb.fs.read_stream(tgz))
@@ -299,6 +332,15 @@ class LuxorProvider(Provider):
         ttl = self.config.get("url_ttl_s")
         p = sb.expose_port(int(req["port"]), ttl=int(ttl) if ttl else None)
         return {"url": p.url}
+
+
+def retention(config: dict) -> int:
+    """options.pause_retention_s clamped to 60 s .. 24 h (0 might read as keep forever)."""
+    try:
+        v = int(config.get("pause_retention_s", 600))
+    except (TypeError, ValueError):
+        raise ProviderError("luxor options.pause_retention_s: want seconds", "bad_request") from None
+    return min(86400, max(60, v))
 
 
 def _kinded(e: BaseException) -> BaseException:

@@ -10,6 +10,9 @@ Daytona sandboxes on either of Daytona's two platforms. Install: `pip install 'a
 
 A key of one platform gets 401 on the other. `allbox providers` shows which platform's caps are in force.
 
+Price (both platforms, www.daytona.io/pricing, checked 2026-12-09): $0.0504 per vCPU-hour, $0.0162 per GiB-hour of
+memory, disk $0.000108 per GiB-hour past the first 5 GiB (allbox prices every GiB, a slight overestimate).
+
 ```toml
 [providers.daytona]
 key = "env:DAYTONA_API_KEY"
@@ -20,8 +23,8 @@ options = { platform = "v1" }   # only for the older platform
 
 | op | how |
 |---|---|
-| create | `v2.create(image, resources=Resources(cpu=cores, memory, disk), labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work` |
-| exec | `process.start(argv)` and its log stream followed live (resumed from the cursor if the stream drops); guest `timeout` gives exit 124 |
+| create | `v2.create(image, resources=Resources(cpu=cores, memory, disk), labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work`. With `from`: `create_from_snapshot` (it takes no network policy), then `update_network_policy` and a read back before anything runs. A create call that fails after the box was made finds it by its ref label and deletes it |
+| exec | `process.start(argv, cwd, env)` (env through the API's env field) and its log stream followed live (resumed from the cursor if the stream drops); guest `timeout` gives exit 124 |
 | put / get | one tar.gz through `fs.write_bytes` / `fs.read_bytes`, unpacked by a shell; `get` with `file: true` reads one file with no tar |
 | list | the listing (`iter()`), filtered on labels here; destroyed boxes left out (search lags new boxes, so it is not used) |
 | destroy | `delete` (waits until destroyed); already gone = success |
@@ -64,9 +67,9 @@ The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewher
 | op | how |
 |---|---|
 | create | default snapshot (1 vCPU / 1 GiB / 3 GiB) when it fits, else an image (`options.image`, default `python:3.12-slim`) with the asked resources; `ttl_minutes` from `life_s`, labels, no idle auto-stop |
-| exec | up to 60 s and not streamed: one exec call. Else a detached session command; its output files are polled and streamed in chunks. Guest `timeout` gives exit 124 |
+| exec | env goes into a file in a fresh 0700 dir (`fs.upload_file`), sourced and removed by the command, so values never sit in the exec request. Up to 60 s and not streamed: one exec call. Else a detached session command; its output files are polled and streamed in chunks. Guest `timeout` gives exit 124 |
 | put / get | one tar.gz through the toolbox file API; `get` with `file: true` downloads one file with no tar |
-| list | `list(ListSandboxesQuery(labels=...))`, filtered again locally, destroyed boxes left out |
+| list | `list(ListSandboxesQuery(labels=...))`, filtered again locally, destroyed boxes left out (boxes in `error` or `build_failed` are listed, and `destroy` deletes them) |
 | destroy | `delete(wait=True)`; already gone = success |
 | extend | `set_ttl` (the TTL counts from create, so allbox adds the box's age) |
 | network | `update_network_settings`, then the box is read back; fails unless the record holds the new mode |
@@ -84,6 +87,7 @@ the egress proxy re-signs HTTPS with Daytona's CA, which is in the box's CA bund
 | `platform` | `v2` | `v1` picks this platform |
 | `api_url` | `https://app.daytona.io/api` | API endpoint (or env `DAYTONA_API_URL`); a host other than api.daytona.com also picks v1 |
 | `target` | `us` | region |
+| `tier_max` | none | `{cpu, mem_gib, disk_gib}`: per-box caps of a higher org tier (raises the 4 / 8 / 10 default) |
 | `image` | none | always build boxes from this image |
 | `image_user` | `root` | user image boxes run as (registry images rarely ship sudo) |
 | `snapshot` | Daytona default | snapshot for boxes without an image |
@@ -96,7 +100,11 @@ the egress proxy re-signs HTTPS with Daytona's CA, which is in the box's CA bund
 - A snapshot box has the snapshot's size whatever you ask; allbox switches to an image build for bigger asks. The
   first build of an image takes minutes, later creates reuse the cache.
 - Lower org tiers cap a box at 4 vCPU / 8 GiB / 10 GiB and limit even open boxes to Daytona's essential-services
-  list. Raise `max` in config only when your org tier allows it.
+  list. On a higher tier set `options.tier_max = { cpu = 16, mem_gib = 32, disk_gib = 50 }` (config `max` can only
+  lower caps).
+- With the 2.x SDK the v1 client is `Daytona(...).v0`, which talks to app.daytona.io only; another `api_url` needs
+  the 0.x SDK (`pip install 'daytona<1'`), else create fails with kind `unsupported`.
+- `get` of a path that does not exist fails with kind `bad_request` (`gone` means the box is gone).
 - One HTTP call held open for many minutes through Daytona's proxy can die with a read timeout while the command
   is fine: long commands run detached and are polled with short calls, a launch retried after a dropped answer
   never runs twice (mkdir lock).

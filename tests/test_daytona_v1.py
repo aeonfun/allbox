@@ -32,6 +32,8 @@ def make_sdk():
                 out = base64.b64encode(b"hi\n").decode() if "+$((0+1))" in cmd.split("/out")[0] else ""
                 code = 3 if "/nope" in self.box.get("last", "") else self.box["code"]
                 return types.SimpleNamespace(exit_code=0, result=f"C:{code}\nO:{out}\nE:\n")
+            if "mktemp -d /tmp/allbox-env" in cmd:
+                return types.SimpleNamespace(exit_code=0, result="/tmp/allbox-env.Fake1234\n")
             if "test -e" in cmd and "/nope" in cmd:
                 return types.SimpleNamespace(exit_code=3, result="")
             return types.SimpleNamespace(exit_code=0, result="sync\n")
@@ -132,6 +134,9 @@ def make_sdk():
 def fake(monkeypatch):
     sdk, state = make_sdk()
     monkeypatch.setattr(mod, "_sdk", lambda: sdk)
+    monkeypatch.setattr(
+        mod, "_v1_client", lambda s, u, t: sdk.Daytona(sdk.DaytonaConfig(api_key=s, api_url=u, target=t))
+    )
     keys.remember(KEY)
     return sdk, state
 
@@ -167,9 +172,11 @@ def test_exec_sync_and_streamed(fake):
     _, state = fake
     p = prov()
     sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
-    r = p.call("exec", {"id": sid, "cmd": "echo sync", "timeout_s": 30, "env": {"A": "b c"}})
+    r = p.call("exec", {"id": sid, "cmd": "echo sync", "timeout_s": 30, "env": {"A": "b c s3cr3t"}})
     assert r["exit"] == 0 and r["stdout"] == "sync\n"
-    assert any("export A=" in c[1] and "b c" in c[1] for c in state["calls"] if c[0] == "exec")
+    assert state["files"]["/tmp/allbox-env.Fake1234/env"] == b"export A='b c s3cr3t'\n"
+    assert not any("s3cr3t" in str(c[1]) for c in state["calls"] if c[0] in ("exec", "session_cmd"))
+    assert any(". /tmp/allbox-env.Fake1234/env" in c[1] for c in state["calls"] if c[0] == "exec")
     seen = []
     r = p.call("exec", {"id": sid, "cmd": "echo hi", "timeout_s": 600}, on_output=lambda s, d: seen.append((s, d)))
     assert r["stdout"] == "hi\n" and seen == [("stdout", "hi\n")]
@@ -196,7 +203,7 @@ def test_put_get(fake, tmp_path):
     assert "a.txt" in names and not any(n.startswith(".git") for n in names)
     with pytest.raises(ProviderError) as e:
         p.call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "o")})
-    assert e.value.kind == "gone"
+    assert e.value.kind == "bad_request"
 
 
 def test_list_filter_destroy_gone(fake):
@@ -247,3 +254,101 @@ def test_error_scrubbed(fake):
     with pytest.raises(ProviderError) as e:
         prov().call("create", {"cpu": 1, "mem_gib": 1})
     assert e.value.kind == "auth" and KEY not in str(e.value)
+
+
+def test_error_and_build_failed_boxes_listed_and_deleted(fake):
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"allbox-ref": "r1"}})["id"]
+    state["boxes"][sid]["state"] = "error"
+    got = p.call("list", {"labels": {"allbox-ref": "r1"}})["boxes"]
+    assert [(b["id"], b["state"]) for b in got] == [(sid, "error")]
+    p.call("destroy", {"id": sid})
+    assert ("delete", sid) in state["calls"] and sid not in state["boxes"]
+
+
+def test_failed_create_cleanup_failure_keeps_box_id(fake):
+    sdk, state = fake
+
+    def no_delete(self, sb, timeout=None, wait=False):
+        raise Exception("503 Service Unavailable")
+
+    p = prov()
+    orig = sdk.Daytona.create
+
+    def bad_mkwork(self, params, timeout=None):
+        sb = orig(self, params, timeout)
+        sb.rec["code"] = 1
+        sb.process.exec = lambda cmd, timeout=None, **kw: types.SimpleNamespace(exit_code=1, result="denied")
+        return sb
+
+    sdk.Daytona.create = bad_mkwork
+    sdk.Daytona.delete = no_delete
+    with pytest.raises(ProviderError) as e:
+        p.call("create", {"cpu": 1, "mem_gib": 1})
+    assert e.value.box_id == "dt1" and "cleanup of box dt1 failed" in str(e.value)
+
+
+def test_create_timeout_finds_and_deletes_box_by_ref(fake):
+    sdk, state = fake
+    orig = sdk.Daytona.create
+
+    def made_then_timeout(self, params, timeout=None):
+        orig(self, params, timeout)
+        raise Exception("Sandbox failed to start within the timeout period")
+
+    sdk.Daytona.create = made_then_timeout
+    with pytest.raises(ProviderError):
+        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"allbox-ref": "r9"}})
+    assert ("delete", "dt1") in state["calls"] and not state["boxes"]
+
+
+def test_tier_max_raises_caps():
+    p = mod.DaytonaProvider(secret="", config={"platform": "v1", "tier_max": {"cpu": 16, "mem_gib": 32}})
+    c = p.capabilities()
+    assert (c.max_cpu, c.max_mem_gib, c.max_disk_gib) == (16, 32, mod.CAPS_V1.max_disk_gib)
+
+
+def test_real_sdk_v0_client_and_call_shapes():
+    """The real 2.x SDK: the v0 client builds through the root client, and the calls made here fit it."""
+    import inspect
+
+    daytona = pytest.importorskip("daytona")
+    if mod._is_0x(daytona):
+        pytest.skip("0.x SDK")
+    pytest.importorskip("daytona.v0")
+    from daytona.v0._sync.filesystem import FileSystem
+    from daytona.v0._sync.process import Process
+
+    c = mod._v1_client("x", mod.DEFAULT_API_URL, "us")
+    inspect.signature(c.create).bind({}, timeout=1.0)
+    inspect.signature(c.delete).bind(object(), timeout=120, wait=True)
+    inspect.signature(c.list).bind(object())
+    inspect.signature(Process.exec).bind(None, "sh -c true", timeout=30)
+    inspect.signature(Process.execute_session_command).bind(None, "s", object(), timeout=30)
+    inspect.signature(Process.delete_session).bind(None, "s", request_timeout=30)
+    inspect.signature(Process.create_session).bind(None, "s", request_timeout=30)
+    inspect.signature(FileSystem.upload_file).bind(None, b"x", "/tmp/x")
+    v0 = mod._sdk()
+    for cls, kw in (
+        (
+            v0.CreateSandboxFromImageParams,
+            {
+                "image",
+                "os_user",
+                "resources",
+                "labels",
+                "auto_stop_interval",
+                "auto_delete_interval",
+                "ttl_minutes",
+                "name",
+                "network_block_all",
+                "domain_allow_list",
+            },
+        ),
+        (v0.CreateSandboxFromSnapshotParams, {"snapshot", "labels", "ttl_minutes", "network_block_all"}),
+    ):
+        assert kw <= set(cls.model_fields)
+    with pytest.raises(ProviderError) as e:
+        mod._v1_client("x", "https://daytona.example/api", "us")
+    assert e.value.kind == "unsupported"

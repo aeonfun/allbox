@@ -10,6 +10,8 @@ Python SDK `e2b` 2.67+ (extra `allbox[e2b]`), key E2B_API_KEY. See docs/provider
 - Labels = sandbox metadata; list filters server side (SandboxQuery) and again here.
 - life_s = sandbox timeout with lifecycle on_timeout "kill": E2B ends the box itself (native TTL).
   A paused box gets a paused retention (options.paused_retention_s, default 24 h) so it never stays forever.
+  pause keeps the box's remaining life (STATE/providers/e2b/paused.json); resume sets the timeout to it (or to the
+  request's life_s when the host sends one) and reads it back, so a resumed box ends when its TTL said.
 - network none = allow_internet_access False; package = network.allow_out host names (matched on TLS SNI or
   HTTP Host) + deny_out 0.0.0.0/0; open = default (options.deny_hosts: IPv4 of those hosts in deny_out).
 - exec never resumes a paused box (Sandbox.connect would, and billing restarts): resume it first.
@@ -21,11 +23,17 @@ Python SDK `e2b` 2.67+ (extra `allbox[e2b]`), key E2B_API_KEY. See docs/provider
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import socket
+import sys
+import time
+from datetime import datetime, timezone
 from typing import Any
 
 from ..contract import Capabilities, OutputFn, Price, Provider, ProviderError, cap_text, need_mode, package_hosts
 from . import _boxio as io
+from . import _safe
 
 DEFAULT_TEMPLATES = [{"name": "base", "cpu": 2, "mem_gib": 0.5, "disk_gib": 10}]
 
@@ -34,6 +42,8 @@ def _sdk():
     try:
         import e2b
     except ImportError as e:  # pragma: no cover - depends on the extra
+        if sys.version_info < (3, 11):
+            raise ProviderError("the e2b SDK (2.67+) needs Python 3.11 or newer", "unsupported") from e
         raise ProviderError("e2b SDK missing: pip install 'allbox[e2b]'", "unsupported") from e
     return e2b
 
@@ -71,8 +81,10 @@ class E2BProvider(Provider):
         needs=["py:e2b"],
         extra="e2b",
         notes="Pro plan limits: 8 vCPU / 8 GiB / 20 GiB per box, 24 h max run (Hobby: 1 h). Lower with config max.",
+        # e2b.dev/pricing, checked 2026-12-09: $0.000014/vCPU-s, $0.0000045/GiB-s, disk free (10 or 20 GiB by plan)
         price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
     )
+    sleep = staticmethod(time.sleep)  # tests swap it
 
     def capabilities(self) -> Capabilities:
         return self.CAPS
@@ -161,17 +173,21 @@ class E2BProvider(Provider):
         e2b = _sdk()
         mode = req.get("network") or "open"
         need_mode(self.CAPS, mode)
-        t = self.pick_template(req)
         if req.get("from"):  # start from a snapshot: its size is the snapshotted box's, read back below
             t = {"name": str(req["from"]), "cpu": 0, "mem_gib": 0, "disk_gib": 0}
+        else:  # never build a sized template a snapshot create would not use
+            t = self.pick_template(req)
         life = int(req.get("life_s") or 3600)
         lifecycle: dict[str, Any] = {"on_timeout": "kill", "auto_resume": False}
         retention = int(self.config.get("paused_retention_s", 86400))
         if retention:
             lifecycle["paused_retention"] = max(3600, retention)
-        args: dict[str, Any] = dict(
-            template=t["name"], timeout=life, metadata=io.labels_of(req), lifecycle=lifecycle, **self.kw()
-        )
+        from ..guard import REF_LABEL
+
+        labels = io.labels_of(req)
+        args: dict[str, Any] = dict(template=t["name"], timeout=life, metadata=labels, lifecycle=lifecycle, **self.kw())
+        if labels.get(REF_LABEL):
+            args["idempotency_key"] = labels[REF_LABEL]  # a create retried after a lost answer is not made twice
         if mode == "none":
             args["allow_internet_access"] = False
         elif mode == "package":
@@ -185,14 +201,17 @@ class E2BProvider(Provider):
         except Exception as e:  # noqa: BLE001
             if req.get("from") and "not found" in str(e).lower():
                 raise ProviderError(f"snapshot {req['from']} not found", "image") from None
+            made = self._find_ref(labels.get(REF_LABEL))  # the box may exist although the call failed
+            if made:
+                _safe.cleanup_or_raise(e, made, lambda: e2b.Sandbox.kill(made, **self.kw()))
             raise
         try:
             code, _, err = self.run(sb, io.MKWORK, 60)
             if code:
                 raise ProviderError("mkdir /work failed: " + str(err)[-300:], "other")
             info = sb.get_info()
-        except BaseException:
-            e2b.Sandbox.kill(sb.sandbox_id, **self.kw())  # never leave a half made box billing
+        except BaseException as e:  # never leave a half made box billing
+            _safe.cleanup_or_raise(e, sb.sandbox_id, lambda: e2b.Sandbox.kill(sb.sandbox_id, **self.kw()))
             raise
         mem = (info.memory_mb / 1024) if getattr(info, "memory_mb", 0) else t["mem_gib"]
         return {
@@ -207,7 +226,7 @@ class E2BProvider(Provider):
         sb = self.connect(str(req["id"]))
         col = io.Collector(on_output)
         timeout = req.get("timeout_s") or 0
-        envs = {str(k): str(v) for k, v in (req.get("env") or {}).items()}
+        envs = _safe.check_env(req.get("env"))  # sent in the API's envs field, not the command
         try:
             code, out, err = self.run(sb, str(req["cmd"]), timeout, req.get("cwd"), envs, col)
         except (e2b.SandboxUnreachableException, e2b.SandboxNotRunningException) as e:
@@ -239,12 +258,18 @@ class E2BProvider(Provider):
     def op_get(self, req: dict) -> dict:
         sb = self.connect(str(req["id"]))
         if req.get("file"):  # one file through envd's file API, no tar in the box
-            io.write_file(bytes(sb.files.read(str(req["remote"]), format="bytes", user=self.user)), str(req["local"]))
+            try:
+                data = sb.files.read(str(req["remote"]), format="bytes", user=self.user)
+            except Exception as e:  # noqa: BLE001
+                if isinstance(e, _sdk().NotFoundException) or "not found" in str(e).lower():
+                    raise ProviderError(f"no such path in the box: {req['remote']}", "bad_request") from None
+                raise
+            io.write_file(bytes(data), str(req["local"]))
             return {}
         tgz = io.tmp_name()
-        code, out, err = self.run(sb, io.pack_remote_cmd(str(req["remote"]), tgz), 600)
+        code, out, err = self.run(sb, _safe.pack_cmd(io.pack_remote_cmd, str(req["remote"]), tgz), 600)
         if code == 3:
-            raise ProviderError(f"no such path in the box: {req['remote']}", "gone")
+            raise ProviderError(f"no such path in the box: {req['remote']}", "bad_request")
         if code:
             raise ProviderError(f"tar of {req['remote']} failed: {str(err)[-300:]}", "transfer")
         data = bytes(sb.files.read(tgz, format="bytes", user=self.user))
@@ -254,8 +279,42 @@ class E2BProvider(Provider):
         return {}
 
     def op_destroy(self, req: dict) -> dict:
-        _sdk().Sandbox.kill(str(req["id"]), **self.kw())  # False when already gone: success either way
+        """Kill, then wait (options.destroy_wait_s, default 20 s) until the listing drops the box: E2B's list
+        lags a kill by seconds, so an `ls` right after `rm` would still show it (seen in a live smoke)."""
+        e2b, sid = _sdk(), str(req["id"])
+        try:
+            md = dict(getattr(self.info(sid), "metadata", None) or {})
+        except ProviderError as e:
+            if e.kind == "gone":
+                return {}
+            raise
+        e2b.Sandbox.kill(sid, **self.kw())  # False when already gone: success either way
+        end = time.monotonic() + float(self.config.get("destroy_wait_s", 20))
+        while time.monotonic() < end:
+            try:
+                q = e2b.SandboxQuery(metadata=md or None, state=[e2b.SandboxState.RUNNING, e2b.SandboxState.PAUSED])
+                pager, seen = e2b.Sandbox.list(query=q, **self.kw()), False
+                while pager.has_next and not seen:
+                    seen = any(i.sandbox_id == sid for i in pager.next_items())
+            except Exception:  # noqa: BLE001 - the kill went through; the wait is best effort
+                return {}
+            if not seen:
+                return {}
+            self.sleep(1)
         return {}
+
+    def _find_ref(self, ref: str | None) -> str | None:
+        """The id of the live box carrying this allbox-ref, or None (also when the listing fails)."""
+        if not ref:
+            return None
+        from ..guard import REF_LABEL
+
+        try:
+            for b in self.op_list({"labels": {REF_LABEL: ref}})["boxes"]:
+                return b["id"]
+        except Exception:  # noqa: BLE001 - the pending ledger row still finds it by ref later
+            return None
+        return None
 
     def op_list(self, req: dict) -> dict:
         e2b = _sdk()
@@ -290,18 +349,85 @@ class E2BProvider(Provider):
         return {}
 
     def op_pause(self, req: dict) -> dict:
-        self.info(str(req["id"]))
-        _sdk().Sandbox.pause(str(req["id"]), **self.kw())
+        sid = str(req["id"])
+        info = self.info(sid)
+        left = _seconds_left(getattr(info, "end_at", None))
+        if left is not None and "paused" not in str(getattr(info, "state", "")).lower():
+            _remember(sid, left)
+        _sdk().Sandbox.pause(sid, **self.kw())
         return {}
 
     def op_resume(self, req: dict) -> dict:
-        self.info(str(req["id"]))
-        _sdk().Sandbox.connect(str(req["id"]), **self.kw())  # connect resumes a paused box
+        """connect resumes a paused box; its timeout is set to the life it had left (never E2B's default)."""
+        sid = str(req["id"])
+        self.info(sid)
+        life = int(req.get("life_s") or 0) or _recall(sid) or RESUME_FALLBACK_S
+        e2b = _sdk()
+        e2b.Sandbox.connect(sid, timeout=life, **self.kw())
+        left = _seconds_left(getattr(self.info(sid), "end_at", None))
+        if left is None or abs(left - life) > 120:  # read back; set it again when the resume did not take it
+            e2b.Sandbox.set_timeout(sid, life, **self.kw())
+        _forget(sid)
         return {}
 
     def op_url(self, req: dict) -> dict:
         sb = self.connect(str(req["id"]))
         return {"url": "https://" + sb.get_host(int(req["port"]))}
+
+
+RESUME_FALLBACK_S = 300  # a box paused outside allbox: E2B's own default, never longer
+
+
+def _paused_file():
+    from .. import config
+
+    return config.state_dir() / "providers" / "e2b" / "paused.json"
+
+
+def _load_paused() -> dict:
+    try:
+        return json.loads(_paused_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_paused(d: dict) -> None:
+    f = _paused_file()
+    f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, f)
+
+
+def _remember(sid: str, left: int) -> None:
+    d = _load_paused()
+    d[sid] = max(60, int(left))
+    _save_paused(d)
+
+
+def _recall(sid: str) -> int:
+    return int(_load_paused().get(sid) or 0)
+
+
+def _forget(sid: str) -> None:
+    d = _load_paused()
+    if d.pop(sid, None) is not None:
+        _save_paused(d)
+
+
+def _seconds_left(end_at: Any) -> int | None:
+    if end_at is None:
+        return None
+    if isinstance(end_at, str):
+        try:
+            end_at = datetime.fromisoformat(end_at.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(end_at, datetime):
+        return None
+    if end_at.tzinfo is None:
+        end_at = end_at.replace(tzinfo=timezone.utc)
+    return int((end_at - datetime.now(timezone.utc)).total_seconds())
 
 
 def _iso(t: Any) -> str:
