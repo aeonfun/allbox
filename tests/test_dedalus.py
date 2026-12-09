@@ -1,0 +1,204 @@
+"""Offline tests for the dedalus provider: HTTP faked, guest commands canned."""
+
+from __future__ import annotations
+
+import base64
+import itertools
+
+import pytest
+
+from allbox import keys
+from allbox.contract import ProviderError
+from allbox.providers import dedalus as D
+from tests.fakehttp import FakeHttp
+
+SECRET = "dsk_dedalus-secret-value-xyz"
+LABELS = {"allbox": "1", "allbox-owner": "0123456789abcdef", "allbox-ref": "fedcba9876543210"}
+
+
+class Org:
+    def __init__(self):
+        self.machines: dict[str, dict] = {}
+        self.execs: dict[str, dict] = {}
+        self.ids = itertools.count(1)
+        self.idem_seen: dict[str, str] = {}
+        self.exec_result = lambda argv, stdin: (0, "allbox-ready\n", "")
+        self.fail_create_once = False
+
+    def __call__(self, method, path, q, body):
+        p = path.removeprefix("/v1")
+        if p == "/machines" and method == "POST":
+            if self.fail_create_once:
+                self.fail_create_once = False
+                return 503, {"error_code": "UNAVAILABLE", "message": "try again", "retryable": True}
+            mid = f"dm-{next(self.ids)}"
+            self.machines[mid] = {
+                "machine_id": mid,
+                "vcpu": body["vcpu"],
+                "memory_mib": body["memory_mib"],
+                "storage_gib": body["storage_gib"],
+                "status": {"phase": "running"},
+                "created_at": "2026-01-01T00:00:00Z",
+            }
+            return 200, self.machines[mid]
+        if p == "/machines" and method == "GET":
+            return 200, {"items": list(self.machines.values())}
+        parts = p.split("/")
+        mid = parts[2]
+        if mid not in self.machines:
+            return 404, {"error_code": "RESOURCE_NOT_FOUND", "message": "no machine"}
+        m = self.machines[mid]
+        if len(parts) == 3:
+            if method == "GET":
+                return 200, m
+            if method == "DELETE":
+                m["status"] = {"phase": "destroying"}
+                return 200, {}
+        if parts[3] == "executions" and method == "POST":
+            eid = f"ex-{next(self.ids)}"
+            code, out, err = self.exec_result(body["command"], body.get("stdin"))
+            self.execs[eid] = {
+                "execution_id": eid,
+                "status": "running",
+                "code": code,
+                "out": out,
+                "err": err,
+                "started_at": "x",
+                "body": body,
+            }
+            return 200, {"execution_id": eid, "status": "queued"}
+        if parts[3] == "executions" and len(parts) == 5:
+            e = self.execs[parts[4]]
+            return 200, {
+                "execution_id": e["execution_id"],
+                "status": "succeeded" if e["code"] == 0 else "failed",
+                "exit_code": e["code"],
+                "started_at": "x",
+            }
+        if parts[3] == "executions" and parts[5] == "output":
+            e = self.execs[parts[4]]
+            return 200, {"stdout": e["out"], "stderr": e["err"]}
+        if parts[3] in ("sleep", "wake"):
+            m["status"] = {"phase": "sleeping" if parts[3] == "sleep" else "running"}
+            return 200, {}
+        return 404, {"message": f"no route {method} {path}"}
+
+
+@pytest.fixture
+def prov(monkeypatch):
+    org = Org()
+    http = FakeHttp(org)
+    monkeypatch.setattr(D.DedalusProvider, "opener", staticmethod(http))
+    monkeypatch.setattr(D.DedalusProvider, "sleep", staticmethod(lambda s: None))
+    p = D.DedalusProvider(secret=keys.remember(SECRET))
+    p.org, p.http = org, http
+    return p
+
+
+def test_create_shape_idempotency_and_record(prov):
+    prov.org.fail_create_once = True  # a 503 is sent again under the same Idempotency-Key
+    out = prov.call("create", {"cpu": 0.3, "mem_gib": 1.5, "disk_gib": 0, "network": "open", "labels": LABELS})
+    posts = prov.http.find("POST", "/v1/machines")
+    creates = [c for c in posts if c["path"] == "/v1/machines"]
+    assert len(creates) == 2
+    assert creates[0]["headers"]["Idempotency-key"] == creates[1]["headers"]["Idempotency-key"]
+    assert creates[0]["body"]["vcpu"] == 0.5 and creates[0]["body"]["memory_mib"] == 1536
+    assert creates[0]["body"]["storage_gib"] == 10 and creates[0]["body"]["autosleep"] == "1800s"
+    assert out["id"] == "dm-1" and out["cpu"] == 0.5 and out["mem_gib"] == 1.5
+    marker = [c for c in prov.http.calls if c["body"] and "/var/lib/allbox/owner" in str(c["body"].get("command"))]
+    assert marker and "fedcba9876543210" in marker[0]["body"]["stdin"]
+    assert prov.records()["dm-1"]["labels"] == LABELS
+    for c in prov.http.calls:
+        assert SECRET not in c["url"] and SECRET not in str(c["body"])
+
+
+def test_list_filters_on_record_labels_and_foreign_is_refused(prov):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov.org.machines["dm-foreign"] = {"machine_id": "dm-foreign", "status": {"phase": "running"}, "created_at": "z"}
+    mine = prov.call("list", {"labels": {"allbox-ref": "fedcba9876543210"}})["boxes"]
+    assert [b["id"] for b in mine] == [a["id"]]
+    every = {b["id"]: b["labels"] for b in prov.call("list", {})["boxes"]}
+    assert every["dm-foreign"] == {}
+    for op, req in (("destroy", {}), ("exec", {"cmd": "true"}), ("pause", {})):
+        with pytest.raises(ProviderError):
+            prov.call(op, {"id": "dm-foreign", **req})
+    assert prov.org.machines["dm-foreign"]["status"]["phase"] == "running"
+    assert not prov.http.find("DELETE", "dm-foreign")
+
+
+def test_destroy_and_gone_is_success(prov):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert prov.call("destroy", {"id": a["id"]}) == {}
+    d = prov.http.find("DELETE", a["id"])[0]
+    assert d["query"] == {"force": "true"}
+    assert a["id"] not in prov.records()
+    assert prov.call("destroy", {"id": a["id"]}) == {}
+    assert prov.call("destroy", {"id": "dm-never"}) == {}
+
+
+def test_exec_wraps_timeout_cwd_env_and_exit(prov):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov.org.exec_result = lambda argv, stdin: (3, "out\n", "err\n")
+    seen = []
+    r = prov.call(
+        "exec", {"id": a["id"], "cmd": "make", "env": {"K": "v"}, "timeout_s": 9}, on_output=lambda s, t: seen.append(s)
+    )
+    assert r == {"exit": 3, "stdout": "out\n", "stderr": "err\n"}
+    line = prov.org.execs[max(prov.org.execs, key=lambda k: int(k.split("-")[1]))]["body"]["command"][2]
+    assert "timeout -k 10 9 /bin/bash -c" in line and "cd /work" in line and "export K=v" in line
+    assert seen == ["stdout", "stderr"]
+    prov.org.exec_result = lambda argv, stdin: (0, "", "")
+    prov.org.execs.clear()
+
+    def expired(method, path, q, body, inner=prov.http.handler):
+        st, obj = inner(method, path, q, body)
+        if method == "GET" and "/executions/" in path and not path.endswith("output"):
+            obj = {**obj, "status": "expired", "exit_code": None}
+        return st, obj
+
+    prov.http.handler = expired
+    assert prov.call("exec", {"id": a["id"], "cmd": "sleep 99", "timeout_s": 1})["exit"] == 124
+
+
+def test_put_chunks_reassemble(prov, tmp_path, monkeypatch):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    monkeypatch.setattr(D, "PUT_CHUNK", 1000)
+    src = tmp_path / "blob.bin"
+    data = __import__("os").urandom(5000)
+    src.write_bytes(data)
+    lines = []
+    monkeypatch.setattr(
+        prov, "sh", lambda mid, line, stdin=None, timeout_s=120, kind="other": lines.append((line, stdin)) or ""
+    )
+    prov.call("put", {"id": a["id"], "local": str(src), "remote": "/work/x/blob.bin"})
+    chunks = [base64.b64decode(s) for line, s in lines if s and "base64 -d" in line]
+    assert len(chunks) >= 2
+    tgz = b"".join(chunks)
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(tgz)) as t:
+        assert t.extractfile("blob.bin").read() == data
+    assert "/work/x/blob.bin" in lines[-1][0]
+
+
+def test_network_and_errors(prov):
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"network": "none", "labels": LABELS})
+    assert ei.value.kind == "unsupported"
+
+    def denied(method, path, q, body):
+        return 401, {"error_code": "AUTH_REQUIRED", "message": f"key {SECRET} rejected"}
+
+    prov.http.handler = denied
+    with pytest.raises(ProviderError) as ei:
+        prov.call("list", {})
+    assert ei.value.kind == "auth" and SECRET not in str(ei.value)
+
+
+def test_pause_resume(prov):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov.call("pause", {"id": a["id"]})
+    assert prov.org.machines[a["id"]]["status"]["phase"] == "sleeping"
+    prov.call("resume", {"id": a["id"]})
+    assert prov.org.machines[a["id"]]["status"]["phase"] == "running"
