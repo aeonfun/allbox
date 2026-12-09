@@ -1,0 +1,325 @@
+"""e2b provider with a fake `e2b` SDK: request shapes, label filtering, foreign refusal, scrubbing."""
+
+from __future__ import annotations
+
+import types
+from datetime import datetime, timezone
+
+import pytest
+
+from allbox import keys
+from allbox.contract import ProviderError
+from allbox.providers import e2b as mod
+
+KEY = "e2b_" + "a1b2c3d4e5f6a7b8c9d0"
+
+
+class NotFoundException(Exception):
+    pass
+
+
+class TimeoutException(Exception):
+    pass
+
+
+class SandboxUnreachableException(TimeoutException):
+    pass
+
+
+class SandboxNotRunningException(TimeoutException):
+    pass
+
+
+class CommandExitException(Exception):
+    def __init__(self, code, out="", err=""):
+        super().__init__("exit")
+        self.exit_code, self.stdout, self.stderr = code, out, err
+
+
+def make_sdk():
+    state = {"boxes": {}, "calls": [], "files": {}, "templates": set()}
+
+    class Result:
+        def __init__(self, code, out="", err=""):
+            self.exit_code, self.stdout, self.stderr = code, out, err
+
+    class Commands:
+        def __init__(self, sid):
+            self.sid = sid
+
+        def run(self, cmd, **kw):
+            state["calls"].append(("run", cmd, kw))
+            if "sleep" in cmd:
+                raise TimeoutException("context deadline exceeded")
+            if "unreach" in cmd:
+                raise SandboxUnreachableException("channel closed")
+            if cmd.startswith("fail"):
+                raise CommandExitException(3, "", "bad\n")
+            if kw.get("on_stdout"):
+                kw["on_stdout"]("hi\n")
+            if "test -e" in cmd and "/nope" in cmd:
+                raise CommandExitException(3)
+            return Result(0, "hi\n", "")
+
+    class Files:
+        def write(self, path, data, **kw):
+            state["calls"].append(("write", path, kw))
+            state["files"][path] = data
+
+        def read(self, path, **kw):
+            return state["files"].get(path, b"x")
+
+    class Sandbox:
+        def __init__(self, sid):
+            self.sandbox_id = sid
+            self.commands = Commands(sid)
+            self.files = Files()
+
+        @classmethod
+        def create(cls, **kw):
+            state["calls"].append(("create", kw))
+            sid = f"sb{len(state['boxes']) + 1}"
+            state["boxes"][sid] = {"metadata": kw.get("metadata") or {}, "state": "running"}
+            return cls(sid)
+
+        def get_info(self):
+            return types.SimpleNamespace(cpu_count=2, memory_mb=512, state="running")
+
+        @classmethod
+        def get_info_cls(cls, sid, **kw):
+            if sid not in state["boxes"]:
+                raise NotFoundException(f"sandbox {sid} not found")
+            return types.SimpleNamespace(state=state["boxes"][sid]["state"])
+
+        @classmethod
+        def connect(cls, sid, **kw):
+            state["calls"].append(("connect", sid))
+            state["boxes"][sid]["state"] = "running"
+            return cls(sid)
+
+        @classmethod
+        def kill(cls, sid, **kw):
+            state["calls"].append(("kill", sid, kw))
+            return state["boxes"].pop(sid, None) is not None
+
+        @classmethod
+        def list(cls, query=None, **kw):
+            state["calls"].append(("list", query))
+            items = [
+                types.SimpleNamespace(
+                    sandbox_id=k,
+                    metadata=v["metadata"],
+                    started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    state="SandboxState.RUNNING",
+                )
+                for k, v in state["boxes"].items()
+            ]
+
+            class Pager:
+                has_next = True
+
+                def next_items(self):
+                    self.has_next = False
+                    return items
+
+            return Pager()
+
+        @classmethod
+        def set_timeout(cls, sid, t, **kw):
+            state["calls"].append(("set_timeout", sid, t))
+
+        @classmethod
+        def pause(cls, sid, **kw):
+            state["boxes"][sid]["state"] = "paused"
+
+        def get_host(self, port):
+            return f"{port}-{self.sandbox_id}.e2b.app"
+
+    Sandbox.get_info_static = Sandbox.get_info_cls
+
+    class Template:
+        @staticmethod
+        def exists(name, **kw):
+            return name in state["templates"]
+
+        @staticmethod
+        def build(t, name, **kw):
+            state["calls"].append(("build", name, kw))
+            state["templates"].add(name)
+
+        def from_template(self, src):
+            return ("from", src)
+
+    class SandboxQuery:
+        def __init__(self, metadata=None, state=None):
+            self.metadata, self.state = metadata, state
+
+    sdk = types.SimpleNamespace(
+        Sandbox=Sandbox,
+        SandboxQuery=SandboxQuery,
+        SandboxState=types.SimpleNamespace(RUNNING="running", PAUSED="paused"),
+        Template=Template,
+        NotFoundException=NotFoundException,
+        TimeoutException=TimeoutException,
+        SandboxUnreachableException=SandboxUnreachableException,
+        SandboxNotRunningException=SandboxNotRunningException,
+        CommandExitException=CommandExitException,
+    )
+    return sdk, state
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    sdk, state = make_sdk()
+    # the provider calls Sandbox.get_info(id) as a class method; the instance one answers after create
+    orig = sdk.Sandbox.get_info
+
+    def get_info(self_or_id, **kw):
+        if isinstance(self_or_id, str):
+            return sdk.Sandbox.get_info_cls(self_or_id, **kw)
+        return orig(self_or_id)
+
+    sdk.Sandbox.get_info = get_info
+    monkeypatch.setattr(mod, "_sdk", lambda: sdk)
+    keys.remember(KEY)
+    return sdk, state
+
+
+def prov(**cfg):
+    return mod.E2BProvider(secret=KEY, config=cfg)
+
+
+def creates(state):
+    return [c[1] for c in state["calls"] if c[0] == "create"]
+
+
+def test_create_shapes_and_network(fake):
+    _, state = fake
+    p = prov()
+    out = p.call("create", {"cpu": 2, "mem_gib": 0.5, "network": "none", "life_s": 900, "labels": {"allbox": "1"}})
+    assert out["id"] == "sb1" and out["cpu"] == 2 and out["mem_gib"] == 0.5
+    c = creates(state)[0]
+    assert c["template"] == "base" and c["timeout"] == 900 and c["metadata"] == {"allbox": "1"}
+    assert c["allow_internet_access"] is False and c["lifecycle"]["on_timeout"] == "kill"
+    assert c["api_key"] == KEY
+    assert any(x[0] == "run" and "mkdir -p /work" in x[1] for x in state["calls"])
+    p.call("create", {"cpu": 1, "mem_gib": 0.5, "network": "package", "hosts": ["example.org"]})
+    net = creates(state)[1]["network"]
+    assert "pypi.org" in net["allow_out"] and "example.org" in net["allow_out"] and net["deny_out"] == ["0.0.0.0/0"]
+    p.call("create", {"cpu": 1, "mem_gib": 0.5, "network": "open"})
+    assert "network" not in creates(state)[2] and "allow_internet_access" not in creates(state)[2]
+
+
+def test_create_builds_sized_template_once(fake):
+    _, state = fake
+    p = prov()
+    p.call("create", {"cpu": 3, "mem_gib": 3})
+    p.call("create", {"cpu": 3, "mem_gib": 3})
+    builds = [c for c in state["calls"] if c[0] == "build"]
+    assert len(builds) == 1 and builds[0][1] == "allbox-base-3cpu-3072mb"
+    assert creates(state)[1]["template"] == "allbox-base-3cpu-3072mb"
+    with pytest.raises(ProviderError) as e:
+        prov(build_sized=False).call("create", {"cpu": 4, "mem_gib": 4})
+    assert e.value.kind == "size"
+
+
+def test_exec_stream_exit_timeout(fake):
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 0.5})["id"]
+    seen = []
+    r = p.call("exec", {"id": sid, "cmd": "echo hi", "env": {"A": "1"}}, on_output=lambda s, d: seen.append((s, d)))
+    assert r == {"exit": 0, "stdout": "hi\n", "stderr": ""} and seen == [("stdout", "hi\n")]
+    assert p.call("exec", {"id": sid, "cmd": "fail"})["exit"] == 3
+    r = p.call("exec", {"id": sid, "cmd": "sleep 9", "timeout_s": 1})
+    assert r["exit"] == 124 and "timed out" in r["stderr"]
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": sid, "cmd": "unreach"})
+    assert e.value.kind == "outage"
+
+
+def test_exec_refuses_paused_and_gone(fake):
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 0.5})["id"]
+    p.call("pause", {"id": sid})
+    with pytest.raises(ProviderError, match="paused"):
+        p.call("exec", {"id": sid, "cmd": "true"})
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": "nope", "cmd": "true"})
+    assert e.value.kind == "gone"
+
+
+def test_put_get_roundtrip(fake, tmp_path):
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 0.5})["id"]
+    f = tmp_path / "a.txt"
+    f.write_text("hello")
+    p.call("put", {"id": sid, "local": str(f), "remote": "/work/a.txt"})
+    w = [c for c in state["calls"] if c[0] == "write"][0]
+    assert w[1].startswith("/tmp/allbox-") and w[2]["user"] == "user"
+    p.call("get", {"id": sid, "remote": "/work/b", "local": str(tmp_path / "out"), "file": True})
+    assert (tmp_path / "out").read_bytes() == b"x"
+    with pytest.raises(ProviderError) as e:
+        p.call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "x")})
+    assert e.value.kind == "gone"
+
+
+def test_list_filters_labels_and_destroy_gone_ok(fake):
+    _, state = fake
+    p = prov()
+    p.call("create", {"cpu": 1, "mem_gib": 0.5, "labels": {"allbox": "1", "allbox-owner": "me"}})
+    p.call("create", {"cpu": 1, "mem_gib": 0.5, "labels": {"allbox": "1", "allbox-owner": "other"}})
+    p.call("create", {"cpu": 1, "mem_gib": 0.5})
+    mine = p.call("list", {"labels": {"allbox-owner": "me"}})["boxes"]
+    assert [b["id"] for b in mine] == ["sb1"] and mine[0]["state"] == "running"
+    assert len(p.call("list", {})["boxes"]) == 3
+    assert p.call("destroy", {"id": "sb1"}) == {}
+    assert p.call("destroy", {"id": "sb1"}) == {}
+
+
+def test_extend_url_snapshot(fake):
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 0.5})["id"]
+    p.call("extend", {"id": sid, "life_s": 1200})
+    assert ("set_timeout", sid, 1200) in state["calls"]
+    assert p.call("url", {"id": sid, "port": 8000})["url"] == f"https://8000-{sid}.e2b.app"
+    with pytest.raises(ProviderError) as e:
+        p.call("extend", {"id": sid, "life_s": 0})
+    assert e.value.kind == "unsupported"
+
+
+def test_errors_scrubbed_and_classified(fake):
+    sdk, _ = fake
+
+    def boom(**kw):
+        raise RuntimeError(f"401 Unauthorized: bad key {KEY} (Bearer {KEY})")
+
+    sdk.Sandbox.create = staticmethod(boom)
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", {"cpu": 1, "mem_gib": 0.5})
+    assert e.value.kind == "auth" and KEY not in str(e.value)
+
+
+def test_foreign_box_refused_through_client(fake, tmp_path, monkeypatch):
+    """A box made outside allbox (no labels) and a box under another owner are never touched."""
+    from allbox.core import Client
+    from allbox.guard import Refused
+    from allbox.ledger import Ledger
+    from allbox.registry import Registry
+
+    monkeypatch.setenv("ALLBOX_NO_REAPER", "1")
+    _, state = fake
+    reg = Registry(cfg={}, extra={"e2b": mod.E2BProvider}, secrets_override={"e2b": KEY}, scan_path=False)
+    c = Client(registry=reg, ledger=Ledger(tmp_path / "ledger.jsonl"), cfg={})
+    row = c.create(provider="e2b", cpu=1, mem_gib=0.5, ttl_min=10)
+    foreign = prov().call("create", {"cpu": 1, "mem_gib": 0.5, "labels": {"team": "x"}})["id"]
+    with pytest.raises(Refused):
+        c.rm([foreign])
+    with pytest.raises(Refused):
+        c.exec(foreign, "true")
+    # live labels changed under us: refused, never destroyed
+    state["boxes"][row["id"]]["metadata"]["allbox-owner"] = "someone-else"
+    with pytest.raises(Refused):
+        c.rm([row["id"]])
+    assert row["id"] in state["boxes"] and foreign in state["boxes"]

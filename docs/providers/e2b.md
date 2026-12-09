@@ -1,0 +1,47 @@
+# e2b
+
+Firecracker microVMs from E2B. Install: `pip install 'allbox[e2b]'` (SDK `e2b` 2.67+, Python 3.11+). Key: `E2B_API_KEY`.
+
+## What allbox does
+
+| op | how |
+|---|---|
+| create | `Sandbox.create(template, timeout=life_s, metadata=labels, lifecycle={on_timeout: kill, paused_retention})`, then makes `/work` for the exec user |
+| exec | `commands.run` as `options.user` (default `user`), streamed; timeout = exit 124 |
+| put / get | one tar.gz through the envd file API, unpacked by one shell command; `get` with `file: true` reads one file with no tar |
+| list | `Sandbox.list(SandboxQuery(metadata=...))`, filtered again locally |
+| destroy | `Sandbox.kill` (already gone = success) |
+| extend | `Sandbox.set_timeout(id, life_s)` |
+| pause / resume | `Sandbox.pause` / `Sandbox.connect` |
+| snapshot / drop_snapshot | `create_snapshot` (box runs on) / `Sandbox.delete_snapshot`; create with `from` starts from one |
+| url | `https://` + `get_host(port)` (public to anyone with the link) |
+
+Network: `none` = `allow_internet_access=False`; `package` = `network.allow_out` with the package hosts and
+`deny_out 0.0.0.0/0` (E2B matches allowed names on TLS SNI or HTTP Host); `open` = default. Option
+`deny_hosts` puts the IPv4 addresses of those hosts in `deny_out` on an open box.
+
+## Options
+
+| option | default | meaning |
+|---|---|---|
+| `templates` | `[{name="base", cpu=2, mem_gib=0.5, disk_gib=10}]` | sized templates to pick from, smallest that fits wins |
+| `build_sized` | `true` | when no template fits, build a sized copy of `base_template` once (`allbox-base-<N>cpu-<MB>mb`) |
+| `base_template` | `base` | source of sized copies |
+| `user` | `user` | exec user (base template: passwordless sudo) |
+| `paused_retention_s` | `86400` | how long E2B keeps a paused box before deleting it (min 1 h) |
+| `api_url` | SDK default | API override |
+| `package_hosts` | built-in list | replaces the `package` allow list |
+
+## Gotchas
+
+- CPU and RAM come from the template, not the create call. `base` is 2 vCPU / 512 MiB, too small for big builds
+  (an npm install can run it out of memory). Ask `--mem 2` or more and allbox builds a sized template once (about
+  20 s); it stays in your team until `e2b template delete`.
+- `Sandbox.connect` resumes a paused box and billing restarts, so allbox refuses exec/put/get on a paused box:
+  `resume` it first.
+- When envd stops answering (`SandboxUnreachableException`, "channel closed") while list still says running, the
+  guest most likely ran out of memory. Retrying the same box rarely helps; remove it and use a bigger size.
+- Never run `e2b sandbox kill --all` on a shared team: it kills every box, not only yours.
+- Big uploads can outlast the SDK request timeout: allbox gives each upload 120 s plus 2 s per MiB (max 15 min)
+  and retries on timeouts.
+- Region is per project, not per box.
