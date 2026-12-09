@@ -173,9 +173,17 @@ def test_exec_cuts_cli_noise_streams_and_passes_exit(prov, cli):
     assert out == {"exit": 7, "stdout": "hi\n", "stderr": "warn\n"}
     assert ("stdout", "hi\n") in got and not any("Syncing" in d for _, d in got)
     run = FakePopen.runs[-1]
-    assert "cd /work" in run["script"] and "export A='b c'" in run["script"]
+    assert "cd /work" in run["script"] and "b c" not in run["script"]  # env value never in the script text
+    assert "b c" not in " ".join(run["argv"])
     assert "timeout -k 10 30 bash" in run["wrapper"]
-    assert list(run["files"]) == [next(k for k in run["files"] if k.endswith(".sh"))]  # only the script sent
+    (envf,) = [k for k in run["files"] if k.endswith(".env")]
+    assert run["files"][envf] == b"export A='b c'\n"
+    assert run["script"].startswith(f". ./{envf} || exit 125; rm -f ./{envf}; ")
+    prov.call("exec", {"id": bid, "cmd": "true"})
+    assert list(FakePopen.runs[-1]["files"]) == [next(k for k in FakePopen.runs[-1]["files"] if k.endswith(".sh"))]
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": bid, "cmd": "true", "env": {"A;rm": "x"}})
+    assert ei.value.kind == "bad_request"
     assert run["argv"][run["argv"].index("--id") + 1] == bid
 
 
@@ -237,3 +245,64 @@ def test_auth_error_kind(prov, cli):
     with pytest.raises(ProviderError) as ei:
         prov.call("list", {})
     assert ei.value.kind == "auth"
+
+
+def test_get_missing_path_is_bad_request_and_tar_failure_is_transfer(prov, cli, tmp_path):
+    bid = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})["id"]
+    FakePopen.answer = lambda s: (B.NO_PATH, "", "")
+    with pytest.raises(ProviderError) as ei:
+        prov.call("get", {"id": bid, "remote": "/work/nope", "local": str(tmp_path / "o")})
+    assert ei.value.kind == "bad_request" and "test -e /work/nope || exit 3" in FakePopen.runs[-1]["script"]
+    FakePopen.answer = lambda s: (2, "", "tar: write error")
+    with pytest.raises(ProviderError) as ei:
+        prov.call("get", {"id": bid, "remote": "/work/x", "local": str(tmp_path / "o")})
+    assert ei.value.kind == "transfer"
+
+
+def test_ttl_is_the_reapers_and_idle_timeout_never_past_it(prov, cli):
+    assert prov.capabilities().native_ttl is False
+    for life, idle in ((1500, "25"), (1559, "25"), (90, "1"), (30, "1")):
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "life_s": life, "labels": LABELS})
+        args = [a for a, _ in cli.calls if a[:2] == ["testbox", "warmup"]][-1]
+        assert args[args.index("--idle-timeout") + 1] == idle, life
+    bid = prov.call("create", {"cpu": 1, "mem_gib": 1, "life_s": 600, "labels": LABELS})["id"]
+    assert prov.call("destroy", {"id": bid}) == {} and cli.boxes[bid] == "completed"
+
+
+def test_caps_follow_options_size_and_arch_price(cli):
+    assert B.BlacksmithProvider(config=dict(OPTS)).capabilities().max_cpu == 2
+    p = B.BlacksmithProvider(config={**OPTS, "size": {"cpu": 16, "mem_gib": 64, "disk_gib": 200}})
+    c = p.capabilities()
+    assert (c.max_cpu, c.max_mem_gib, c.max_disk_gib, c.price.vcpu_hour) == (16, 64, 200, 0.12)
+    assert c.arch == ["x64"]
+    a = B.BlacksmithProvider(config={**OPTS, "arch": "arm64"}).capabilities()
+    assert a.arch == ["arm64"] and a.price.vcpu_hour == 0.075 and a.max_cpu == 2
+    with pytest.raises(ProviderError) as ei:
+        B.BlacksmithProvider(config={**OPTS, "arch": "riscv"}).capabilities()
+    assert ei.value.kind == "bad_request"
+
+
+def test_failed_cleanup_keeps_box_id(prov, cli):
+    FakePopen.answer = lambda s: (1, "", "mkdir: denied")
+    real = cli.__call__
+
+    def stop_fails(argv, cwd, timeout):
+        if argv[1:3] == ["testbox", "stop"]:
+            return 1, "", "Error: 503 service unavailable"
+        return real(argv, cwd, timeout)
+
+    prov.runner = stop_fails
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.box_id == "tbx_fake1" and "cleanup of box tbx_fake1 failed" in str(ei.value)
+    assert "tbx_fake1" in prov.records()  # kept, so ls and reap still find it
+
+
+def test_lock_lives_in_state_dir_and_refuses_links(prov, cli, tmp_path):
+    bid = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})["id"]
+    d = B.R.state("blacksmith") / "locks"
+    assert (d / f"{bid}.lock").exists() and oct(d.stat().st_mode & 0o777) == "0o700"
+    (d / "tbx_linked.lock").symlink_to(tmp_path / "victim")
+    with pytest.raises(OSError):
+        prov.lock_file("tbx_linked")
+    assert not (tmp_path / "victim").exists()
