@@ -15,7 +15,12 @@ Plain REST (stdlib urllib, no SDK) at https://api.nirvanalabs.io, key NIRVANA_AP
 - Inbound: one VPC `allbox-vpc` made on first use (it took 1 to 10 min live) and reused; per VM one
   firewall rule `<vm>-ssh`: TCP 22 from this machine's public IPv4 /32 to the VM's private IP /32.
   exec/put/get re-point that rule when this machine's IP changed. The VPC is deleted when the last VM
-  in it goes; other VPCs and rules are never touched.
+  in it goes; other VPCs and rules are never touched. A file lock (STATE/providers/nirvana/vpc.lock)
+  covers `VPC ready` to `VM POSTed` in create and the re-check plus delete in destroy, so two allbox
+  processes on one machine never drop a VPC a create is using (not across machines sharing a project).
+- A failed create deletes its VM (tried again); if that fails too, the error carries the VM id so the
+  ledger keeps the row and `allbox rm` / reap delete it. A VM POST whose answer was lost is looked up by
+  name for about a minute and deleted.
 - Per box SSH key under STATE/providers/nirvana/keys/<vm name>/, dropped at destroy.
 - No provider-side lifetime (a VM bills until deleted): the allbox reaper deletes at TTL.
 - Price (cost quote API): $0.016 per vCPU hour + $0.004 per GB hour + $0.004 per public IP hour,
@@ -24,6 +29,8 @@ Plain REST (stdlib urllib, no SDK) at https://api.nirvanalabs.io, key NIRVANA_AP
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import re
 import secrets
@@ -110,6 +117,7 @@ class NirvanaProvider(Provider):
         super().__init__(secret, config)
         self._ip: str | None = None
         self._proj: str | None = None
+        self._locked = False
 
     def capabilities(self) -> Capabilities:
         return self.CAPS
@@ -266,26 +274,52 @@ class NirvanaProvider(Provider):
                 raise ProviderError(f"VPC {VPC_NAME} still being made after the wait", "outage")
             self.sleep(self.POLL * 3)
 
-    def vms_in(self, vpc_id: str) -> list[dict]:
-        return [v for v in self.vms() if v.get("vpc_id") == vpc_id and v.get("status") not in GONE]
+    @contextlib.contextmanager
+    def vpc_lock(self):
+        """One allbox process at a time between `VPC exists` and `VM is in it` (create) or `VPC deleted`
+        (destroy), so a destroy never drops the VPC a create on this machine is about to use."""
+        if self._locked:  # already held by this process (a cleanup inside create): flock is not reentrant
+            yield
+            return
+        with open(R.state(self.name) / "vpc.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self._locked = True
+            try:
+                yield
+            finally:
+                self._locked = False
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    def busy(self, vpc_id: str) -> bool:
+        """A VM (of anyone) is in the VPC, or one of ours is still being made and not placed yet."""
+        for v in self.vms():
+            if v.get("status") in GONE:
+                continue
+            if v.get("vpc_id") == vpc_id or (not v.get("vpc_id") and str(v.get("name", "")).startswith(PREFIX)):
+                return True
+        return False
 
     def maybe_drop_vpc(self) -> None:
-        """Delete allbox-vpc once no VM (of anyone) is left in it. Other VPCs are never touched."""
-        for v in self.our_vpcs():
-            if self.vms_in(str(v["id"])):
-                continue
-            path = "/v1/networking/vpcs/" + urllib.parse.quote(str(v["id"]))
-            try:
-                for r in self.rules(str(v["id"])):
-                    if MARK in (r.get("tags") or []) and str(r.get("name", "")).startswith(PREFIX):
-                        self.wait_op(self.api("DELETE", path + "/firewall_rules/" + str(r["id"])), 300)
-                op = self.api("DELETE", path)
-            except ProviderError as e:
-                if e.kind == "gone":
+        """Delete allbox-vpc once no VM (of anyone) is left in it, checked again under the VPC lock. Other
+        VPCs are never touched."""
+        ops = []
+        with self.vpc_lock():
+            for v in self.our_vpcs():
+                if self.busy(str(v["id"])):
                     continue
-                if getattr(e, "status", 0) == 409:  # in use or busy: the next destroy tries again
-                    continue
-                raise
+                path = "/v1/networking/vpcs/" + urllib.parse.quote(str(v["id"]))
+                try:
+                    for r in self.rules(str(v["id"])):
+                        if MARK in (r.get("tags") or []) and str(r.get("name", "")).startswith(PREFIX):
+                            self.wait_op(self.api("DELETE", path + "/firewall_rules/" + str(r["id"])), 300)
+                    ops.append(self.api("DELETE", path))
+                except ProviderError as e:
+                    if e.kind == "gone":
+                        continue
+                    if getattr(e, "status", 0) == 409:  # in use or busy: the next destroy tries again
+                        continue
+                    raise
+        for op in ops:  # outside the lock: a create meanwhile makes a new VPC (this one is deleting)
             self.wait_op(op, float(self.config.get("vpc_wait_s") or 900))
 
     def rules(self, vpc_id: str) -> list[dict]:
@@ -375,7 +409,6 @@ class NirvanaProvider(Provider):
         key = R.box_key(self.name, name)
         proj = self.project()
         image = self.image(req)
-        net = self.ensure_vpc()
         body = {
             "name": name,
             "project_id": proj,
@@ -385,20 +418,23 @@ class NirvanaProvider(Provider):
             "boot_volume": {"size": disk, "type": "abs"},
             "public_ip_enabled": True,
             "ssh_key": {"public_key": R.pub_key(key)},
-            "subnet_id": net["subnet"]["id"],
             "tags": tags,
         }
-        try:
-            op = self.api("POST", "/v1/compute/vms", body)
-        except ProviderError as e:
-            if e.kind in ("outage", "rate"):  # the answer may be lost after the VM was made: find it by name
-                self._drop_named(name)
-            R.drop_box_key(self.name, name)
-            raise
+        with self.vpc_lock():  # a destroy here can not drop the VPC between ensure_vpc and the VM POST
+            try:
+                body["subnet_id"] = self.ensure_vpc()["subnet"]["id"]
+                op = self.api("POST", "/v1/compute/vms", body)
+            except BaseException as e:
+                lost = isinstance(e, ProviderError) and e.kind in ("outage", "rate")
+                if lost:  # the answer may be lost after the VM was made: find it by name, delete it
+                    self._drop_named(name, e)
+                R.drop_box_key(self.name, name)
+                raise
         vid = str(op.get("resource_id") or "")
         if not vid:
-            self._drop_named(name)
-            raise ProviderError("nirvana create answered no resource_id", "outage")
+            err = ProviderError("nirvana create answered no resource_id", "outage")
+            self._drop_named(name, err)
+            raise err
         limit = float(self.config.get("ready_s") or 600)
         end = time.time() + limit
         try:
@@ -419,21 +455,28 @@ class NirvanaProvider(Provider):
                 "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + R.MKWORK
             )
             R.wait_ssh(self.ssh(v), end, ready, sleep=self.sleep)
-        except BaseException:
-            try:
-                self.op_destroy({"id": vid})
-            except Exception:  # noqa: BLE001 - `allbox ls` / reap find it by its ref tag
-                pass
+        except BaseException as e:
+            # retried; if the VM still is not deleted, the error carries its id so the ledger keeps it
+            R.cleanup_failed_create(lambda: self.op_destroy({"id": vid}), vid, e, sleep=self.sleep)
             raise
         return {"id": vid, "cpu": t["vcpu"], "mem_gib": t["memory_gb"], "disk_gib": disk, "host": v["public_ip"]}
 
-    def _drop_named(self, name: str) -> None:
-        try:
-            for v in self.vms():
-                if v.get("name") == name and owned(v):
-                    self.op_destroy({"id": v["id"]})
-        except Exception:  # noqa: BLE001 - reap finds it by its ref tag
-            pass
+    def _drop_named(self, name: str, err: BaseException) -> None:
+        """After a VM POST whose answer was lost: look for the VM by its name for a while (it can show up
+        late) and delete it. Not found: nothing was made. Found but not deleted: an error with its id."""
+        waits = self.config.get("lost_waits_s") or (5, 10, 20, 30)
+        for i in range(len(waits) + 1):
+            try:
+                found = [v for v in self.vms() if v.get("name") == name and owned(v)]
+            except ProviderError:
+                found = []
+            if found:
+                for v in found:
+                    vid = str(v["id"])
+                    R.cleanup_failed_create(lambda vid=vid: self.op_destroy({"id": vid}), vid, err, sleep=self.sleep)
+                return
+            if i < len(waits):
+                self.sleep(float(waits[i]))
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         return self.ready_ssh(str(req["id"])).exec(req, on_output)

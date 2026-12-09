@@ -25,6 +25,17 @@ How it works:
 - First create makes the VPC `allbox-vpc` and reuses it after. Each VM gets one firewall rule
   `<vm>-ssh`: TCP 22 from this machine's public IPv4 to the VM's private IP. If your IP changes, the next
   exec/put/get re-points the rule. When the last VM in `allbox-vpc` is deleted, the VPC goes too.
+- A file lock (`STATE/providers/nirvana/vpc.lock`) covers create's `VPC ready` to `VM sent` and destroy's
+  re-check plus VPC delete, so two allbox processes on one machine never drop a VPC a create is about to
+  use. Installs on other machines sharing the project are not covered by it.
+- A failed create deletes its VM, tried 3 times. If that still fails, the error carries the VM id
+  (`box_id`), so the ledger keeps the row live and `allbox rm` / `allbox reap` delete the VM later. A VM
+  request whose answer was lost is looked up by its name for about a minute and deleted.
+- exec env (`--env`) goes over ssh's stdin as `export` lines and is read by the remote shell: it is never
+  in the remote command line or the guest's process list. get streams the archive to a local file, so
+  any size works.
+- SSH trusts the box's host key on first use (`StrictHostKeyChecking=accept-new`, a per-box known_hosts
+  file dropped at destroy): a man in the middle on the very first connection after create is not caught.
 - A per-box SSH key lives under `STATE/providers/nirvana/keys/<vm>/` and is removed at destroy.
 - No provider lifetime: the allbox reaper (or `allbox reap`) deletes the VM at its TTL.
 
@@ -38,5 +49,6 @@ Gotchas seen live:
 - Without an explicit subnet the API puts a VM in the project's oldest VPC: allbox always passes its own.
 - The org quota (vCPU, RAM, public IPs, VPCs) is shared with every other VM of the org.
 - The API's CDN refuses Python's default user agent, so allbox sends its own.
-- Price: $0.016 per vCPU hour, $0.004 per GB hour, $0.004 per public IP hour, $0.00013 per GB hour of
-  disk; the VPC about $0.0068 per hour while it exists.
+- Price (https://nirvanalabs.io/pricing, checked 2026-12-09): $0.016 per vCPU hour, $0.004 per GB hour,
+  $0.004 per public IP hour, $0.00013 per GB hour of disk; the VPC $5 a month (about $0.0068 per hour)
+  while it exists.

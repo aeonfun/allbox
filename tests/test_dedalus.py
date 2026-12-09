@@ -144,8 +144,10 @@ def test_exec_wraps_timeout_cwd_env_and_exit(prov):
         "exec", {"id": a["id"], "cmd": "make", "env": {"K": "v"}, "timeout_s": 9}, on_output=lambda s, t: seen.append(s)
     )
     assert r == {"exit": 3, "stdout": "out\n", "stderr": "err\n"}
-    line = prov.org.execs[max(prov.org.execs, key=lambda k: int(k.split("-")[1]))]["body"]["command"][2]
-    assert "timeout -k 10 9 /bin/bash -c" in line and "cd /work" in line and "export K=v" in line
+    body = prov.org.execs[max(prov.org.execs, key=lambda k: int(k.split("-")[1]))]["body"]
+    line = body["command"][2]
+    assert "timeout -k 10 9 /bin/bash -c" in line and "cd /work" in line
+    assert "K=v" not in line and body["stdin"] == "export K=v\n"  # env on stdin, never in the command
     assert seen == ["stdout", "stderr"]
     prov.org.exec_result = lambda argv, stdin: (0, "", "")
     prov.org.execs.clear()
@@ -202,3 +204,64 @@ def test_pause_resume(prov):
     assert prov.org.machines[a["id"]]["status"]["phase"] == "sleeping"
     prov.call("resume", {"id": a["id"]})
     assert prov.org.machines[a["id"]]["status"]["phase"] == "running"
+
+
+def test_create_answers_lost_are_learned_under_the_same_key(prov):
+    real = prov.org.__call__
+    keys_seen = []
+    n = itertools.count()
+
+    def flaky(method, path, q, body):
+        if method == "POST" and path.endswith("/machines"):
+            keys_seen.append({k.lower(): v for k, v in prov.http.calls[-1]["headers"].items()}["idempotency-key"])
+            if next(n) < 4:  # the server made it, but four answers in a row are lost
+                if not prov.org.machines:
+                    real(method, path, q, body)
+                return 503, {"error_code": "UNAVAILABLE", "message": "lost", "retryable": True}
+            return 200, next(iter(prov.org.machines.values()))
+        return real(method, path, q, body)
+
+    prov.http.handler = flaky
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert out["id"] in prov.org.machines and len(keys_seen) == 5
+    assert len(set(keys_seen)) == 1 and keys_seen[0].startswith("allbox-create-")
+
+
+def test_create_never_answered_names_the_key(prov):
+    prov.http.handler = lambda method, path, q, body: (503, {"error_code": "UNAVAILABLE", "retryable": True})
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.kind == "outage" and "Idempotency-Key allbox-create-" in str(ei.value)
+
+
+def test_failed_create_cleanup_failing_raises_with_box_id(prov):
+    prov.org.exec_result = lambda argv, stdin: (1, "", "no shell")
+    real = prov.org.__call__
+
+    def no_delete(method, path, q, body):
+        if method == "DELETE":
+            return 500, {"error_code": "INTERNAL", "message": "busy"}
+        return real(method, path, q, body)
+
+    prov.http.handler = no_delete
+    prov.clock = iter(range(0, 10**6, 100)).__next__  # wait_ready gives up fast
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    (mid,) = prov.org.machines
+    assert ei.value.box_id == mid and mid in prov.records()
+
+
+def test_get_missing_path_is_bad_request(prov, tmp_path):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov.org.exec_result = lambda argv, stdin: (44, "", "")
+    with pytest.raises(ProviderError) as ei:
+        prov.call("get", {"id": a["id"], "remote": "/work/nope", "local": str(tmp_path / "x")})
+    assert ei.value.kind == "bad_request"
+
+
+def test_record_file_is_private(prov):
+    import os
+    import stat
+
+    prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert stat.S_IMODE(os.stat(prov._record_path()).st_mode) == 0o600

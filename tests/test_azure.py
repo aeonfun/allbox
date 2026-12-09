@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -44,6 +45,7 @@ class FakeAz:
         self.calls: list[list[str]] = []
         self.refuse_regions: set[str] = set()
         self.fail_ssh_ready = False
+        self.fail_delete = 0
         self.stderr_extra = ""
 
     def add_group(self, name, tags=None, state="Succeeded"):
@@ -78,6 +80,9 @@ class FakeAz:
         if head.startswith("group exists"):
             return ok(tsv="true" if _opt(args, "-n") in self.groups else "false")
         if head.startswith("group delete"):
+            if self.fail_delete:
+                self.fail_delete -= 1
+                return 1, "", "ERROR: (InternalServerError) try later"
             self.groups[_opt(args, "-n")]["properties"]["provisioningState"] = "Deleting"
             return ok(tsv="")
         if head.startswith("group list"):
@@ -101,9 +106,14 @@ class FakeAz:
             self.vms[rg] = {"rg": rg, "name": _opt(args, "-n"), "args": args}
             return ok({"publicIpAddress": "203.0.113.5"})
         if head.startswith("vm show"):
+            if "powerState" in args:
+                return ok(tsv=self.vms[_opt(args, "-g")].get("power", "VM running"))
             return ok(tsv="203.0.113.5")
+        if head.startswith("vm start"):
+            self.vms[_opt(args, "-g")]["power"] = "VM running"
+            return ok(tsv="")
         if head.startswith("vm auto-shutdown"):
-            self.vms[_opt(args, "-g")]["shutdown"] = _opt(args, "--time")
+            self.vms[_opt(args, "-g")]["shutdown"] = None if "--off" in args else _opt(args, "--time")
             return ok(tsv="")
         if head.startswith("vm list"):
             return ok([{"rg": v["rg"], "name": v["name"]} for v in self.vms.values()])
@@ -114,11 +124,16 @@ class SshLog:
     def __init__(self, az: FakeAz):
         self.az = az
         self.calls: list[list[str]] = []
+        self.stdins: list = []
 
-    def __call__(self, argv, timeout, on_output=None, stdin=None):
+    def __call__(self, argv, timeout, on_output=None, stdin=None, stdout_file=None):
         self.calls.append(argv)
+        self.stdins.append(stdin)
         if "cloud-init" in argv[-1] and self.az.fail_ssh_ready:
             return 1, b"", b"broken image"
+        rg = next((v for v in self.az.vms if "deallocated" in str(self.az.vms[v].get("power"))), None)
+        if rg:
+            return 255, b"", b"ssh: connect to host 203.0.113.5 port 22: Connection timed out"
         return 0, b"hi\n", b""
 
 
@@ -154,7 +169,7 @@ def test_create_group_per_box_tags_nsg_before_vm_and_shutdown(prov, az):
     out = prov.call("create", {"cpu": 1, "mem_gib": 1, "network": "open", "life_s": 1800, "labels": LABELS})
     rg = out["id"]
     assert rg.startswith("allbox-") and len(rg) == len("allbox-") + 10
-    assert out == {"id": rg, "cpu": 1, "mem_gib": 2, "disk_gib": 32, "host": "203.0.113.5"}
+    assert out == {"id": rg, "cpu": 1, "mem_gib": 2, "disk_gib": 32, "host": "203.0.113.5", "rate_usd_h": 0.0605}
     g = az.groups[rg]
     assert g["tags"]["allbox"] == "1" and g["tags"]["allbox-ref"] == LABELS["allbox-ref"]
     assert g["tags"]["team"] == "x" and "allbox-created" in g["tags"]
@@ -275,7 +290,63 @@ def test_extend_sets_new_shutdown(prov, az):
     out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
     n = len(az.cmds("vm", "auto-shutdown"))
     assert prov.call("extend", {"id": out["id"], "life_s": 7200}) == {}
-    assert len(az.cmds("vm", "auto-shutdown")) == n + 1
+    assert len(az.cmds("vm", "auto-shutdown")) == n + 1 and az.vms[out["id"]]["shutdown"]
+    # a longer window or a kept box: the daily schedule is turned off, never left to kill the run
+    for life in (3 * 86400, 0):
+        prov.call("extend", {"id": out["id"], "life_s": life})
+        assert az.vms[out["id"]]["shutdown"] is None and "--off" in az.cmds("vm", "auto-shutdown")[-1]
+
+
+def test_long_and_kept_boxes_get_no_auto_shutdown(prov, az):
+    for life in (2 * 86400, 0):
+        out = prov.call("create", {"cpu": 1, "mem_gib": 1, "life_s": life, "labels": LABELS})
+        assert "shutdown" not in az.vms[out["id"]]
+    assert az.cmds("vm", "auto-shutdown") == []
+
+
+def test_exec_starts_a_deallocated_box(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    r = prov.call("exec", {"id": out["id"], "cmd": "echo hi", "env": {"TOKEN": "s3cret"}})
+    assert r["exit"] == 0 and az.cmds("vm", "start")
+    assert all("s3cret" not in " ".join(c) for c in prov.ssh_runner.calls)  # env only on stdin
+    assert prov.ssh_runner.stdins[-1] == b"export TOKEN=s3cret\n"
+
+
+def test_failed_create_cleanup_failing_raises_with_group(prov, az):
+    az.fail_ssh_ready = True
+    az.fail_delete = 99
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    (rg,) = az.groups
+    assert ei.value.box_id == rg and len(az.cmds("group", "delete")) == 3  # tried again before giving up
+
+
+def test_refused_region_cleanup_failing_stops_with_group(az):
+    az.refuse_regions = {"eastus"}
+    az.fail_delete = 99
+    p = A.AzureProvider(config={"regions": ["eastus", "westus2"]})
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    (rg,) = az.groups  # westus2 never tried: the eastus group is the one to delete later
+    assert ei.value.box_id == rg
+
+
+def test_put_get_5mb_through_local_ssh(prov, az, tmp_path, monkeypatch):
+    import hashlib
+
+    from tests.test_remote_ssh import install_fake_ssh
+
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    install_fake_ssh(tmp_path, monkeypatch)
+    prov.ssh_runner = None
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "big.bin").write_bytes(os.urandom(5_300_000))
+    box = tmp_path / "box" / "in"
+    prov.call("put", {"id": out["id"], "local": str(tmp_path / "in"), "remote": str(box)})
+    prov.call("get", {"id": out["id"], "remote": str(box), "local": str(tmp_path / "back")})
+    a, b = (hashlib.sha256((d / "big.bin").read_bytes()).digest() for d in (tmp_path / "in", tmp_path / "back"))
+    assert a == b
 
 
 def test_errors_scrubbed_and_kinded(prov, az):
