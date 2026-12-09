@@ -1,0 +1,236 @@
+"""luxor provider with a fake luxor_ai SDK: request shapes, label filtering, network modes, scrubbing."""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+
+from allbox import keys
+from allbox.contract import ProviderError
+from allbox.providers import luxor as mod
+
+KEY = "lx_" + "0123456789abcdef0123"
+
+
+class SandboxError(Exception):
+    pass
+
+
+class SessionNotFoundError(SandboxError):
+    pass
+
+
+class SessionTerminatedError(SandboxError):
+    pass
+
+
+class UnauthorizedError(SandboxError):
+    pass
+
+
+def make_sdk():
+    state = {"boxes": {}, "calls": [], "n": 0}
+
+    class Res:
+        def __init__(self, code=0, out=b"", err=b"", timed_out=False):
+            self.exit_code, self.stdout, self.stderr, self.timed_out, self.signal = code, out, err, timed_out, None
+
+    class Proc:
+        def __init__(self, cmd):
+            self.cmd = cmd
+            self.stdout = iter([b"hi\n"])
+            self.stderr = iter([b"warn\n"])
+
+        def close_stdin(self):
+            pass
+
+        def wait(self):
+            return Res(2 if "fail" in self.cmd else 0)
+
+    class Box:
+        def __init__(self, sid):
+            self.id = sid
+            self.rec = state["boxes"][sid]
+            self.fs = types.SimpleNamespace(
+                write_stream=lambda p, chunks: state["calls"].append(("write", p, b"".join(chunks))),
+                read_stream=lambda p: iter([b"data"]),
+            )
+
+        @property
+        def info(self):
+            r = self.rec
+            return types.SimpleNamespace(
+                state=r["state"], metadata=r["metadata"], cpu_cores=r["cpu"], memory_mb=r["mem"], disk_size_gb=r["disk"]
+            )
+
+        def exec(self, *argv, env=None, timeout=None):
+            state["calls"].append(("exec", argv, env, timeout))
+            cmd = argv[-1]
+            if "sleep" in cmd:
+                return Res(timed_out=True)
+            if "test -e" in cmd and "/nope" in cmd:
+                return Res(3)
+            return Res(0, b"ok\n", b"")
+
+        def start(self, *argv, **kw):
+            state["calls"].append(("start", argv, kw))
+            return Proc(argv[-1])
+
+        def refresh(self):
+            pass
+
+        def terminate(self):
+            self.rec["state"] = "TERMINATED"
+
+        def update(self, **kw):
+            state["calls"].append(("update", kw))
+
+        def pause(self):
+            self.rec["state"] = "PAUSED"
+
+        def resume(self):
+            self.rec["state"] = "RUNNING"
+
+        def expose_port(self, port, ttl=None):
+            return types.SimpleNamespace(url=f"https://x--ws.us.sb.example/{port}")
+
+        def snapshot(self, name=None):
+            return types.SimpleNamespace(id="snap-1")
+
+    class Client:
+        def __init__(self, **kw):
+            state["calls"].append(("client", kw))
+            self.snapshots = types.SimpleNamespace(delete=lambda s: state["calls"].append(("dsnap", s)))
+
+        def create(self, **kw):
+            state["calls"].append(("create", kw))
+            state["n"] += 1
+            sid = f"lx{state['n']}"
+            state["boxes"][sid] = {
+                "state": "RUNNING",
+                "metadata": dict(kw["metadata"]),
+                "cpu": kw["cpu_cores"],
+                "mem": kw["memory_mb"],
+                "disk": kw["disk_size_gb"],
+            }
+            return Box(sid)
+
+        def get(self, sid):
+            if sid not in state["boxes"]:
+                raise SessionNotFoundError(f"session {sid} not found")
+            return Box(sid)
+
+        def list(self, tags=None):
+            state["calls"].append(("list", tags))
+            return [Box(k) for k in state["boxes"]]
+
+    errors = types.SimpleNamespace(
+        SandboxError=SandboxError,
+        SessionNotFoundError=SessionNotFoundError,
+        SessionTerminatedError=SessionTerminatedError,
+        UnauthorizedError=UnauthorizedError,
+        InvalidAuthTokenError=UnauthorizedError,
+        PermissionDeniedError=UnauthorizedError,
+        MissingAuthTokenError=UnauthorizedError,
+        QuotaExceededError=type("Q", (SandboxError,), {}),
+        RateLimitedError=type("R", (SandboxError,), {}),
+        InvalidResourceConfigError=type("S", (SandboxError,), {}),
+        CapacityUnavailableError=type("C", (SandboxError,), {}),
+        RegistryImageNotFoundError=type("I", (SandboxError,), {}),
+        TemplateNotFoundError=type("T", (SandboxError,), {}),
+        SnapshotNotFoundError=type("N", (SandboxError,), {}),
+    )
+    return (types.SimpleNamespace(Client=Client), errors), state
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    sdk, state = make_sdk()
+    monkeypatch.setattr(mod, "_sdk", lambda: sdk)
+    keys.remember(KEY)
+    return sdk, state
+
+
+def prov(**cfg):
+    return mod.LuxorProvider(secret=KEY, config=cfg)
+
+
+def creates(state):
+    return [c[1] for c in state["calls"] if c[0] == "create"]
+
+
+def test_create_shapes_and_modes(fake):
+    _, state = fake
+    p = prov()
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "network": "none", "life_s": 600, "labels": {"allbox": "1"}})
+    assert out == {"id": "lx1", "cpu": 1, "mem_gib": 1, "disk_gib": 5}
+    c = creates(state)[0]
+    assert c["allow_outbound"] is False and c["allow_inbound"] is False and c["max_duration"] == 600
+    assert c["tags"] == ["allbox"] and c["metadata"]["allbox"] == "1" and "allbox-created" in c["metadata"]
+    with pytest.raises(ProviderError) as e:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "network": "package"})
+    assert e.value.kind == "unsupported"
+    prov(egress_allowlist=True).call("create", {"cpu": 1, "mem_gib": 1, "network": "package", "hosts": ["*.ex.org"]})
+    doms = creates(state)[1]["allow_domains"]
+    assert "pypi.org" in doms and "ex.org" in doms and "**.ex.org" in doms
+
+
+def test_exec_stream_timeout_paused(fake):
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    seen = []
+    r = p.call("exec", {"id": sid, "cmd": "fail", "cwd": "/work"}, on_output=lambda s, d: seen.append((s, d)))
+    assert r == {"exit": 2, "stdout": "hi\n", "stderr": "warn\n"} and ("stdout", "hi\n") in seen
+    start = [c for c in state["calls"] if c[0] == "start"][0]
+    assert start[1][:2] == ("bash", "-lc") and start[1][2].startswith("cd /work && ")
+    r = p.call("exec", {"id": sid, "cmd": "sleep 9", "timeout_s": 1})
+    assert r["exit"] == 124
+    p.call("pause", {"id": sid})
+    with pytest.raises(ProviderError, match="paused"):
+        p.call("exec", {"id": sid, "cmd": "true"})
+
+
+def test_put_get_under_home(fake, tmp_path):
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    f = tmp_path / "a.txt"
+    f.write_text("hello")
+    p.call("put", {"id": sid, "local": str(f), "remote": "/work/a.txt"})
+    w = [c for c in state["calls"] if c[0] == "write"][0]
+    assert w[1].startswith("/home/tenki/.allbox-") and w[2]
+    p.call("get", {"id": sid, "remote": "/home/tenki/x", "local": str(tmp_path / "o"), "file": True})
+    assert (tmp_path / "o").read_bytes() == b"data"
+    with pytest.raises(ProviderError) as e:
+        p.call("get", {"id": sid, "remote": "/nope", "local": str(tmp_path / "x")})
+    assert e.value.kind == "gone"
+
+
+def test_list_destroy_extend(fake):
+    _, state = fake
+    p = prov()
+    p.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"allbox-ref": "a"}})
+    p.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"allbox-ref": "b"}})
+    got = p.call("list", {"labels": {"allbox-ref": "a"}})["boxes"]
+    assert [b["id"] for b in got] == ["lx1"] and "allbox-created" not in got[0]["labels"]
+    p.call("extend", {"id": "lx1", "life_s": 900})
+    assert ("update", {"sticky": False, "max_duration": 900}) in state["calls"]
+    assert p.call("destroy", {"id": "lx1"}) == {} and p.call("destroy", {"id": "lx1"}) == {}
+    assert p.call("destroy", {"id": "nope"}) == {}
+    assert [b["id"] for b in p.call("list", {})["boxes"]] == ["lx2"]
+    assert p.call("url", {"id": "lx2", "port": 80})["url"].startswith("https://")
+    assert p.call("snapshot", {"id": "lx2"}) == {"snapshot": "snap-1"}
+
+
+def test_auth_error_scrubbed(fake):
+    sdk, _ = fake
+
+    def boom(self, **kw):
+        raise UnauthorizedError(f"sandbox: unauthorized ({KEY})")
+
+    sdk[0].Client.create = boom
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", {"cpu": 1, "mem_gib": 1})
+    assert e.value.kind == "auth" and KEY not in str(e.value)

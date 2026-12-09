@@ -1,0 +1,104 @@
+# daytona
+
+Daytona sandboxes on either of Daytona's two platforms. Install: `pip install 'allbox[daytona]'` (SDK `daytona`
+2.x with its `v0-sdk` extra, which carries both clients). Key: `DAYTONA_API_KEY`.
+
+| platform | API | keys | pick it with |
+|---|---|---|---|
+| **v2** (default) | `https://api.daytona.com` (the current platform, CLI 2.x) | project keys (`dtn_...`) | nothing (or `options.platform = "v2"`) |
+| v1 | `https://app.daytona.io/api` (the older platform, CLI 0.x) | the older org keys | `options.platform = "v1"`, or an `options.api_url` on another host |
+
+A key of one platform gets 401 on the other. `allbox providers` shows which platform's caps are in force.
+
+```toml
+[providers.daytona]
+key = "env:DAYTONA_API_KEY"
+options = { platform = "v1" }   # only for the older platform
+```
+
+## v2: what allbox does
+
+| op | how |
+|---|---|
+| create | `v2.create(image, resources=Resources(cpu=cores, memory, disk), labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work` |
+| exec | `process.start(argv)` and its log stream followed live (resumed from the cursor if the stream drops); guest `timeout` gives exit 124 |
+| put / get | one tar.gz through `fs.write_bytes` / `fs.read_bytes`, unpacked by a shell; `get` with `file: true` reads one file with no tar |
+| list | the listing (`iter()`), filtered on labels here; destroyed boxes left out (search lags new boxes, so it is not used) |
+| destroy | `delete` (waits until destroyed); already gone = success |
+| extend | `update_lifecycle_policy(timeout_seconds=life_s)`, counted from now (checked live) |
+| network | `update_network_policy` with the etag, then read back until the applied policy holds the mode |
+| url | `ports.signed_preview_link(port)` (token in the URL, `options.url_ttl_s`, default 1 h) |
+
+Network (all three checked live): `none` = `block_all`; `package` = `block_all` plus `allow_domains` (Daytona refuses
+domains without `block_all`); `open` = no policy. Create with `none` or `package` reads the applied policy back
+before it returns; a policy with CIDRs counts as not applied (CIDRs would widen any mode).
+
+Sizes: Daytona counts cores, 1 core = 2 vCPU. allbox asks `ceil(vCPU / 2)` cores (so 1 vCPU gets 2) and reports
+vCPU back. Per box up to 16 cores (32 vCPU) / 32 GiB. Default image `python-3.12-slim` (`options.image` or `--image`
+for another; boxes run as root, no `curl` in the default image).
+
+### v2 options
+
+| option | default | meaning |
+|---|---|---|
+| `platform` | `v2` | `v1` for the older platform |
+| `region` | `us` | region (`earth` = anywhere) |
+| `image` | `python-3.12-slim` | image for every box |
+| `create_timeout_s` | `300` | create wait |
+| `url_ttl_s` | `3600` | signed preview URL life |
+| `package_hosts` | built-in list | replaces the `package` allow list |
+
+The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewhere (a test environment).
+
+### v2 gotchas
+
+- Linux boxes are not persistent: no stop, start or pause (allbox declares none). The lifetime ceiling is 24 h.
+- Right after create the network policy can say `pending` ("waiting for a live runner") for a second or two; allbox
+  waits for `applied`, up to 60 s.
+- The platform adds its own `name` label to every box.
+- Snapshots (memory snapshots on v2) are not wired up yet; use v1 for snapshot and pause.
+
+## v1: what allbox does
+
+
+| op | how |
+|---|---|
+| create | default snapshot (1 vCPU / 1 GiB / 3 GiB) when it fits, else an image (`options.image`, default `python:3.12-slim`) with the asked resources; `ttl_minutes` from `life_s`, labels, no idle auto-stop |
+| exec | up to 60 s and not streamed: one exec call. Else a detached session command; its output files are polled and streamed in chunks. Guest `timeout` gives exit 124 |
+| put / get | one tar.gz through the toolbox file API; `get` with `file: true` downloads one file with no tar |
+| list | `list(ListSandboxesQuery(labels=...))`, filtered again locally, destroyed boxes left out |
+| destroy | `delete(wait=True)`; already gone = success |
+| extend | `set_ttl` (the TTL counts from create, so allbox adds the box's age) |
+| network | `update_network_settings`, then the box is read back; fails unless the record holds the new mode |
+| pause / resume | stop / start (disk kept, memory and processes lost) |
+| snapshot / drop_snapshot | `create_snapshot(name)` / `snapshot.delete`; create with `from` boots from it |
+| url | `create_signed_preview_url(port)` (token in the URL, `options.url_ttl_s`, default 1 h) |
+
+Network: `none` = `network_block_all`; `package` = `domain_allow_list` (at most 100 names, matched on SNI/Host;
+the egress proxy re-signs HTTPS with Daytona's CA, which is in the box's CA bundle); `open` = default.
+
+### v1 options
+
+| option | default | meaning |
+|---|---|---|
+| `platform` | `v2` | `v1` picks this platform |
+| `api_url` | `https://app.daytona.io/api` | API endpoint (or env `DAYTONA_API_URL`); a host other than api.daytona.com also picks v1 |
+| `target` | `us` | region |
+| `image` | none | always build boxes from this image |
+| `image_user` | `root` | user image boxes run as (registry images rarely ship sudo) |
+| `snapshot` | Daytona default | snapshot for boxes without an image |
+| `create_timeout_s` | `300` | create wait |
+| `url_ttl_s` | `3600` | signed preview URL life |
+| `package_hosts` | built-in list | replaces the `package` allow list |
+
+### v1 gotchas
+
+- A snapshot box has the snapshot's size whatever you ask; allbox switches to an image build for bigger asks. The
+  first build of an image takes minutes, later creates reuse the cache.
+- Lower org tiers cap a box at 4 vCPU / 8 GiB / 10 GiB and limit even open boxes to Daytona's essential-services
+  list. Raise `max` in config only when your org tier allows it.
+- One HTTP call held open for many minutes through Daytona's proxy can die with a read timeout while the command
+  is fine: long commands run detached and are polled with short calls, a launch retried after a dropped answer
+  never runs twice (mkdir lock).
+- Never `daytona sandbox delete --all` on a shared org: it deletes every box.
+- Right after create a box can still say "creating" for a few seconds.
