@@ -1,0 +1,26 @@
+name: Blacksmith Testbox
+
+# Template for the allbox blacksmith provider: copy it to .github/workflows/blacksmith-testbox.yml in the
+# repo named by [providers.blacksmith] options.repo, on the branch options.ref. Started only by
+# `blacksmith testbox warmup`. A box may run untrusted code with open egress, so this job checks out
+# nothing and its token can read nothing. It keeps the runner alive for Testbox commands until the idle
+# timeout or `testbox stop`; timeout-minutes is the longest a busy box can live.
+on:
+  workflow_dispatch:
+    inputs:
+      testbox_id:
+        description: Blacksmith Testbox session ID
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  testbox:
+    runs-on: blacksmith-2vcpu-ubuntu-2404 # set options.size to this label's size
+    timeout-minutes: 120
+    steps:
+      - uses: useblacksmith/begin-testbox@22ff2ea5697369864347140857d218e42815b33c # v2
+        with:
+          testbox_id: ${{ inputs.testbox_id }}
+      - uses: useblacksmith/run-testbox@9b976c32aa3bcbffb348889673585a5deee1b2f3 # v2

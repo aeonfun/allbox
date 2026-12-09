@@ -1,24 +1,81 @@
-"""Blacksmith Testboxes (a warm GitHub Actions runner). CI only, not a general box.
+"""Blacksmith Testboxes (a warm GitHub Actions job on a Blacksmith runner). CI only, not a general box.
+See docs/providers/blacksmith.md.
 
-To build: the `blacksmith` CLI on PATH, logged in (auth "cli"). Options: repo, workflow (a workflow_dispatch
-testbox workflow that must exist on the ref), ref, job.
-- create = `blacksmith testbox warmup <workflow> --ref R --idle-timeout MIN` (prints tbx_ id);
-  exec = `testbox run --id ID "<cmd>"` (it rsyncs the local tree first; exit code passes through);
-  get = `testbox download --id ID <remote> <local>`; destroy = `testbox stop --id ID`; list = `testbox list`.
-- No labels: ledger only. Life = the workflow's timeout-minutes (default 2 h); life_s maps to the idle timeout.
-- network open only (an Actions runner). Billed as runner minutes (2 vCPU about $0.004 a minute).
-- general False: route never picks it unless named.
+Driven through the `blacksmith` CLI on your own login (`blacksmith auth login`; auth "cli", no key handled
+here). Needs `blacksmith` and `git`. Options: repo (owner/name, required), workflow (a Testbox workflow on
+that repo, default blacksmith-testbox.yml; template in docs/providers/blacksmith-testbox.yml), ref (main),
+org (the repo's owner), job, size {cpu, mem_gib, disk_gib} (the runner label's size), arch (x64),
+wait (a command's wait for a fresh box, 15m), cli.
 
-STATUS: stub. Capabilities are filled in; every op raises ProviderError(kind="unsupported") until built.
+- create = `testbox warmup <workflow> --ref R --idle-timeout MIN` (prints a tbx_ id), then a setup run that
+  makes /work. exec = `testbox run --id ID SCRIPT`; get = `testbox download`; destroy = `testbox stop`;
+  list = `testbox list`.
+- Every CLI call runs in a fresh temp git repo (origin = repo, one empty commit on ref) holding only the
+  files this call sends, so nothing else of this machine is ever synced. `testbox run` syncs that folder into
+  the box's working directory: the script (no argv length limit) and, for put, the tar.gz. The script moves
+  them out first and prints a marker on stdout and stderr; the CLI's own lines before it are cut.
+- A Testbox has no labels: caps.labels is False and the allbox ledger is the owner record. This provider
+  also keeps its own record (STATE/providers/blacksmith/boxes.json) and acts only on tbx_ ids; list shows
+  others' running boxes on the workflow with no labels (read only).
+- Life: life_s becomes the idle timeout (rounded up to minutes); the workflow's timeout-minutes (120 in the
+  template) ends a busy box. network open only (an Actions runner).
 """
 
 from __future__ import annotations
 
-from ..contract import Capabilities, Price
-from . import StubProvider
+import fcntl
+import json
+import math
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+from .. import LABEL, keys
+from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, cap_text, need_mode
+from . import _remote as R
+
+BOX_ID = re.compile(r"\btbx_[A-Za-z0-9_-]+\b")
+LIVE = {"queued", "pending", "starting", "in_progress", "ready", "running", "hydrating"}
+DEFAULT_SIZE = {"cpu": 2, "mem_gib": 7, "disk_gib": 74}  # blacksmith-2vcpu-ubuntu-2404
 
 
-class BlacksmithProvider(StubProvider):
+def run_cli(argv: list[str], cwd: str | None, timeout: float) -> tuple[int, str, str]:
+    env = {**os.environ, "BLACKSMITH_DISABLE_AUTO_UPDATE": "1"}
+    try:
+        p = subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False, errors="replace", env=env
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"blacksmith {' '.join(argv[1:3])} timed out after {timeout:g}s"
+    except FileNotFoundError:
+        return 127, "", f"the blacksmith CLI {argv[0]!r} is not on PATH (install it, then blacksmith auth login)"
+    return p.returncode, p.stdout, p.stderr
+
+
+def bs_kind(text: str) -> str:
+    t = text.lower()
+    if "not authenticated" in t or "auth login" in t or "401" in t or "unauthorized" in t:
+        return "auth"
+    if "not found" in t and "workflow" in t:
+        return "image"
+    if "spend limit" in t or "payment" in t:
+        return "credit"
+    if "rate limit" in t or "429" in t:
+        return "rate"
+    if "timed out" in t or " 502" in t or " 503" in t or "unavailable" in t:
+        return "outage"
+    if "not on path" in t:
+        return "auth"
+    return "other"
+
+
+class BlacksmithProvider(Provider):
     name = "blacksmith"
     CAPS = Capabilities(
         name="blacksmith",
@@ -35,8 +92,344 @@ class BlacksmithProvider(StubProvider):
         max_life_s=7200,
         key_env=[],
         auth="cli",
-        needs=["bin:blacksmith"],
+        needs=["bin:blacksmith", "bin:git"],
         extra="blacksmith",
-        notes="Runner size follows the testbox workflow's runner label; set config max to match.",
+        notes="Runner size follows the testbox workflow's runner label; set options.size and config max to match.",
         price=Price(vcpu_hour=0.12),
     )
+
+    runner = staticmethod(run_cli)  # tests swap these
+    popen = staticmethod(subprocess.Popen)
+
+    def capabilities(self) -> Capabilities:
+        return self.CAPS
+
+    def call(self, op: str, req: dict, on_output: OutputFn | None = None) -> dict:
+        try:
+            return super().call(op, req, on_output)
+        except Exception as e:  # noqa: BLE001
+            raise R.as_provider_error(e, op) from None
+
+    # ------------------------------------------------------------ config + CLI
+
+    def repo(self) -> str:
+        r = str(self.config.get("repo") or "").strip().strip("/")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r):
+            raise ProviderError(
+                "blacksmith: set options.repo = 'owner/name' (a repo with the Testbox workflow)", "bad_request"
+            )
+        return r
+
+    def org(self) -> str:
+        return str(self.config.get("org") or self.repo().split("/")[0])
+
+    def workflow(self) -> str:
+        return str(self.config.get("workflow") or "blacksmith-testbox.yml")
+
+    def ref(self) -> str:
+        return str(self.config.get("ref") or "main")
+
+    def size(self) -> dict:
+        s = {**DEFAULT_SIZE, **(self.config.get("size") or {})}
+        return {k: float(s[k]) if float(s[k]) % 1 else int(float(s[k])) for k in DEFAULT_SIZE}
+
+    def exe(self) -> str:
+        return str(self.config.get("cli") or "blacksmith")
+
+    def bs(self, *args: str, cwd: str | None = None, timeout: float = 300) -> tuple[int, str, str]:
+        return self.runner([self.exe(), *args, "--org", self.org()], cwd, timeout)
+
+    def fail(self, what: str, text: str, kind: str = "") -> ProviderError:
+        return ProviderError(keys.scrub(f"{what}: {text.strip()[-800:]}"), kind or bs_kind(text))
+
+    def repo_dir(self, files: dict | None = None) -> str:
+        """A fresh temp git repo, origin = repo, one empty commit on ref, holding only `files`."""
+        d = tempfile.mkdtemp(prefix=f"{LABEL}-bs-")
+        git = ["git", "-C", d, "-c", f"user.name={LABEL}", "-c", f"user.email={LABEL}@localhost"]
+        git += ["-c", "commit.gpgsign=false"]
+        for args in (
+            ["init", "-q", "-b", self.ref()],
+            ["remote", "add", "origin", f"https://github.com/{self.repo()}.git"],
+            ["commit", "-q", "--allow-empty", "-m", LABEL],
+        ):
+            p = subprocess.run(git + args, capture_output=True, text=True, check=False)
+            if p.returncode:
+                shutil.rmtree(d, ignore_errors=True)
+                raise ProviderError(f"git {args[0]} failed: {p.stderr.strip()[-300:]}", "other")
+        for name, data in (files or {}).items():
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(data)
+        return d
+
+    # ------------------------------------------------------------ own record
+
+    def _rec_path(self):
+        return R.state(self.name) / "boxes.json"
+
+    def records(self) -> dict:
+        try:
+            return json.loads(self._rec_path().read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _write_records(self, fn) -> None:
+        p = self._rec_path()
+        with open(str(p) + ".lock", "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            recs = self.records()
+            fn(recs)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(recs))
+            os.replace(tmp, p)
+
+    @staticmethod
+    def check_id(bid: str) -> str:
+        if not BOX_ID.fullmatch(bid):
+            raise ProviderError(f"refused {bid!r}: not a Testbox id (tbx_...)", "bad_request")
+        return bid
+
+    # ------------------------------------------------------------ box status
+
+    def status(self, bid: str) -> str:
+        """The box's status word ("" when not known); kind gone when Blacksmith does not know it."""
+        code, out, err = self.bs("testbox", "status", "--id", bid, timeout=60)
+        if code:
+            if "not found" in (out + err).lower():
+                raise ProviderError(f"box {bid} is gone (not found)", "gone")
+            raise self.fail(f"testbox status {bid}", out + err)
+        for line in out.splitlines():
+            f = line.split()
+            if f and f[0] == bid and len(f) > 1:
+                return f[1].lower()
+        m = re.search(r"(?i)status:?\s+(\w+)", out)
+        return m.group(1).lower() if m else ""
+
+    def gone_or(self, bid: str, what: str, text: str) -> ProviderError:
+        """After a failed call on a box: kind gone when it is not running any more, else the error itself."""
+        try:
+            st = self.status(bid)
+        except ProviderError as e:
+            if e.kind == "gone":
+                return e
+            st = ""
+        if st and st not in LIVE:
+            return ProviderError(f"box {bid} is gone ({st})", "gone")
+        return self.fail(what, text)
+
+    # ------------------------------------------------------------ run a script in the box
+
+    def run_box(
+        self, bid: str, script: str, timeout_s: int = 0, extra: dict | None = None, on_output: OutputFn | None = None
+    ) -> tuple[int, str, str]:
+        """Run a bash script in the box via `testbox run`. Returns (exit, stdout, stderr), CLI lines cut.
+        extra = more files (name -> bytes) sent with it; the script runs in the folder they land in."""
+        mark = f"{LABEL.upper()}-" + secrets.token_hex(8)
+        name = f".{LABEL}-{secrets.token_hex(6)}.sh"
+        names = [name, *(extra or {})]
+        move = "; ".join(f'mv -f ./{shlex.quote(n)} "$d"/' for n in names)
+        lim = f"timeout -k 10 {int(timeout_s)} " if timeout_s and timeout_s > 0 else ""
+        wrapper = (
+            f'd=$(mktemp -d /var/tmp/{LABEL}-run.XXXXXX) && {move} && cd "$d" && '
+            f"printf '\\n%s\\n' {mark} && printf '\\n%s\\n' {mark} >&2 && "
+            f'{{ {lim}bash "$d"/{name}; rc=$?; cd /; rm -rf "$d"; exit $rc; }}'
+        )
+        d = self.repo_dir({name: script.encode(), **(extra or {})})
+        lk = open(os.path.join(tempfile.gettempdir(), f"{LABEL}-blacksmith-{bid}.lock"), "w")  # noqa: SIM115
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        argv = [self.exe(), "testbox", "run", "--id", bid, "--org", self.org()]
+        argv += ["--wait-timeout", str(self.config.get("wait") or "15m"), wrapper]
+        bmark = mark.encode()
+        try:
+            env = {**os.environ, "BLACKSMITH_DISABLE_AUTO_UPDATE": "1"}
+            try:
+                p = self.popen(argv, cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            except FileNotFoundError:
+                raise ProviderError(f"the blacksmith CLI {self.exe()!r} is not on PATH", "auth") from None
+            bufs = {"stdout": bytearray(), "stderr": bytearray()}
+            past = {"stdout": False, "stderr": False}
+            seen = threading.Event()
+
+            def pump(src, key):
+                for chunk in iter(lambda: src.read1(65536), b""):
+                    buf = bufs[key]
+                    buf.extend(chunk)
+                    if past[key]:
+                        if on_output:
+                            on_output(key, chunk.decode("utf-8", "replace"))
+                    elif bmark in buf:
+                        past[key] = True
+                        if key == "stderr":
+                            seen.set()
+                        tail = bytes(buf).split(bmark, 1)[1].removeprefix(b"\n")
+                        if on_output and tail:
+                            on_output(key, tail.decode("utf-8", "replace"))
+                    if len(buf) > 4 * CAP and past[key]:
+                        del buf[: len(buf) - 2 * CAP]
+                if key == "stderr":
+                    seen.set()  # stream closed: the CLI ended with or without the marker
+
+            ts = [
+                threading.Thread(target=pump, args=(p.stdout, "stdout"), daemon=True),
+                threading.Thread(target=pump, args=(p.stderr, "stderr"), daemon=True),
+            ]
+            for t in ts:
+                t.start()
+            seen.wait()
+            fcntl.flock(lk, fcntl.LOCK_UN)  # the box holds its files now: another call may sync
+            timed_out = False
+            try:
+                code = p.wait(timeout=timeout_s + 120 if timeout_s and timeout_s > 0 else None)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                code, timed_out = p.wait(), True
+            for t in ts:
+                t.join(30)
+        finally:
+            lk.close()
+            shutil.rmtree(d, ignore_errors=True)
+        o = bytes(bufs["stdout"]).decode("utf-8", "replace")
+        e = bytes(bufs["stderr"]).decode("utf-8", "replace")
+        if mark not in e:
+            raise self.gone_or(bid, f"testbox run on {bid} failed (exit {code})", f"{e.strip()[-800:]} {o[-300:]}")
+        o = o.split(mark, 1)[-1].removeprefix("\n") if mark in o else o
+        e = e.split(mark, 1)[-1].removeprefix("\n")
+        if timed_out:
+            return 124, o, e + f"\n[timed out after {timeout_s}s]"
+        return code, o, e
+
+    # ------------------------------------------------------------ ops
+
+    def op_create(self, req: dict) -> dict:
+        need_mode(self.CAPS, req.get("network") or "open")
+        arch = req.get("arch") or "x64"
+        if arch != str(self.config.get("arch") or "x64"):
+            raise ProviderError(f"the Testbox workflow's runner is not {arch} (options.arch)", "unsupported")
+        if req.get("image") or req.get("from"):
+            raise ProviderError("a Testbox runs the workflow's runner image only (no image or snapshot)", "image")
+        size = self.size()
+        for k in ("cpu", "mem_gib", "disk_gib"):
+            if float(req.get(k) or 0) > float(size[k]):
+                raise ProviderError(f"asked {k} {req.get(k)} > the Testbox runner's {size[k]}", "size")
+        idle = max(1, math.ceil(int(req.get("life_s") or 3600) / 60))
+        args = ["testbox", "warmup", self.workflow(), "--ref", self.ref(), "--idle-timeout", str(idle)]
+        if self.config.get("job"):
+            args += ["--job", str(self.config["job"])]
+        d = self.repo_dir()
+        try:
+            code, out, err = self.bs(*args, cwd=d, timeout=300)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if code:
+            raise self.fail("testbox warmup", out + err)
+        m = BOX_ID.search(out) or BOX_ID.search(err)
+        if not m:
+            raise ProviderError(
+                f"warmup printed no Testbox id ({out.strip()[:300]!r}); see `blacksmith testbox list`: one may "
+                f"run until its idle timeout ({idle} min)",
+                "other",
+            )
+        bid = m.group(0)
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
+        self._write_records(lambda r: r.__setitem__(bid, {"labels": labels, "created": created}))
+        try:
+            c, _, e = self.run_box(bid, f"set -e\n{R.MKWORK}\n", 300)
+            if c:
+                raise ProviderError(f"box setup (mkdir /work) failed: {e[-300:]}", "other")
+        except BaseException:
+            try:
+                self.op_destroy({"id": bid})
+            except Exception:  # noqa: BLE001 - the idle timeout ends it anyway
+                pass
+            raise
+        return {"id": bid, **size}
+
+    def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
+        bid = self.check_id(str(req["id"]))
+        t = int(req.get("timeout_s") or 600)
+        line = R.shell_cmd(str(req["cmd"]), req.get("cwd") or "/work", req.get("env"))
+        code, out, err = self.run_box(bid, line, t, on_output=on_output)
+        return {"exit": code, "stdout": cap_text(out), "stderr": cap_text(err)}
+
+    def op_put(self, req: dict) -> dict:
+        bid = self.check_id(str(req["id"]))
+        data, is_dir = R.pack(str(req["local"]), req.get("skip"))
+        tgz = f".{LABEL}-{secrets.token_hex(6)}.tgz"
+        name = os.path.basename(str(req["local"]).rstrip("/"))
+        cmd = R.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name)
+        code, _, err = self.run_box(bid, cmd, 1800, {tgz: data})
+        if code:
+            raise ProviderError(keys.scrub(f"unpack into {req['remote']} failed: {err[-500:]}"), "transfer")
+        return {}
+
+    def download(self, bid: str, remote: str, local: str) -> None:
+        code, out, err = self.bs("testbox", "download", "--id", bid, remote, local, timeout=1800)
+        if code:
+            e = self.gone_or(bid, f"download {remote}", err or out)
+            raise e if e.kind == "gone" else ProviderError(str(e), "transfer")
+
+    def op_get(self, req: dict) -> dict:
+        bid = self.check_id(str(req["id"]))
+        remote = str(req["remote"])
+        tgz = f"/var/tmp/{LABEL}-{secrets.token_hex(6)}.tgz"
+        code, out, err = self.run_box(bid, R.pack_remote_cmd(remote, tgz), 1800)
+        if code:
+            raise ProviderError(keys.scrub(f"get {remote}: no such path or tar failed: {err[-300:]}"), "gone")
+        tmp = tempfile.mkdtemp(prefix=f"{LABEL}-bs-get-")
+        try:
+            try:
+                self.download(bid, tgz, os.path.join(tmp, "x.tgz"))
+            finally:
+                self.run_box(bid, f"rm -f {shlex.quote(tgz)}", 60)
+            with open(os.path.join(tmp, "x.tgz"), "rb") as f:
+                data = f.read()
+            R.unpack_local(data, str(req["local"]), out.strip().endswith("DIR"), os.path.basename(remote.rstrip("/")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return {}
+
+    def op_destroy(self, req: dict) -> dict:
+        bid = self.check_id(str(req["id"]))
+        last = ""
+        for _ in range(3):
+            code, out, err = self.bs("testbox", "stop", "--id", bid, timeout=120)
+            t = (out + err).lower()
+            if code == 0 or "already stopped" in t or "not found" in t or "(http 409)" in t:
+                self._write_records(lambda r: r.pop(bid, None))
+                return {}
+            last = out + err
+            if bs_kind(last) == "auth":
+                break
+        raise self.fail(f"testbox stop {bid}", last)
+
+    def op_list(self, req: dict) -> dict:
+        want = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
+        code, out, err = self.bs("testbox", "list", timeout=60)
+        if code:
+            raise self.fail("testbox list", out + err)
+        lines = out.splitlines()
+        if not lines or not lines[0].split() or lines[0].split()[0] != "ID":
+            return {"boxes": []}  # "No active testboxes"
+        head = lines[0].split()
+        rows = [dict(zip(head, ln.split(), strict=False)) for ln in lines[1:] if BOX_ID.match(ln.strip())]
+        wf = os.path.basename(self.workflow())
+        recs = self.records()
+        boxes = []
+        for r in rows:
+            if "WORKFLOW" in r and os.path.basename(r["WORKFLOW"]) != wf:
+                continue
+            st = r.get("STATUS", "").lower()
+            if st and st not in LIVE:
+                continue
+            rec = recs.get(r["ID"]) or {}
+            labels = rec.get("labels") or {}
+            if all(labels.get(k) == v for k, v in want.items()):
+                boxes.append(
+                    {
+                        "id": r["ID"],
+                        "labels": labels,
+                        "created": rec.get("created") or r.get("CREATED", ""),
+                        "state": st,
+                    }
+                )
+        return {"boxes": boxes}
