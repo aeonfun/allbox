@@ -1,0 +1,309 @@
+"""Offline tests for the azure provider: the az CLI and ssh are faked."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from allbox import keys
+from allbox.contract import ProviderError
+from allbox.core import Client
+from allbox.guard import CostRefused
+from allbox.ledger import Ledger
+from allbox.providers import azure as A
+from allbox.registry import Registry
+
+LABELS = {"allbox": "1", "allbox-owner": "0123456789abcdef", "allbox-ref": "fedcba9876543210", "team": "x"}
+SECRET = "azure-leaked-token-abcdefgh123"
+
+
+def _opt(args: list[str], name: str) -> str:
+    return args[args.index(name) + 1]
+
+
+def _tags(args: list[str]) -> dict:
+    out = {}
+    if "--tags" not in args:
+        return out
+    for t in args[args.index("--tags") + 1 :]:
+        if t.startswith("--"):
+            break
+        k, _, v = t.partition("=")
+        out[k] = v
+    return out
+
+
+class FakeAz:
+    """A tiny Azure: resource groups with tags, NSG rules, VMs. Records every argv in order."""
+
+    def __init__(self):
+        self.groups: dict[str, dict] = {}
+        self.rules: dict[str, list[dict]] = {}
+        self.vms: dict[str, dict] = {}
+        self.calls: list[list[str]] = []
+        self.refuse_regions: set[str] = set()
+        self.fail_ssh_ready = False
+        self.stderr_extra = ""
+
+    def add_group(self, name, tags=None, state="Succeeded"):
+        self.groups[name] = {"name": name, "tags": tags or {}, "properties": {"provisioningState": state}}
+
+    def cmds(self, *prefix):
+        return [c for c in self.calls if c[: len(prefix)] == list(prefix)]
+
+    def __call__(self, argv, timeout):
+        assert argv[0] == "az" and "--only-show-errors" in argv
+        args = argv[1 : argv.index("--only-show-errors")]
+        self.calls.append(args)
+        head = " ".join(args[:3])
+
+        def ok(obj=None, tsv=None):
+            return 0, (tsv if tsv is not None else json.dumps(obj) if obj is not None else ""), ""
+
+        def nf(what):
+            return (
+                3,
+                "",
+                f"ERROR: (ResourceGroupNotFound) Resource group '{what}' could not be found. {self.stderr_extra}",
+            )
+
+        if head.startswith("group create"):
+            self.add_group(_opt(args, "-n"), _tags(args))
+            self.groups[_opt(args, "-n")]["location"] = _opt(args, "-l")
+            return ok(tsv="")
+        if head.startswith("group show"):
+            g = self.groups.get(_opt(args, "-n"))
+            return ok(g) if g else nf(_opt(args, "-n"))
+        if head.startswith("group exists"):
+            return ok(tsv="true" if _opt(args, "-n") in self.groups else "false")
+        if head.startswith("group delete"):
+            self.groups[_opt(args, "-n")]["properties"]["provisioningState"] = "Deleting"
+            return ok(tsv="")
+        if head.startswith("group list"):
+            k, _, v = _opt(args, "--tag").partition("=")
+            return ok([g for g in self.groups.values() if g["tags"].get(k) == v])
+        if head == "network nsg create":
+            self.rules[_opt(args, "-n")] = []
+            return ok(tsv="")
+        if head == "network nsg rule":
+            nsg = _opt(args, "--nsg-name")
+            rs = [r for r in self.rules[nsg] if r["name"] != _opt(args, "-n")]
+            rs.append({"name": _opt(args, "-n"), "args": args})
+            self.rules[nsg] = rs
+            return ok(tsv="")
+        if head.startswith("vm create"):
+            region = _opt(args, "-l")
+            if region in self.refuse_regions:
+                return 1, "", "ERROR: (SkuNotAvailable) The requested size is not available in location " + region
+            rg = _opt(args, "-g")
+            assert self.groups[rg]["location"] == region
+            self.vms[rg] = {"rg": rg, "name": _opt(args, "-n"), "args": args}
+            return ok({"publicIpAddress": "203.0.113.5"})
+        if head.startswith("vm show"):
+            return ok(tsv="203.0.113.5")
+        if head.startswith("vm auto-shutdown"):
+            self.vms[_opt(args, "-g")]["shutdown"] = _opt(args, "--time")
+            return ok(tsv="")
+        if head.startswith("vm list"):
+            return ok([{"rg": v["rg"], "name": v["name"]} for v in self.vms.values()])
+        return 2, "", f"fake az: no route for {args}"
+
+
+class SshLog:
+    def __init__(self, az: FakeAz):
+        self.az = az
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, timeout, on_output=None, stdin=None):
+        self.calls.append(argv)
+        if "cloud-init" in argv[-1] and self.az.fail_ssh_ready:
+            return 1, b"", b"broken image"
+        return 0, b"hi\n", b""
+
+
+def _fake_key(provider, box):
+    from allbox.providers._remote import safe_name, state
+
+    d = state(provider) / "keys" / safe_name(box)
+    d.mkdir(parents=True, exist_ok=True)
+    k = d / "id_ed25519"
+    k.write_text("PRIVATE")
+    (d / "id_ed25519.pub").write_text("ssh-ed25519 AAAA test")
+    return k
+
+
+@pytest.fixture
+def az(monkeypatch):
+    fake = FakeAz()
+    monkeypatch.setattr(A.AzureProvider, "runner", staticmethod(fake))
+    monkeypatch.setattr(A.AzureProvider, "ssh_runner", staticmethod(SshLog(fake)))
+    monkeypatch.setattr(A.AzureProvider, "sleep", staticmethod(lambda s: None))
+    monkeypatch.setattr(A.R, "my_ip", lambda urls=None: "198.51.100.7")
+    monkeypatch.setattr(A.R, "box_key", _fake_key)
+    monkeypatch.delenv("AZURE_SUBSCRIPTION_ID", raising=False)
+    return fake
+
+
+@pytest.fixture
+def prov(az):
+    return A.AzureProvider(config={})
+
+
+def test_create_group_per_box_tags_nsg_before_vm_and_shutdown(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "network": "open", "life_s": 1800, "labels": LABELS})
+    rg = out["id"]
+    assert rg.startswith("allbox-") and len(rg) == len("allbox-") + 10
+    assert out == {"id": rg, "cpu": 2, "mem_gib": 4, "disk_gib": 32, "host": "203.0.113.5"}
+    g = az.groups[rg]
+    assert g["tags"]["allbox"] == "1" and g["tags"]["allbox-ref"] == LABELS["allbox-ref"]
+    assert g["tags"]["team"] == "x" and "allbox-created" in g["tags"]
+    order = [" ".join(c[:4]) for c in az.calls]
+    assert order.index("network nsg create -g") < order.index(f"vm create -g {rg}")
+    vm = az.vms[rg]["args"]
+    assert _opt(vm, "--size") == "Standard_F2s_v2"  # cheapest that fits
+    assert _opt(vm, "--nsg") == rg + "NSG" and _tags(vm)["allbox"] == "1"
+    # SSH only from this machine
+    (ssh,) = az.rules[rg + "NSG"]
+    assert _opt(ssh["args"], "--source-address-prefixes") == "198.51.100.7/32"
+    assert _opt(ssh["args"], "--destination-port-ranges") == "22"
+    assert "shutdown" in az.vms[rg]  # auto-shutdown set
+    assert az.cmds("vm", "auto-shutdown")
+
+
+def test_network_none_deny_rules_exist_before_vm(prov, az):
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "network": "none", "labels": LABELS})
+    rg = out["id"]
+    names = [c[c.index("-n") + 1] for c in az.calls if c[:4] == ["network", "nsg", "rule", "create"]]
+    assert names == ["ssh-from-allbox", "no-dns-out", "no-internet-out"]
+    rules = {r["name"]: r["args"] for r in az.rules[rg + "NSG"]}
+    for name, dest in (("no-dns-out", "AzurePlatformDNS"), ("no-internet-out", "Internet")):
+        a = rules[name]
+        assert _opt(a, "--direction") == "Outbound" and _opt(a, "--access") == "Deny"
+        assert _opt(a, "--destination-address-prefixes") == dest
+    last_rule = max(i for i, c in enumerate(az.calls) if c[:3] == ["network", "nsg", "rule"])
+    vm_at = next(i for i, c in enumerate(az.calls) if c[:2] == ["vm", "create"])
+    assert last_rule < vm_at
+
+
+def test_package_mode_and_snapshots_refused(prov, az):
+    for req in ({"network": "package"}, {"from": "snap"}, {"arch": "riscv"}):
+        with pytest.raises(ProviderError) as ei:
+            prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, **req})
+        assert ei.value.kind == "unsupported"
+    assert az.calls == []
+
+
+def test_arm64_and_size_table(prov):
+    assert prov.pick_size(2, 4, "arm64")["name"] == "Standard_D2pls_v5"
+    assert prov.pick_size(64, 300, "x64")["name"] == "Standard_E64s_v5"
+    with pytest.raises(ProviderError) as ei:
+        prov.pick_size(128, 1, "x64")
+    assert ei.value.kind == "size"
+
+
+def test_region_fallback_cleans_up_refused_region(az):
+    az.refuse_regions = {"eastus"}
+    p = A.AzureProvider(config={"regions": ["eastus", "westus2"]})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert az.groups[out["id"]]["location"] == "westus2"
+    states = {n: g["properties"]["provisioningState"] for n, g in az.groups.items()}
+    assert sorted(states.values()) == ["Deleting", "Succeeded"]  # the eastus group was deleted
+
+
+def test_failed_create_deletes_its_group(prov, az):
+    az.fail_ssh_ready = True
+    with pytest.raises(ProviderError):
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    (g,) = az.groups.values()
+    assert g["properties"]["provisioningState"] == "Deleting"
+
+
+def test_refuses_foreign_and_untagged_groups(prov, az):
+    az.add_group("mfs-workloads", {"owner": "someone"})
+    az.add_group("allbox-untagged", {})
+    az.add_group("allbox-wrongtag", {"allbox": "0"})
+    for rg in ("mfs-workloads", "allbox-untagged", "allbox-wrongtag", "allbox-../x"):
+        for op in ("destroy", "exec", "extend"):
+            with pytest.raises(ProviderError) as ei:
+                prov.call(op, {"id": rg, "cmd": "true", "life_s": 60})
+            assert "refused" in str(ei.value)
+    assert az.cmds("group", "delete") == []
+    # a group not named allbox-* is refused before any az call
+    assert all(c[3] != "mfs-workloads" for c in az.calls if len(c) > 3)
+    assert {g["properties"]["provisioningState"] for g in az.groups.values()} == {"Succeeded"}
+
+
+def test_destroy_gone_and_deleting_are_success(prov, az):
+    assert prov.call("destroy", {"id": "allbox-0000000000"}) == {}
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert prov.call("destroy", {"id": out["id"]}) == {}
+    assert prov.call("destroy", {"id": out["id"]}) == {}  # Deleting counts as gone
+    assert len(az.cmds("group", "delete")) == 1
+
+
+def test_list_filters_on_tags_and_marks_foreign_vms(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    az.vms["prod-rg"] = {"rg": "prod-rg", "name": "prod-vm"}
+    az.add_group("allbox-other", {"allbox": "1", "allbox-ref": "zzz"})
+    mine = prov.call("list", {"labels": {"allbox-ref": LABELS["allbox-ref"]}})["boxes"]
+    assert [b["id"] for b in mine] == [out["id"]] and mine[0]["labels"]["allbox-owner"] == LABELS["allbox-owner"]
+    assert _opt(az.cmds("group", "list")[0], "--tag") == f"allbox-ref={LABELS['allbox-ref']}"
+    every = prov.call("list", {})["boxes"]
+    ids = {b["id"]: b["labels"] for b in every}
+    assert ids["prod-rg/prod-vm"] == {}  # foreign: no labels, so the core shows it read-only
+    assert out["id"] in ids and "allbox-other" in ids
+
+
+def test_exec_moves_ssh_rule_when_ip_changes(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov._ip = "192.0.2.44"
+    r = prov.call("exec", {"id": out["id"], "cmd": "echo hi", "env": {"A": "b c"}, "timeout_s": 30})
+    assert r["exit"] == 0 and r["stdout"] == "hi\n"
+    (ssh,) = az.rules[out["id"] + "NSG"]
+    assert _opt(ssh["args"], "--source-address-prefixes") == "192.0.2.44/32"
+    remote = prov.ssh_runner.calls[-1]
+    assert remote[-2] == "azureuser@203.0.113.5" and remote[-1].startswith("timeout -k 10 30 bash -lc ")
+
+
+def test_extend_sets_new_shutdown(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    n = len(az.cmds("vm", "auto-shutdown"))
+    assert prov.call("extend", {"id": out["id"], "life_s": 7200}) == {}
+    assert len(az.cmds("vm", "auto-shutdown")) == n + 1
+
+
+def test_errors_scrubbed_and_kinded(prov, az):
+    keys.remember(SECRET)
+    az.stderr_extra = f"token {SECRET}"
+
+    # group show fails while group exists says true (a race): the error is az's own words, scrubbed
+    def lying(argv, timeout):
+        args = argv[1 : argv.index("--only-show-errors")]
+        if args[:2] == ["group", "exists"]:
+            return 0, "true", ""
+        return az(argv, timeout)
+
+    prov.runner = lying
+    with pytest.raises(ProviderError) as ei:
+        prov.call("destroy", {"id": "allbox-1111111111"})
+    assert SECRET not in str(ei.value) and ei.value.kind == "gone"
+    assert A.az_kind("Please run 'az login' to setup account.") == "auth"
+    assert A.az_kind("(QuotaExceeded) Operation results in exceeding approved Total Regional Cores quota") == "quota"
+    assert A.az_kind("(AllocationFailed) no capacity") == "outage"
+
+
+def test_subscription_option_passed(az):
+    p = A.AzureProvider(config={"subscription": "sub-123"})
+    argv = []
+    p.runner = lambda a, t: (argv.append(a), (0, "[]", ""))[1]
+    p.call("list", {"labels": {"allbox-ref": "r"}})
+    assert argv[0][-2:] == ["--subscription", "sub-123"]
+
+
+def test_cost_cap_refuses_before_any_az_call(az, tmp_path):
+    c = Client(registry=Registry(cfg={}, scan_path=False), ledger=Ledger(tmp_path / "state" / "ledger.jsonl"))
+    with pytest.raises(CostRefused) as ei:
+        c.create(provider="azure", cpu=64, mem_gib=512, ttl_min=600)
+    assert "--max-usd" in str(ei.value)
+    assert az.calls == []
