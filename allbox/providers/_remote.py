@@ -510,6 +510,30 @@ def as_provider_error(e: BaseException, op: str = "") -> ProviderError:
     return ProviderError(keys.scrub(f"{type(e).__name__}: {e}"), k)
 
 
+def cleanup_failed_create(destroy, box_id: str, err: BaseException, waits=(3, 10), sleep=time.sleep) -> None:
+    """Delete the box a failed create made, tried again after each wait. When it still fails, raise a
+    ProviderError carrying box_id (kind of the first error), so the host keeps the box's ledger row live and
+    `allbox rm` / reap delete it later, instead of a box that bills with no record."""
+    last: BaseException | None = None
+    for i in range(len(waits) + 1):
+        try:
+            destroy()
+            return
+        except Exception as e:  # noqa: BLE001 - any failure: try again, then report with the id
+            last = e
+            if i < len(waits):
+                sleep(waits[i])
+    kind = err.kind if isinstance(err, ProviderError) else classify(err) if isinstance(err, Exception) else "other"
+    raise ProviderError(
+        keys.scrub(
+            f"{err or type(err).__name__}; deleting box {box_id} after that failed too ({last}): "
+            "it may still bill, it stays in the ledger for `rm` / reap"
+        ),
+        kind,
+        box_id=box_id,
+    ) from None
+
+
 def retry(fn, waits=(2, 5, 15), sleep=time.sleep, kinds=("outage", "rate")):
     """fn() again after each wait while it fails with an outage or rate kind (reads, or idempotent writes)."""
     for i in range(len(waits) + 1):

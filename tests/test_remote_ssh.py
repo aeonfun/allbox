@@ -17,8 +17,8 @@ from allbox.providers import _remote as R
 pytestmark = pytest.mark.skipif(not (shutil.which("bash") and shutil.which("tar")), reason="needs bash and tar")
 
 
-@pytest.fixture
-def fake_ssh(tmp_path, monkeypatch):
+def install_fake_ssh(tmp_path, monkeypatch) -> Path:
+    """A local `ssh` on PATH that runs the remote shell line here; returns the argv log path."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "argv.log"
@@ -33,6 +33,12 @@ def fake_ssh(tmp_path, monkeypatch):
         t.chmod(t.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("HOME", str(tmp_path))  # bash -l reads no user profile
+    return log
+
+
+@pytest.fixture
+def fake_ssh(tmp_path, monkeypatch):
+    log = install_fake_ssh(tmp_path, monkeypatch)
     return R.Ssh("u", "box", tmp_path / "key", tmp_path / "known_hosts"), log
 
 

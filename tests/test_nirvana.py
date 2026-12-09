@@ -235,3 +235,75 @@ def test_no_key_is_auth():
     with pytest.raises(ProviderError) as ei:
         N.NirvanaProvider(secret="").call("list", {})
     assert ei.value.kind == "auth"
+
+
+def test_failed_create_cleanup_failing_raises_with_box_id(prov):
+    def broken(argv, timeout, on_output=None, stdin=None, stdout_file=None):
+        return 1, b"", b"cloud-init exploded"
+
+    prov.ssh_runner = staticmethod(broken)
+    real = prov.cloud.__call__
+
+    def no_delete(method, path, q, body):
+        if method == "DELETE" and "/compute/vms/" in path:
+            return 500, {"message": "busy"}
+        return real(method, path, q, body)
+
+    prov.http.handler = no_delete
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    (vid,) = prov.cloud.vms
+    assert ei.value.box_id == vid and "may still bill" in str(ei.value)
+
+
+def test_failed_create_deletes_its_vm(prov):
+    prov.ssh_runner = staticmethod(lambda argv, timeout, on_output=None, stdin=None, stdout_file=None: (1, b"", b"x"))
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.box_id is None and prov.cloud.vms == {} and prov.cloud.vpcs == {}
+
+
+def test_lost_create_answer_finds_and_deletes_the_vm(prov):
+    real = prov.cloud.__call__
+
+    def lost(method, path, q, body):
+        code, ans = real(method, path, q, body)
+        if method == "POST" and path.endswith("/compute/vms"):
+            return 503, {"message": "gateway lost the answer"}  # the VM was made all the same
+        return code, ans
+
+    prov.http.handler = lost
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.kind == "outage" and prov.cloud.vms == {}
+
+
+def test_vpc_kept_while_an_own_vm_is_still_unplaced(prov):
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov.cloud.vms["vm-new"] = {"id": "vm-new", "name": "allbox-other", "tags": ["allbox"], "status": "creating"}
+    prov.call("destroy", {"id": a["id"]})
+    assert len(prov.cloud.vpcs) == 1  # another process's create is about to land in it
+    del prov.cloud.vms["vm-new"]
+    prov.maybe_drop_vpc()
+    assert prov.cloud.vpcs == {}
+
+
+def test_put_get_5mb_through_local_ssh(prov, tmp_path, monkeypatch):
+    import hashlib
+    import os
+
+    from tests.test_remote_ssh import install_fake_ssh
+
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    install_fake_ssh(tmp_path, monkeypatch)
+    prov.ssh_runner = None  # the real runner, through the local fake ssh
+    src = tmp_path / "big.bin"
+    src.write_bytes(os.urandom(5_200_000))
+    box = tmp_path / "box" / "big.bin"
+    prov.call("put", {"id": a["id"], "local": str(src), "remote": str(box)})
+    back = tmp_path / "back.bin"
+    prov.call("get", {"id": a["id"], "remote": str(box), "local": str(back)})
+    assert hashlib.sha256(back.read_bytes()).digest() == hashlib.sha256(src.read_bytes()).digest()
+    with pytest.raises(ProviderError) as ei:
+        prov.call("get", {"id": a["id"], "remote": str(tmp_path / "nope"), "local": str(back)})
+    assert ei.value.kind == "bad_request"
