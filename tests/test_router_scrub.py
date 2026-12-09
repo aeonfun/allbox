@@ -119,6 +119,8 @@ def test_stub_providers_unsupported():
             continue
         p = reg.provider(n)
         assert p.capabilities().name == n
+        if not getattr(p, "stub", False):
+            continue
         with pytest.raises(ProviderError) as e:
             p.call("create", {})
         assert e.value.kind == "unsupported"
