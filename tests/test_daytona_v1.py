@@ -1,4 +1,4 @@
-"""daytona provider with a fake 0.x SDK: request shapes, label filtering, network read back, exec paths, scrubbing."""
+"""daytona provider, older platform (options.platform = v1), with a fake 0.x SDK: request shapes, label filtering, network read back, exec paths, scrubbing."""
 
 from __future__ import annotations
 
@@ -137,7 +137,8 @@ def fake(monkeypatch):
 
 
 def prov(**cfg):
-    p = mod.DaytonaProvider(secret=KEY, config=cfg)
+    p = mod.DaytonaProvider(secret=KEY, config={"platform": "v1", **cfg})
+    assert isinstance(p, mod.DaytonaV1)
     p.sleep = lambda s: None
     return p
 

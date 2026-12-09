@@ -23,14 +23,14 @@ dependencies = [
 
 [project.optional-dependencies]
 e2b = ["e2b>=2.67; python_version >= '3.11'"]
-daytona = ["daytona>=0.230,<1"]
+daytona = ["daytona[v0-sdk]>=2.8,<3"]
 luxor = ["luxor-ai>=1.7,<2"]
 depot = []
 nirvana = []
 dedalus = []
 azure = []
 blacksmith = []
-all = ["e2b>=2.67; python_version >= '3.11'", "daytona>=0.230,<1", "luxor-ai>=1.7,<2"]
+all = ["e2b>=2.67; python_version >= '3.11'", "daytona[v0-sdk]>=2.8,<3", "luxor-ai>=1.7,<2"]
 dev = ["pytest>=7", "ruff>=0.5"]
 
 [project.scripts]

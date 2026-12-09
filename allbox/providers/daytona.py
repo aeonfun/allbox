@@ -1,8 +1,23 @@
-"""Daytona sandboxes (the app.daytona.io platform). Docker in Docker, GPUs, any registry image.
+"""Daytona sandboxes on both of Daytona's platforms. Docker in Docker, GPUs, any image.
 
-Python SDK `daytona` 0.x (extra `allbox[daytona]`; a 2.x SDK works through its `.v0` client), key
-DAYTONA_API_KEY (+ optional DAYTONA_API_URL / options.api_url). See docs/providers/daytona.md.
+Two platforms with their own keys (a key of one gets 401 on the other):
 
+- v2 (default): the current platform, api.daytona.com, project keys. Python SDK `daytona` 2.x, its `.v2` client.
+- v1: the older app.daytona.io API, picked by options.platform = "v1" or an options.api_url on another host.
+  The 0.x SDK, or a 2.x SDK through its `.v0` client (extra `daytona[v0-sdk]`).
+
+Key DAYTONA_API_KEY. See docs/providers/daytona.md.
+
+v2:
+- Labels = Daytona labels; list walks the listing (search lags new boxes) and filters here.
+- life_s = lifecycle timeout with on_timeout delete (native TTL). Linux boxes are not persistent: no pause.
+- network none = block_all; package = allow_domains; open = default. The applied policy is read back (create and the
+  network op) and the op fails unless it holds the asked mode with no CIDRs.
+- exec starts a process and follows its log stream (resumed from the cursor when a long stream drops); the guest's
+  `timeout` gives exit 124. put/get move one tar.gz through fs.write_bytes / read_bytes.
+- Sizes: Daytona counts cores (1 core = 2 vCPU); allbox asks ceil(vCPU / 2) cores and reports vCPU back.
+
+v1:
 - Labels = Daytona labels; list filters server side and again here.
 - life_s = ttl_minutes: a wall-clock delete counted from create, whatever the state (native TTL). Idle auto-stop
   is off; a stopped box is kept (not ephemeral) so pause/resume works, and the TTL still deletes it.
@@ -27,7 +42,9 @@ import os
 import shlex
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlparse
 
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode, package_hosts
 from . import _boxio as io
@@ -41,6 +58,35 @@ SYNC_MAX = 60
 POLL_CALL_S = 30
 GRACE_S = 60
 CHUNK = 256 * 1024  # bytes of new output fetched per poll and stream
+V2_API_URL = "https://api.daytona.com"
+V2_IMAGE = "python-3.12-slim"  # a platform image every project can boot
+DONE_V2 = {"destroyed", "destroying"}
+SIGNALS = {"HUP": 1, "INT": 2, "QUIT": 3, "ABRT": 6, "KILL": 9, "TERM": 15}
+V2_ERROR_KINDS = (
+    ("auth", ("AuthenticationError", "ForbiddenError")),
+    ("gone", ("NotFoundError", "GoneError", "SandboxTerminalStateError")),
+    ("rate", ("RateLimitError",)),
+    ("quota", ("LimitExceededError",)),
+    ("image", ("ImageNotFoundError", "SnapshotNotFoundError", "ImageNotReadyError")),
+    (
+        "credit",
+        ("PaymentMethodRequiredError", "BillingDisabledError", "ProjectBudgetExceededError", "OrgSuspendedError"),
+    ),
+    (
+        "outage",
+        (
+            "ServiceUnavailableError",
+            "OverloadedError",
+            "InternalServerError",
+            "ClientTimeoutError",
+            "RequestTimeoutError",
+            "ConnectionError",
+            "SandboxCreateConnectionError",
+            "SandboxCreateRequestTimeoutError",
+        ),
+    ),
+    ("bad_request", ("BadRequestError", "UnprocessableEntityError")),
+)
 
 
 def _sdk():
@@ -58,49 +104,99 @@ def _sdk():
     return v0
 
 
+def _sdk2():
+    """The 2.x SDK: root module (Daytona, DaytonaConfig) and its v2 namespace."""
+    try:
+        import daytona
+    except ImportError as e:  # pragma: no cover - depends on the extra
+        raise ProviderError("daytona SDK missing: pip install 'allbox[daytona]'", "unsupported") from e
+    if not hasattr(daytona.Daytona, "v2"):
+        raise ProviderError(
+            "the current Daytona platform needs the 2.x SDK: pip install 'daytona>=2.8,<3'", "unsupported"
+        )
+    import daytona.v2 as v2
+
+    return SimpleNamespace(root=daytona, v2=v2)
+
+
+CAPS_V1 = Capabilities(
+    name="daytona",
+    network=["none", "package", "open"],
+    arch=["x64"],
+    ops=[
+        "create",
+        "exec",
+        "put",
+        "get",
+        "destroy",
+        "list",
+        "extend",
+        "snapshot",
+        "drop_snapshot",
+        "network",
+        "pause",
+        "resume",
+        "url",
+    ],
+    snapshots=True,
+    pause=True,
+    set_network=True,
+    gpu=True,
+    docker=True,
+    public_url=True,
+    images=True,
+    labels=True,
+    native_ttl=True,
+    max_cpu=4,
+    max_mem_gib=8,
+    max_disk_gib=10,
+    max_life_s=86400,
+    key_env=["DAYTONA_API_KEY"],
+    needs=["py:daytona"],
+    extra="daytona",
+    notes="Default org tier caps 4 vCPU / 8 GiB / 10 GiB; higher tiers allow more (set config max).",
+    price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
+)
+
+
+CAPS_V2 = Capabilities(
+    name="daytona",
+    network=["none", "package", "open"],
+    arch=["x64"],
+    ops=["create", "exec", "put", "get", "destroy", "list", "extend", "network", "url"],
+    set_network=True,
+    gpu=True,
+    docker=True,
+    public_url=True,
+    images=True,
+    labels=True,
+    native_ttl=True,
+    max_cpu=32,
+    max_mem_gib=32,
+    max_disk_gib=0,
+    max_life_s=86400,
+    key_env=["DAYTONA_API_KEY"],
+    needs=["py:daytona"],
+    extra="daytona",
+    notes="Current platform (api.daytona.com). options.platform = v1 for the older app.daytona.io API.",
+    price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
+)
+
+
 class DaytonaProvider(Provider):
+    """Picks the platform from config: the current one (api.daytona.com) unless options.platform = "v1" or
+    options.api_url points at another host (the older app.daytona.io API)."""
+
     name = "daytona"
-    CAPS = Capabilities(
-        name="daytona",
-        network=["none", "package", "open"],
-        arch=["x64"],
-        ops=[
-            "create",
-            "exec",
-            "put",
-            "get",
-            "destroy",
-            "list",
-            "extend",
-            "snapshot",
-            "drop_snapshot",
-            "network",
-            "pause",
-            "resume",
-            "url",
-        ],
-        snapshots=True,
-        pause=True,
-        set_network=True,
-        gpu=True,
-        docker=True,
-        public_url=True,
-        images=True,
-        labels=True,
-        native_ttl=True,
-        max_cpu=4,
-        max_mem_gib=8,
-        max_disk_gib=10,
-        max_life_s=86400,
-        key_env=["DAYTONA_API_KEY"],
-        needs=["py:daytona"],
-        extra="daytona",
-        notes="Default org tier caps 4 vCPU / 8 GiB / 10 GiB; higher tiers allow more (set config max).",
-        price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
-    )
+    CAPS = CAPS_V2
 
     sleep = staticmethod(time.sleep)
     clock = staticmethod(time.monotonic)
+
+    def __new__(cls, secret: str = "", config: dict | None = None):
+        if cls is DaytonaProvider:
+            cls = DaytonaV1 if platform(config or {}) == "v1" else DaytonaV2
+        return super().__new__(cls)
 
     def capabilities(self) -> Capabilities:
         return self.CAPS
@@ -109,7 +205,28 @@ class DaytonaProvider(Provider):
         try:
             return super().call(op, req, on_output)
         except Exception as e:  # noqa: BLE001
-            raise io.wrap(op, e, self.name) from None
+            raise io.wrap(op, _kinded(e), self.name) from None
+
+
+def platform(config: dict) -> str:
+    p = str(config.get("platform") or "").lower()
+    if p in ("v1", "v0", "legacy", "app"):
+        return "v1"
+    if p in ("v2", "current"):
+        return "v2"
+    if p:
+        raise ProviderError(f"daytona options.platform {p!r}: want v2 or v1", "bad_request")
+    url = str(config.get("api_url") or "")
+    return "v1" if url and urlparse(url).hostname != urlparse(V2_API_URL).hostname else "v2"
+
+
+# ================================================================ older platform (app.daytona.io)
+
+
+class DaytonaV1(DaytonaProvider):
+    """The older app.daytona.io platform through the 0.x SDK (or a 2.x SDK's `.v0`)."""
+
+    CAPS = CAPS_V1
 
     # ------------------------------------------------------------ helpers
 
@@ -397,6 +514,279 @@ class DaytonaProvider(Provider):
         life = int(self.config.get("url_ttl_s", 3600))
         u = sb.create_signed_preview_url(int(req["port"]), expires_in_seconds=life)
         return {"url": getattr(u, "url", None) or str(u)}
+
+
+# ================================================================ current platform (api.daytona.com)
+
+
+class DaytonaV2(DaytonaProvider):
+    """Daytona's current platform through the 2.x SDK's `.v2` client (project keys)."""
+
+    CAPS = CAPS_V2
+
+    def client(self):
+        sdk2 = _sdk2()
+        return sdk2.root.Daytona(sdk2.root.DaytonaConfig(api_key=self.secret)).v2
+
+    def box(self, sid: str):
+        try:
+            sb = self.client().get(sid)
+        except Exception as e:  # noqa: BLE001
+            if classify(_kinded(e)) == "gone":
+                raise ProviderError(f"box {sid} is gone", "gone") from None
+            raise
+        if _state(sb) in DONE_V2:
+            raise ProviderError(f"box {sid} is gone ({_state(sb)})", "gone")
+        return sb
+
+    def policy(self, mode: str, req: dict) -> dict:
+        if mode == "none":
+            return {"block_all": True, "allow_cidrs": [], "allow_domains": []}
+        if mode == "package":
+            hosts = package_hosts(self.config, req)
+            if len(hosts) > MAX_PACKAGE_HOSTS:
+                raise ProviderError(f"Daytona takes at most {MAX_PACKAGE_HOSTS} package hosts", "bad_request")
+            return {"block_all": True, "allow_cidrs": [], "allow_domains": hosts}  # Daytona: domains need block_all
+        return {"block_all": False, "allow_cidrs": [], "allow_domains": None}
+
+    def check_policy(self, sb, mode: str, want: dict, wait_s: float = 60) -> None:
+        """Read the policy back until the applied one is the wanted mode, else fail."""
+        end = self.clock() + wait_s
+        while True:
+            info = sb.get_network_policy()
+            got = getattr(info, "applied", None)
+            if (
+                got is not None
+                and _policy_mode(got, want)
+                and getattr(info, "applied_revision", 0) == getattr(info, "desired_revision", 0)
+            ):
+                return
+            failed = str(getattr(info, "status", "") or "").lower() in ("failed", "error", "rejected")
+            if failed or self.clock() > end:  # "pending" with an error like "waiting for a live runner" is transient
+                raise ProviderError(
+                    f"box {sb.id} did not take network {mode!r} (status {getattr(info, 'status', None)}, "
+                    f"error {getattr(info, 'error', None)})",
+                    "other",
+                )
+            self.sleep(1)
+
+    def sh(self, sb, cmd: str, timeout: float = 600, on_output: OutputFn | None = None, cwd=None, env=None):
+        """(exit, stdout, stderr): a started process whose log stream is followed; timeout in the guest (124)."""
+        argv = ["sh", "-c", cmd]
+        if timeout:
+            argv = ["timeout", "-k", "5", str(int(math.ceil(timeout)))] + argv
+        h = sb.process.start(argv=argv, cwd=cwd or None, env=env or None)
+        col = io.Collector(on_output)
+        cursor, result, fails = None, None, 0
+        start = self.clock()
+        while result is None:
+            try:
+                for ev in h.stream_logs(cursor=cursor):
+                    cursor = getattr(ev, "cursor", None) or cursor
+                    kind = getattr(ev, "type", "")
+                    if kind == "log":
+                        fr = ev.frame
+                        col.add("stderr" if fr.channel == "stderr" else "stdout", fr.data)
+                    elif kind == "state":
+                        result = ev.result
+                    elif kind == "eof":
+                        break
+                if result is None:
+                    result = h.wait(timeout=POLL_CALL_S)
+                    if getattr(result, "exit_code", None) is None and not getattr(result, "signal", None):
+                        result = None  # still running: follow the stream again
+            except Exception as e:  # noqa: BLE001 - a dropped stream: resume from the cursor
+                if classify(_kinded(e)) != "outage" or fails >= 5:
+                    raise
+                fails += 1
+                self.sleep(min(2 * fails, 10))
+            if result is None and timeout and self.clock() - start > timeout + GRACE_S:
+                try:
+                    h.kill(signal="KILL")
+                except Exception:  # noqa: BLE001
+                    pass
+                return 124, col.text("stdout"), col.text("stderr") + f"\n[no exit code {GRACE_S}s past the limit]"
+        code = getattr(result, "exit_code", None)
+        if code is None:
+            sig = str(getattr(result, "signal", "") or "")
+            return 128 + SIGNALS.get(sig.upper().removeprefix("SIG"), 0), col.text("stdout"), col.text("stderr")
+        return int(code), col.text("stdout"), col.text("stderr")
+
+    # ------------------------------------------------------------ ops
+
+    def op_create(self, req: dict) -> dict:
+        mode = req.get("network") or "open"
+        need_mode(self.CAPS, mode)
+        vcpu = max(1, math.ceil(float(req.get("cpu") or 1)))
+        mem = max(1, math.ceil(float(req.get("mem_gib") or 1)))
+        disk = math.ceil(float(req.get("disk_gib") or 0))
+        res: dict[str, Any] = {"cpu": max(1, math.ceil(vcpu / 2)), "memory": mem}  # cores; 1 core = 2 vCPU
+        if disk:
+            res["disk"] = disk
+        labels = io.labels_of(req)
+        from ..guard import REF_LABEL
+
+        kw: dict[str, Any] = dict(
+            name=req.get("name") or None,
+            labels=labels,
+            lifecycle_policy={"timeout_seconds": int(req.get("life_s") or 3600), "on_timeout": "delete"},
+            region=self.config.get("region", "us"),
+            idempotency_key=labels.get(REF_LABEL) or None,  # a create retried after a lost answer is not made twice
+            wait_seconds=int(self.config.get("create_timeout_s", 300)),
+        )
+        d = self.client()
+        sdk2 = _sdk2()
+        if req.get("from"):
+            sb = d.create_from_snapshot(str(req["from"]), **kw)
+        else:
+            if mode != "open":
+                kw["network_policy"] = self.policy(mode, req)
+            sb = d.create(
+                req.get("image") or self.config.get("image") or V2_IMAGE, resources=sdk2.v2.Resources(**res), **kw
+            )
+        try:
+            sb.wait(until="started", timeout=120)
+            sb.refresh_data()  # the create answer may lack the resources given
+            if mode != "open" or req.get("from"):
+                self.check_policy(sb, mode, self.policy(mode, req))
+            code, _, err = self.sh(sb, io.MKWORK, 60)
+            if code:
+                raise ProviderError("mkdir /work failed: " + err[-300:], "other")
+        except BaseException:
+            d.delete(sb.id, timeout=120)  # never leave a half made box billing
+            raise
+        return {
+            "id": sb.id,
+            "cpu": _num(sb.cpu) * 2 or vcpu,
+            "mem_gib": _num(sb.memory) or mem,
+            "disk_gib": _num(sb.disk),
+        }
+
+    def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
+        sb = self.box(str(req["id"]))
+        timeout = req.get("timeout_s") or 0
+        env = {str(k): str(v) for k, v in (req.get("env") or {}).items()}
+        code, out, err = self.sh(sb, str(req["cmd"]), timeout, on_output, req.get("cwd"), env)
+        if code == 124 and timeout:
+            err += f"\n[timed out after {timeout}s]"
+        return {"exit": int(code), "stdout": out[-CAP:], "stderr": err[-CAP:]}
+
+    def op_put(self, req: dict) -> dict:
+        sb = self.box(str(req["id"]))
+        data, is_dir = io.pack(str(req["local"]), req.get("skip"))
+        tgz = io.tmp_name()
+        io.retry(lambda: sb.fs.write_bytes(tgz, data), sleep=self.sleep)
+        name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
+        code, _, err = self.sh(sb, io.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name), 600)
+        if code:
+            self.sh(sb, f"rm -f {tgz}", 60)
+            raise ProviderError(f"unpack into {req['remote']} failed: {err[-300:]}", "transfer")
+        return {}
+
+    def op_get(self, req: dict) -> dict:
+        sb = self.box(str(req["id"]))
+        remote = str(req["remote"])
+        if req.get("file"):
+            io.write_file(bytes(sb.fs.read_bytes(remote)), str(req["local"]))
+            return {}
+        tgz = io.tmp_name()
+        code, out, err = self.sh(sb, io.pack_remote_cmd(remote, tgz), 600)
+        if code == 3:
+            raise ProviderError(f"no such path in the box: {remote}", "gone")
+        if code:
+            raise ProviderError(f"tar of {remote} failed: {err[-300:]}", "transfer")
+        try:
+            data = bytes(sb.fs.read_bytes(tgz))
+        finally:
+            self.sh(sb, f"rm -f {tgz}", 60)
+        io.unpack_local(data, str(req["local"]), out.strip().endswith("DIR"), remote.rstrip("/").rsplit("/", 1)[-1])
+        return {}
+
+    def op_destroy(self, req: dict) -> dict:
+        try:
+            sb = self.box(str(req["id"]))
+        except ProviderError as e:
+            if e.kind == "gone":
+                return {}
+            raise
+        try:
+            self.client().delete(sb.id, timeout=120)  # waits until destroyed
+        except Exception as e:  # noqa: BLE001
+            if classify(_kinded(e)) != "gone":
+                raise
+        return {}
+
+    def op_list(self, req: dict) -> dict:
+        want = io.labels_of(req)
+        boxes = []
+        for sb in self.client().iter():  # the listing, not search (search lags new boxes)
+            md = dict(sb.labels or {})
+            if _state(sb) in DONE_V2 or not io.matches(md, want):
+                continue
+            boxes.append({"id": sb.id, "labels": md, "created": _iso(sb.created_at), "state": _state(sb)})
+        return {"boxes": boxes}
+
+    def op_extend(self, req: dict) -> dict:
+        life = int(req.get("life_s") or 0)
+        if life <= 0:
+            raise ProviderError("daytona boxes end after at most 24 h: extend needs a life_s", "unsupported")
+        sb = self.box(str(req["id"]))
+        want = datetime.now(timezone.utc).timestamp() + life
+        lc = sb.update_lifecycle_policy(timeout_seconds=life, on_timeout="delete")
+        at = _parse(getattr(lc, "timeout_at", None))
+        if at and at.timestamp() < want - 120:  # the timeout counts from create: add the box's age
+            created = _parse(sb.created_at)
+            age = (datetime.now(timezone.utc) - created).total_seconds() if created else 0
+            sb.update_lifecycle_policy(timeout_seconds=int(age + life), on_timeout="delete")
+        return {}
+
+    def op_network(self, req: dict) -> dict:
+        mode = req.get("network") or "open"
+        need_mode(self.CAPS, mode)
+        sb = self.box(str(req["id"]))
+        want = self.policy(mode, req)
+        info = sb.get_network_policy()
+        sb.update_network_policy(network_policy=want, if_match=info.etag)
+        self.check_policy(sb, mode, want)
+        return {}
+
+    def op_url(self, req: dict) -> dict:
+        sb = self.box(str(req["id"]))
+        link = sb.ports.signed_preview_link(
+            int(req["port"]), expires_in_seconds=int(self.config.get("url_ttl_s", 3600))
+        )
+        return {"url": link.url}
+
+
+def _policy_mode(got, want: dict) -> bool:
+    block = bool(getattr(got, "block_all", False))
+    cidrs = list(getattr(got, "allow_cidrs", None) or [])
+    domains = sorted(getattr(got, "allow_domains", None) or [])
+    if cidrs:
+        return False  # CIDRs would widen any mode
+    if want["allow_domains"]:
+        return block and sorted(want["allow_domains"]) == domains
+    if want["block_all"]:
+        return block and not domains
+    return not block and not domains
+
+
+def _num(v) -> float | int:
+    try:
+        f = float(v or 0)
+    except (TypeError, ValueError):
+        return 0
+    return int(f) if f == int(f) else f
+
+
+def _kinded(e: BaseException) -> BaseException:
+    """2.x SDK error types to kinds before text matching."""
+    if isinstance(e, ProviderError):
+        return e
+    for kind, names in V2_ERROR_KINDS:
+        if type(e).__name__ in names:
+            return ProviderError(f"{type(e).__name__}: {e}", kind)
+    return e
 
 
 def _new_session(sb, sid: str) -> None:

@@ -32,7 +32,7 @@ def test_route_default_small_box_is_e2b():
 
 
 def test_route_follows_order_and_reasons():
-    out = route(builtin_cands(), Requirements(cpu=16, mem_gib=32, network="open", max_usd=100))
+    out = route(builtin_cands(), Requirements(cpu=16, mem_gib=48, network="open", max_usd=100))
     names = [r["name"] for r in out["ranked"]]
     assert names[:4] == ["luxor", "nirvana", "azure", "depot"]
     why = {x["name"]: x["why"] for x in out["excluded"]}

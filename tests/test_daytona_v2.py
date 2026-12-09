@@ -1,0 +1,334 @@
+"""daytona provider, current platform (the default), with a fake 2.x SDK `.v2` client."""
+
+from __future__ import annotations
+
+import io as stdio
+import tarfile
+import types
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from allbox import keys
+from allbox.contract import ProviderError
+from allbox.guard import REF_LABEL, owner_labels
+from allbox.providers import daytona as mod
+
+KEY = "dtn_" + "0badc0ffee0123456789"
+OWNER, REF = "a1b2c3d4e5f60718", "0f1e2d3c4b5a6978"
+
+
+class NotFoundError(Exception):
+    pass
+
+
+class AuthenticationError(Exception):
+    pass
+
+
+class ServiceUnavailableError(Exception):
+    pass
+
+
+def ev(kind, **kw):
+    return types.SimpleNamespace(type=kind, cursor=kw.pop("cursor", "c"), **kw)
+
+
+def frame(channel, data):
+    return ev("log", frame=types.SimpleNamespace(channel=channel, data=data))
+
+
+def make_sdk():
+    state = {"boxes": {}, "calls": [], "files": {}, "n": 0, "answer": None, "policy_lag": 0, "drop_stream": 0}
+
+    class Handle:
+        def __init__(self, argv, cwd, env):
+            self.argv, self.cwd, self.env = argv, cwd, env
+
+        def stream_logs(self, cursor=None):
+            state["calls"].append(("stream", cursor))
+            if state["drop_stream"]:
+                state["drop_stream"] -= 1
+                yield frame("stdout", "part1\n")
+                raise ServiceUnavailableError("stream dropped")
+            code, out, err = (state["answer"] or (lambda a: (0, "", "")))(self.argv)
+            if out:
+                yield frame("stdout", out)
+            if err:
+                yield frame("stderr", err)
+            yield ev("state", result=types.SimpleNamespace(exit_code=code, signal=None))
+            yield ev("eof")
+
+        def wait(self, timeout=None):
+            return types.SimpleNamespace(exit_code=0, signal=None)
+
+        def kill(self, signal="TERM"):
+            state["calls"].append(("kill", signal))
+
+    class Box:
+        def __init__(self, sid, rec):
+            self.id = sid
+            self.rec = rec
+            self.process = types.SimpleNamespace(start=self._start)
+            self.fs = types.SimpleNamespace(write_bytes=self._write, read_bytes=lambda p: state["files"][p])
+            self.ports = types.SimpleNamespace(
+                signed_preview_link=lambda port, expires_in_seconds=None: types.SimpleNamespace(
+                    url=f"https://{port}-{sid}.example"
+                )
+            )
+
+        def __getattr__(self, k):
+            return self.rec[k]
+
+        def _start(self, argv=None, cwd=None, env=None):
+            state["calls"].append(("start", argv, cwd, env))
+            return Handle(argv, cwd, env)
+
+        def _write(self, p, data):
+            state["files"][p] = bytes(data)
+
+        def refresh_data(self):
+            pass
+
+        def wait(self, until="started", timeout=60):
+            self.rec["state"] = "started"
+            return self
+
+        def get_network_policy(self):
+            pol = self.rec["policy"]
+            lag = state["policy_lag"] > 0
+            if lag:
+                state["policy_lag"] -= 1
+            return types.SimpleNamespace(
+                etag="e1",
+                applied=pol,
+                desired_revision=2,
+                applied_revision=1 if lag else 2,
+                status="applied",
+                error=None,
+            )
+
+        def update_network_policy(self, network_policy, if_match):
+            state["calls"].append(("policy", network_policy, if_match))
+            self.rec["policy"] = types.SimpleNamespace(**network_policy)
+
+        def update_lifecycle_policy(self, timeout_seconds=None, on_timeout=None):
+            state["calls"].append(("lifecycle", timeout_seconds))
+            at = datetime.fromisoformat(self.rec["created_at"]) + timedelta(seconds=timeout_seconds)
+            return types.SimpleNamespace(timeout_at=at)
+
+    class Client:
+        def create(self, image=None, **kw):
+            state["calls"].append(("create", image, kw))
+            return self._add(kw)
+
+        def create_from_snapshot(self, snap, **kw):
+            state["calls"].append(("create_from_snapshot", snap, kw))
+            return self._add({**kw, "network_policy": {}})
+
+        def _add(self, kw):
+            state["n"] += 1
+            sid = f"sb-{state['n']}"
+            res = kw.get("resources") or {"cpu": 1, "memory": 1}
+            pol = kw.get("network_policy") or {}
+            state["boxes"][sid] = {
+                "labels": dict(kw.get("labels") or {}),
+                "state": "creating",
+                "cpu": res["cpu"],
+                "memory": res["memory"],
+                "disk": res.get("disk", 10),
+                "created_at": (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
+                "policy": types.SimpleNamespace(
+                    block_all=pol.get("block_all", False),
+                    allow_cidrs=pol.get("allow_cidrs") or [],
+                    allow_domains=pol.get("allow_domains"),
+                ),
+            }
+            return Box(sid, state["boxes"][sid])
+
+        def get(self, sid):
+            if sid not in state["boxes"]:
+                raise NotFoundError(f"sandbox {sid} not found")
+            return Box(sid, state["boxes"][sid])
+
+        def delete(self, sid, timeout=60):
+            state["calls"].append(("delete", sid))
+            state["boxes"][sid]["state"] = "destroyed"
+
+        def iter(self):
+            return iter([Box(s, r) for s, r in state["boxes"].items()])
+
+    class Daytona:
+        def __init__(self, cfg):
+            assert cfg["api_key"] == KEY
+            self.v2 = Client()
+
+    root = types.SimpleNamespace(Daytona=Daytona, DaytonaConfig=lambda **kw: kw)
+    v2 = types.SimpleNamespace(Resources=lambda **kw: kw)
+    return types.SimpleNamespace(root=root, v2=v2), state
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    sdk, state = make_sdk()
+    monkeypatch.setattr(mod, "_sdk2", lambda: sdk)
+    keys.remember(KEY)
+    return state
+
+
+def prov(**cfg):
+    p = mod.DaytonaProvider(secret=KEY, config=cfg)
+    p.sleep = lambda s: None
+    return p
+
+
+def create_req(**kw):
+    req = {"name": "allbox-x", "cpu": 1, "mem_gib": 1, "network": "open", "life_s": 1800}
+    req["labels"] = {"team": "a", **owner_labels(OWNER, REF)}
+    req.update(kw)
+    return req
+
+
+def test_platform_choice():
+    assert isinstance(mod.DaytonaProvider(KEY, {}), mod.DaytonaV2)
+    assert isinstance(mod.DaytonaProvider(KEY, {"platform": "v1"}), mod.DaytonaV1)
+    assert isinstance(mod.DaytonaProvider(KEY, {"api_url": "https://app.daytona.io/api"}), mod.DaytonaV1)
+    assert isinstance(mod.DaytonaProvider(KEY, {"api_url": "https://api.daytona.com"}), mod.DaytonaV2)
+    assert mod.DaytonaProvider(KEY, {}).capabilities().max_cpu == 32
+    assert "pause" not in mod.DaytonaProvider(KEY, {}).capabilities().ops
+    assert "pause" in mod.DaytonaProvider(KEY, {"platform": "v1"}).capabilities().ops
+    with pytest.raises(ProviderError):
+        mod.platform({"platform": "v9"})
+
+
+def test_create_shape(fake):
+    out = prov().call("create", create_req(cpu=3, mem_gib=2, disk_gib=8))
+    _, image, kw = fake["calls"][0]
+    assert image == "python-3.12-slim"
+    assert kw["resources"] == {"cpu": 2, "memory": 2, "disk": 8}  # cores
+    assert kw["lifecycle_policy"] == {"timeout_seconds": 1800, "on_timeout": "delete"}
+    assert kw["labels"][REF_LABEL] == REF and kw["idempotency_key"] == REF
+    assert kw["region"] == "us" and "network_policy" not in kw
+    assert out == {"id": "sb-1", "cpu": 4, "mem_gib": 2, "disk_gib": 8}
+    starts = [c for c in fake["calls"] if c[0] == "start"]
+    assert starts[0][1][:4] == ["timeout", "-k", "5", "60"] and mod.io.MKWORK in starts[0][1][-1]
+
+
+def test_create_none_and_package_read_back(fake):
+    fake["policy_lag"] = 2
+    prov().call("create", create_req(network="none"))
+    assert fake["calls"][0][2]["network_policy"]["block_all"] is True
+    prov(package_hosts=["pypi.org"]).call("create", create_req(network="package", hosts=["*.npmjs.org"]))
+    pol = [c for c in fake["calls"] if c[0] == "create"][1][2]["network_policy"]
+    assert pol == {"block_all": True, "allow_cidrs": [], "allow_domains": ["pypi.org", "*.npmjs.org"]}
+
+
+def test_create_deletes_box_when_policy_not_applied(fake, monkeypatch):
+    p = prov()
+    monkeypatch.setattr(mod, "_policy_mode", lambda got, want: False)
+    p.clock = iter(range(0, 1000, 30)).__next__
+    with pytest.raises(ProviderError):
+        p.call("create", create_req(network="none"))
+    assert ("delete", "sb-1") in fake["calls"]
+
+
+def test_create_from_snapshot(fake):
+    prov().call("create", create_req(**{"from": "snap-1"}))
+    assert fake["calls"][0][0] == "create_from_snapshot" and fake["calls"][0][1] == "snap-1"
+
+
+def test_exec_stream_timeout_cwd_env(fake):
+    sb = prov().call("create", create_req())["id"]
+    fake["answer"] = lambda argv: (7, "out\n", "err\n")
+    got = []
+    r = prov().call(
+        "exec",
+        {"id": sb, "cmd": "make", "cwd": "/work", "env": {"A": 1}, "timeout_s": 30},
+        lambda s, d: got.append(s),
+    )
+    assert r == {"exit": 7, "stdout": "out\n", "stderr": "err\n"}
+    start = [c for c in fake["calls"] if c[0] == "start"][-1]
+    assert start[1] == ["timeout", "-k", "5", "30", "sh", "-c", "make"] and start[2] == "/work"
+    assert start[3] == {"A": "1"}
+    assert got == ["stdout", "stderr"]
+    fake["answer"] = lambda argv: (124, "", "")
+    r = prov().call("exec", {"id": sb, "cmd": "sleep 9", "timeout_s": 1})
+    assert r["exit"] == 124 and "timed out" in r["stderr"]
+
+
+def test_exec_resumes_dropped_stream(fake):
+    sb = prov().call("create", create_req())["id"]
+    fake["drop_stream"] = 1
+    fake["answer"] = lambda argv: (0, "part2\n", "")
+    r = prov().call("exec", {"id": sb, "cmd": "long"})
+    assert r["exit"] == 0 and r["stdout"] == "part1\npart2\n"
+    streams = [c for c in fake["calls"] if c[0] == "stream"]
+    assert streams[-1][1] == "c"  # resumed from the last cursor
+
+
+def test_put_get(fake, tmp_path):
+    sb = prov().call("create", create_req())["id"]
+    src = tmp_path / "d"
+    (src / "s").mkdir(parents=True)
+    (src / "s" / "a.txt").write_text("hi")
+    prov().call("put", {"id": sb, "local": str(src), "remote": "/work/d"})
+    assert any(p.startswith("/tmp/allbox-") for p in fake["files"])
+    buf = stdio.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        t.add(str(src / "s"), arcname="s")
+
+    def answer(argv):
+        cmd = argv[-1]
+        if cmd.startswith("set -e; test -e"):
+            fake["files"][cmd.split("tar -czf ")[1].split()[0]] = buf.getvalue()
+            return 0, "DIR\n", ""
+        return 0, "", ""
+
+    fake["answer"] = answer
+    prov().call("get", {"id": sb, "remote": "/work/d", "local": str(tmp_path / "out")})
+    assert (tmp_path / "out" / "s" / "a.txt").read_text() == "hi"
+    fake["answer"] = lambda argv: (3, "", "")
+    with pytest.raises(ProviderError) as e:
+        prov().call("get", {"id": sb, "remote": "/nope", "local": str(tmp_path / "x")})
+    assert e.value.kind == "gone"
+
+
+def test_list_filter_destroy_gone(fake):
+    a = prov().call("create", create_req())["id"]
+    prov().call("create", create_req(labels={"other": "1"}))
+    mine = prov().call("list", {"labels": {REF_LABEL: REF}})["boxes"]
+    assert [b["id"] for b in mine] == [a] and mine[0]["state"] == "started"
+    assert len(prov().call("list", {})["boxes"]) == 2
+    assert prov().call("destroy", {"id": a}) == {}
+    assert ("delete", a) in fake["calls"]
+    assert prov().call("destroy", {"id": a}) == {}  # destroyed = gone = success
+    assert prov().call("destroy", {"id": "sb-404"}) == {}
+    assert len(prov().call("list", {})["boxes"]) == 1
+
+
+def test_extend_counts_from_create(fake):
+    sb = prov().call("create", create_req())["id"]
+    prov().call("extend", {"id": sb, "life_s": 3600})
+    life = [c[1] for c in fake["calls"] if c[0] == "lifecycle"]
+    assert life[0] == 3600 and 4150 <= life[1] <= 4250  # age (10 min) added on the second call
+
+
+def test_network_op_and_url(fake):
+    sb = prov().call("create", create_req())["id"]
+    prov().call("network", {"id": sb, "network": "none"})
+    assert ("policy", {"block_all": True, "allow_cidrs": [], "allow_domains": []}, "e1") in fake["calls"]
+    prov().call("network", {"id": sb, "network": "open"})
+    assert prov().call("url", {"id": sb, "port": 8000})["url"].startswith("https://8000-")
+
+
+def test_errors_kinds_scrubbed(fake, monkeypatch):
+    def boom(*a, **kw):
+        raise AuthenticationError("401 bad key " + KEY)
+
+    monkeypatch.setattr(mod.DaytonaV2, "client", boom)
+    with pytest.raises(ProviderError) as e:
+        prov().call("list", {})
+    assert e.value.kind == "auth" and KEY not in str(e.value)
+    with pytest.raises(ProviderError) as e:
+        mod.DaytonaV2(KEY, {}).call("create", create_req(network="weird"))
+    assert e.value.kind == "bad_request"
