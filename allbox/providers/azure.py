@@ -395,7 +395,9 @@ class AzureProvider(Provider):
         rg = PREFIX + secrets.token_hex(5)
         created = datetime.now(timezone.utc)
         extra = {str(k): str(v) for k, v in (self.config.get("tags") or {}).items()}
-        tags = [f"{tag_key(k)}={tag_value(v)}" for k, v in {**extra, **labels}.items()]
+        # The mark is the provider's own: a plug-in caller (allbox.plugin) skips core's owner labels, and the
+        # guard (ours) refuses every later op on a group without it.
+        tags = [f"{tag_key(k)}={tag_value(v)}" for k, v in {**extra, **labels, MARK_LABEL: "1"}.items()]
         tags.append(f"{LABEL}-created={iso(created)}")
         if life_s > 0:  # read by list (a deallocated box's stop time) and by an Azure-side cleaner
             tags.append(f"{EXPIRES_TAG}={iso(created + timedelta(seconds=life_s))}")
