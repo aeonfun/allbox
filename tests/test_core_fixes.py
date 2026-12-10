@@ -448,3 +448,27 @@ def test_provider_error_json_round_trip_keeps_box_id():
     back = ProviderError.from_json(e.to_json())
     assert (str(back), back.kind, back.box_id) == ("half made", "outage", "b-1")
     assert "box_id" not in ProviderError("x").to_json()
+
+
+def test_rm_takes_one_name_as_a_string(client):
+    client.create(provider="fake", ttl_min=5, name="demo", spawn_reaper=False)
+    out = client.rm("demo")  # one box, not the letters d, e, m, o
+    assert len(out["removed"]) == 1 and not out.get("errors")
+    assert client.ls()["boxes"] == []
+
+
+def test_doctor_names_python_floor_for_e2b(client, monkeypatch):
+    import importlib.util
+
+    import allbox.core as core
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: None if n == "e2b" else real(n, *a))
+    monkeypatch.setattr(core, "sys", type("S", (), {"version_info": (3, 10, 0)}))
+    caps = type("C", (), {"auth": "none", "needs": ["py:e2b"], "extra": "e2b", "key_env": []})()
+    monkeypatch.setattr(client.registry, "names", lambda: ["e2b"])
+    monkeypatch.setattr(client.registry, "capabilities", lambda n: caps)
+    monkeypatch.setattr(client.registry, "source", lambda n: "builtin")
+    monkeypatch.setattr(client.registry, "bare", lambda n: object())
+    (row,) = client.doctor()
+    assert "needs Python 3.11+" in row["problems"][0]

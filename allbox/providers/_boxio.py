@@ -40,7 +40,7 @@ def labels_of(req: dict) -> dict[str, str]:
 
 
 def create_labels(req: dict) -> dict[str, str]:
-    """A create's labels plus a fresh allbox-ref when it has none (a plug-in caller such as nimrod sends none), so
+    """A create's labels plus a fresh allbox-ref when it has none (a plug-in caller may send none), so
     a create that fails after the box was made (a wait that ran out) still finds that box by its ref and deletes it."""
     from ..guard import REF_LABEL
 

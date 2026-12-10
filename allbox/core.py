@@ -24,6 +24,8 @@ from .router import Candidate, Requirements, route
 NO_REAPER_ENV = f"{ENV}_NO_REAPER"
 
 # create error kinds that mean the provider made no box (the row can close); any other kind keeps it pending
+# provider SDKs whose extra installs nothing below this Python (pyproject markers): doctor names the real fix
+_PY_MIN = {"e2b": (3, 11)}
 PRE_CREATE_KINDS = ("auth", "credit", "quota", "size", "image", "bad_request", "unsupported", "rate")
 
 
@@ -181,6 +183,9 @@ class Client:
                     hint = (
                         f"pip install '{_dist()}[{caps.extra}]'" if kind == "py" and caps.extra else f"install {what}"
                     )
+                    low = _PY_MIN.get(what) if kind == "py" else None
+                    if low and sys.version_info < low:  # the extra installs nothing on this Python: say why
+                        hint = f"the {what} SDK needs Python {low[0]}.{low[1]}+; reinstall allbox under a newer Python"
                     problems.append(f"missing {need} ({hint})")
             stub = getattr(self.registry.bare(n), "stub", False)
             if stub:
@@ -486,12 +491,14 @@ class Client:
 
     def rm(
         self,
-        targets: list[str] | None = None,
+        targets: list[str] | str | None = None,
         mine: bool = False,
         dry_run: bool = False,
         provider: str | None = None,
         forget: bool = False,
     ) -> dict:
+        if isinstance(targets, str):  # rm("demo") is one box, never the letters of its name
+            targets = [targets]
         if forget:
             return self._forget(targets or [], dry_run=dry_run)
         if mine:

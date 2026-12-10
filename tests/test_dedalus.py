@@ -272,7 +272,7 @@ def test_record_file_is_private(prov):
     assert stat.S_IMODE(os.stat(prov._record_path()).st_mode) == 0o600
 
 
-# ---- nimrod adapter parity
+# ---- myapp adapter parity
 
 
 def test_plan_limit_is_a_size_error_before_create(prov):
@@ -338,7 +338,7 @@ def test_invalid_state_execution_is_outage(prov):
 
 
 def test_create_answers_whole_sizes_as_ints(prov):
-    """nimrod decodes the sizes into Go ints, which reject 2.0; a part size stays a float."""
+    """myapp decodes the sizes into Go ints, which reject 2.0; a part size stays a float."""
     import json
 
     out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})

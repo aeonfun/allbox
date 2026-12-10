@@ -395,7 +395,7 @@ def test_cost_cap_refuses_before_any_az_call(az, tmp_path):
     assert az.calls == []
 
 
-# ---- nimrod adapter parity
+# ---- myapp adapter parity
 
 
 def test_az_kind_parity_words():

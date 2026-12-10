@@ -62,7 +62,7 @@ def test_round_trip(host):
             "disk_gib": 10,
             "network": "none",
             "life_s": 600,
-            "labels": {"nimrod": "1", "case": "c1"},
+            "labels": {"myapp": "1", "case": "c1"},
         },
     )
     assert box["id"].startswith("allbox-ssh-") and box["cpu"] == 2 and box["mem_gib"] == 4 and box["disk_gib"] == 10
@@ -95,8 +95,8 @@ def test_round_trip(host):
         p.call("get", {"id": bid, "remote": "/work/repo", "local": str(host / "dir"), "file": True})
     assert e.value.kind == "bad_request"
 
-    lst = p.call("list", {"labels": {"nimrod": "1"}})["boxes"]
-    assert [b["id"] for b in lst] == [bid] and lst[0]["labels"] == {"nimrod": "1", "case": "c1"} and lst[0]["created"]
+    lst = p.call("list", {"labels": {"myapp": "1"}})["boxes"]
+    assert [b["id"] for b in lst] == [bid] and lst[0]["labels"] == {"myapp": "1", "case": "c1"} and lst[0]["created"]
     assert p.call("list", {"labels": {"case": "other"}})["boxes"] == []
 
     assert p.call("destroy", {"id": bid}) == {}
@@ -273,7 +273,7 @@ def test_plugin_entry_with_multiline_secret(host, monkeypatch):
         assert KEY not in p.stdout + p.stderr
         return p.returncode, json.loads(p.stdout.strip().splitlines()[-1])
 
-    rc, box = call("create", {"network": "none", "labels": {"nimrod": "1"}})
+    rc, box = call("create", {"network": "none", "labels": {"myapp": "1"}})
     assert rc == 0, box
     rc, out = call("exec", {"id": box["id"], "cmd": "echo ok"})
     assert rc == 0 and out["stdout"] == "ok\n"

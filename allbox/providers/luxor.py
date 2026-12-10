@@ -38,7 +38,7 @@ from . import _boxio as io
 from . import _safe
 
 TERMINAL = {"TERMINATED", "TERMINATING", "FAILED", "ERROR"}
-TAG = "allbox"  # options.tag overrides it (a caller that tagged its boxes otherwise, e.g. "nimrod")
+TAG = "allbox"  # options.tag overrides it (a caller that tagged its boxes otherwise, e.g. "myhost")
 SAVING = {"CREATING", "PENDING"}  # a snapshot not done yet (list shows it as "saving")
 HOME = "/home/tenki"  # Luxor's file API only reads and writes under this
 PUT_CHUNK = 1 << 20

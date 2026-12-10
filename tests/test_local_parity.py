@@ -1,4 +1,4 @@
-"""local (subprocess) features a host that drives boxes leans on in its own tests (nimrod adapter parity):
+"""local (subprocess) features a host that drives boxes leans on in its own tests (myapp adapter parity):
 snapshots in one or two calls, create from a snapshot or a prebuilt folder, the network op, unenforced modes,
 home paths, get of one file, the test hooks."""
 
@@ -41,10 +41,10 @@ def test_unenforced_modes_need_the_option(tmp_path):
 
 
 def test_network_op_recorded_and_env_name(tmp_path):
-    p = prov(tmp_path, allow_unenforced=True, network_env="NIMROD_LOCAL_NETWORK")
+    p = prov(tmp_path, allow_unenforced=True, network_env="MYAPP_LOCAL_NETWORK")
     box = p.call("create", {"network": "open"})
     assert p.call("network", {"id": box["id"], "network": "none"}) == {}
-    assert p.call("exec", {"id": box["id"], "cmd": "echo $NIMROD_LOCAL_NETWORK"})["stdout"] == "none\n"
+    assert p.call("exec", {"id": box["id"], "cmd": "echo $MYAPP_LOCAL_NETWORK"})["stdout"] == "none\n"
     with pytest.raises(ProviderError, match="fail_network"):
         prov(tmp_path, allow_unenforced=True, fail_network=True).call("network", {"id": box["id"], "network": "none"})
 
@@ -65,7 +65,7 @@ def test_snapshot_one_call_and_from(tmp_path):
 def test_snapshot_start_wait_list_drop(tmp_path):
     p = prov(tmp_path, async_snapshots=True)
     box = p.call("create", {})
-    lab = {"nimrod": "1", "install": "i1", "folder": "f1"}
+    lab = {"myapp": "1", "install": "i1", "folder": "f1"}
     start = p.call("snapshot", {"id": box["id"], "start": True, "labels": lab, "tail": "0a1b2c3d"})
     name = start["snapshot"]
     assert start["ready"] is False and name.endswith("0a1b2c3d")
@@ -195,11 +195,11 @@ def test_external_plugin_sees_state_dir_not_keys(tmp_path, monkeypatch):
 
 
 def test_put_uses_shared_pack_cache_and_put_never(tmp_path):
-    p = prov(tmp_path, put_never=[".nimrod/host"])
+    p = prov(tmp_path, put_never=[".myapp/host"])
     box = p.call("create", {})
     src = tmp_path / "ws"
-    (src / ".nimrod" / "host").mkdir(parents=True)
-    (src / ".nimrod" / "host" / "known.json").write_text("secret")
+    (src / ".myapp" / "host").mkdir(parents=True)
+    (src / ".myapp" / "host" / "known.json").write_text("secret")
     (src / ".git").mkdir()
     (src / ".git" / "x").write_text("x")
     (src / "a.txt").write_text("a")
@@ -210,7 +210,7 @@ def test_put_uses_shared_pack_cache_and_put_never(tmp_path):
     out = p.call("exec", {"id": box["id"], "cmd": "cd /work/ws && find . -type f | sort"})["stdout"].split()
     assert out == ["./a.txt"]
     with pytest.raises(ProviderError) as e:
-        p.call("put", {"id": box["id"], "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
+        p.call("put", {"id": box["id"], "local": str(src / ".myapp" / "host" / "known.json"), "remote": "/work/k"})
     assert e.value.kind == "bad_request"
     p.call("put", {"id": box["id"], "local": str(src / "a.txt"), "remote": "/work/sub/b.txt"})
     assert p.call("exec", {"id": box["id"], "cmd": "cat /work/sub/b.txt"})["stdout"] == "a"

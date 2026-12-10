@@ -21,6 +21,11 @@ dependencies = [
     "tomli>=1.1; python_version < '3.11'",
 ]
 
+[project.urls]
+Homepage = "https://github.com/aeonfun/allbox"
+Documentation = "https://github.com/aeonfun/allbox/blob/main/docs/connect.md"
+Issues = "https://github.com/aeonfun/allbox/issues"
+
 [project.optional-dependencies]
 e2b = ["e2b>=2.67; python_version >= '3.11'"]
 daytona = ["daytona[v0-sdk]>=2.8,<3"]

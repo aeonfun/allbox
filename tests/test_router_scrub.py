@@ -126,7 +126,7 @@ def test_stub_providers_unsupported():
         assert e.value.kind == "unsupported"
 
 
-def test_classify_nimrod_words():
+def test_classify_myapp_words():
     class InvalidAuthException(Exception):
         pass
 
@@ -139,7 +139,7 @@ def test_classify_nimrod_words():
     assert classify(InvalidAuthException("bad key")) == "auth"
     assert classify(Exception("Invalid auth header")) == "auth"
     assert classify(TemplateException("build failed")) == "image"
-    assert classify(CapacityUnavailableError("no hosts left")) == "outage"  # nimrod's mapping: try again later
+    assert classify(CapacityUnavailableError("no hosts left")) == "outage"  # myapp's mapping: try again later
 
 
 def test_classify_missing_image():
@@ -162,7 +162,7 @@ def test_classify_missing_image():
     assert classify(Exception("failed to resolve source metadata for x:1: i/o timeout")) == "outage"
 
 
-def test_default_package_hosts_match_nimrod():
+def test_default_package_hosts_match_myapp():
     from allbox.contract import DEFAULT_PACKAGE_HOSTS
 
     for h in ("gitlab.com", "api.osv.dev", "vuln.go.dev", "binaries.soliditylang.org", "foundry.paradigm.xyz"):
