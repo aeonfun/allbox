@@ -142,6 +142,26 @@ def test_classify_nimrod_words():
     assert classify(CapacityUnavailableError("no hosts left")) == "outage"  # nimrod's mapping: try again later
 
 
+def test_classify_missing_image():
+    class DaytonaError(Exception):
+        pass
+
+    # Daytona's BUILD_FAILED for a tag that does not exist: an image fault, never a gone box
+    build_failed = (
+        "Failed to create sandbox: Failure during waiting for sandbox to start: Sandbox "
+        "5bad0786-6055-443e-9b6c-adf16226c9ab entered error state: SandboxState.BUILD_FAILED, error reason: "
+        "elixir:1: failed to resolve source metadata for docker.io/library/elixir:1: "
+        "docker.io/library/elixir:1: not found"
+    )
+    assert classify(DaytonaError(build_failed)) == "image"
+    assert classify(Exception("manifest unknown: manifest unknown")) == "image"
+    assert classify(Exception("pull access denied for nope/x, repository does not exist")) == "image"
+    assert classify(Exception("Back-off pulling image: ImagePullBackOff")) == "image"
+    # still gone: a box or path that is not there, and a timed out pull is an outage
+    assert classify(Exception("sandbox not found")) == "gone"
+    assert classify(Exception("failed to resolve source metadata for x:1: i/o timeout")) == "outage"
+
+
 def test_default_package_hosts_match_nimrod():
     from allbox.contract import DEFAULT_PACKAGE_HOSTS
 
