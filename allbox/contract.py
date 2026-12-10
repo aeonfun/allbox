@@ -259,6 +259,22 @@ _IDS = re.compile(
 )
 
 
+# An image that does not exist in its registry (or that the registry serves to no one), as image builders and
+# pullers word it: BuildKit's "failed to resolve source metadata for docker.io/library/elixir:1: ...: not found"
+# (Daytona's BUILD_FAILED), Docker's "manifest unknown" / "pull access denied", Kubernetes' ErrImagePull. A pull that
+# timed out or hit a 5xx is not here (outage). Checked before "not found" means gone.
+_IMAGE_MISSING = re.compile(
+    r"failed to resolve (?:source metadata|reference)\b.*\bnot found\b"
+    r"|manifest unknown"
+    r"|manifest for \S+ not found"
+    r"|pull access denied"
+    r"|repository does not exist"
+    r"|errimagepull|imagepullbackoff"
+    r"|\bname unknown\b"
+    r"|invalid reference format"
+)
+
+
 def _has(t: str, key: str) -> bool:
     if key.isdigit():
         return re.search(r"(?<![0-9.])" + key + r"(?![0-9])", t) is not None
@@ -318,6 +334,6 @@ def classify(e: BaseException) -> str:
         ),
     ]
     for kind, keys in rules:
-        if any(_has(t, k) for k in keys):
+        if any(_has(t, k) for k in keys) or (kind == "image" and _IMAGE_MISSING.search(t)):
             return kind
     return "other"
