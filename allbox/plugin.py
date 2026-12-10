@@ -3,7 +3,7 @@
 Plug-in side (serve): an executable answers `<exe> <op>` with the request JSON on stdin and one
 response JSON line on stdout, exit 0. On failure it prints {"error": "...", "kind": "..."} and exits
 non-zero. The key arrives in env ALLBOX_SECRET, the provider's options table as JSON in ALLBOX_CONFIG_JSON.
-The rest of the plug-in's env is a short allow list (PATH, HOME, locale, TMPDIR...) plus the names in config
+The rest of the plug-in's env is a short allow list (PATH, HOME, locale, TMPDIR, the state dir) plus the names in config
 `providers.<name>.env`: other providers' keys and the host's config path never reach it.
 `<exe> capabilities` prints the Capabilities JSON. An exec request with "stream": true may print
 event lines {"stream": "stdout"|"stderr", "data": "..."} before its final response line.
@@ -28,8 +28,23 @@ SECRET_ENV = f"{ENV}_SECRET"
 CONFIG_ENV = f"{ENV}_CONFIG_JSON"
 EXEC_GRACE_S = 120
 OP_TIMEOUT_S = 900
-# host env a plug-in sees; anything else only when named in config providers.<name>.env
-PLUGIN_ENV = ("PATH", "HOME", "LANG", "LANGUAGE", "TERM", "TZ", "TMPDIR", "USER", "LOGNAME", "SHELL")
+# host env a plug-in sees; anything else only when named in config providers.<name>.env. The state dir names
+# (ALLBOX_STATE_DIR, XDG_STATE_HOME) go too, so a built-in provider run as a plug-in keeps its own ledgers and
+# local boxes in the host's state dir, as in-process (a path, no key).
+PLUGIN_ENV = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    f"{ENV}_STATE_DIR",
+    "XDG_STATE_HOME",
+)
 
 
 def _emit(obj: dict) -> None:
