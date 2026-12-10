@@ -165,7 +165,14 @@ def test_classify_missing_image():
 def test_default_package_hosts_match_myapp():
     from allbox.contract import DEFAULT_PACKAGE_HOSTS
 
-    for h in ("gitlab.com", "api.osv.dev", "vuln.go.dev", "binaries.soliditylang.org", "foundry.paradigm.xyz"):
+    for h in (
+        "gitlab.com",
+        "api.osv.dev",
+        "vuln.go.dev",
+        "binaries.soliditylang.org",
+        "foundry.paradigm.xyz",
+        "bitcoincore.org",
+    ):
         assert h in DEFAULT_PACKAGE_HOSTS
     assert "storage.googleapis.com" in DEFAULT_PACKAGE_HOSTS
-    assert len(DEFAULT_PACKAGE_HOSTS) == len(set(DEFAULT_PACKAGE_HOSTS)) == 55
+    assert len(DEFAULT_PACKAGE_HOSTS) == len(set(DEFAULT_PACKAGE_HOSTS)) == 56
