@@ -3,7 +3,8 @@
 Python SDK `luxor-ai` (extra `allbox[luxor]`; it re-exports `tenki_sandbox`), key LUXOR_API_KEY (`lx_...`).
 See docs/providers/luxor.md.
 
-- Labels = session metadata plus the tag "allbox"; list filters on metadata here. Metadata keys that look like
+- Labels = session metadata plus the tag "allbox" (options.tag), and "<tag>-created" holds the create time; list
+  filters on metadata here. Metadata keys that look like
   secrets ("token") are rejected by Luxor, so the ref label is never called a token.
 - TTL: at max_duration Luxor PAUSES a box (it never terminates it), a resume gives it a fresh window and a user pause
   stops its clock. So allbox does not count on it: native_ttl is off and the host's reaper terminates the box at its
@@ -15,7 +16,14 @@ See docs/providers/luxor.md.
   Inbound (public preview URLs) is on only when options.allow_inbound is true (needed for `url`).
 - exec runs `bash -lc` (login shell: nvm, uv, bun on PATH) as user tenki (passwordless sudo); cwd is applied as
   `cd DIR &&` because a login profile can override the API cwd. Streams stdout/stderr live.
-- The file API is rooted in /home/tenki: put/get stage a tar there and move it with a shell.
+- The file API is rooted in /home/tenki: put/get stage a tar there and move it with a shell. put takes the request's
+  cache/cache_keep and options.put_never (_boxio.pack_req).
+- create with `prebuilt` uses the image options.prebuilt maps it to (a ref Luxor no longer has fails kind image);
+  `from` starts from a snapshot, checked READY first (else kind image, no box made).
+- snapshot: `start` asks for the save and answers at once (ready false while it saves); the wait form
+  ({"id","snapshot"}) waits up to options.snapshot_wait_s (900) for READY. Names carry install, folder, time and the
+  request's tail (_boxio.snap_name); `list` with "snapshots" reads them back. drop_snapshot refuses one still
+  saving and reads back that it went.
 """
 
 from __future__ import annotations
@@ -30,8 +38,8 @@ from . import _boxio as io
 from . import _safe
 
 TERMINAL = {"TERMINATED", "TERMINATING", "FAILED", "ERROR"}
-CREATED = "allbox-created"  # extra metadata key: when the box was made (not a label; list drops it)
-TAG = "allbox"
+TAG = "allbox"  # options.tag overrides it (a caller that tagged its boxes otherwise, e.g. "nimrod")
+SAVING = {"CREATING", "PENDING"}  # a snapshot not done yet (list shows it as "saving")
 HOME = "/home/tenki"  # Luxor's file API only reads and writes under this
 PUT_CHUNK = 1 << 20
 SIGNALS = {"hangup": 1, "interrupt": 2, "quit": 3, "aborted": 6, "killed": 9, "terminated": 15, "sigkill": 9}
@@ -78,7 +86,11 @@ class LuxorProvider(Provider):
         key_env=["LUXOR_API_KEY"],
         needs=["py:luxor_ai"],
         extra="luxor",
-        notes="package mode only once the workspace has egress allow lists (options.egress_allowlist).",
+        notes=(
+            "package mode only once the workspace has egress allow lists (options.egress_allowlist). create takes "
+            "prebuilt (options.prebuilt) and from; snapshot takes start/tail and the wait form; list takes "
+            "snapshots; get takes file (under /home/tenki only, else tar)."
+        ),
         # luxor.ai/docs/pricing, checked 2026-12-09: $0.000014/vCPU-s, $0.0000045/GiB-s, disk $0.00000003/GiB-s
         # past 5 GiB free (per hour: 0.0504, 0.0162, 0.000108)
         price=Price(vcpu_hour=0.0504, gib_hour=0.0162, disk_gib_hour=0.000108),
@@ -157,7 +169,7 @@ class LuxorProvider(Provider):
         mem_mb = max(512, int(-(-float(req.get("mem_gib") or 1) * 1024 // 1)))
         disk = max(5, int(-(-float(req.get("disk_gib") or 5) // 1)))
         md = io.labels_of(req)
-        md[CREATED] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        md[self.created_key] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         kw = dict(
             name=req.get("name") or None,
             cpu_cores=cpu,
@@ -166,7 +178,7 @@ class LuxorProvider(Provider):
             allow_inbound=bool(self.config.get("allow_inbound", False)),
             allow_outbound=mode != "none",
             metadata=md,
-            tags=[TAG],
+            tags=[self.tag],
             max_duration=int(req.get("life_s") or 3600),
             pause_retention=retention(self.config),
             disable_tailnet=True,
@@ -177,11 +189,12 @@ class LuxorProvider(Provider):
                 for h in package_hosts(self.config, req)
                 for x in ((h[2:], "**." + h[2:]) if h.startswith("*.") else (h,))
             ]
-        if req.get("from"):
-            kw["snapshot_id"] = str(req["from"])
-        elif req.get("image") or self.config.get("image"):
-            kw["image"] = req.get("image") or self.config["image"]
         c = self.client()
+        pre = io.prebuilt_ref(self.config, req)
+        if req.get("from"):
+            kw["snapshot_id"] = self._ready_snapshot(c, str(req["from"]))
+        elif req.get("image") or pre or self.config.get("image"):
+            kw["image"] = req.get("image") or pre or self.config["image"]
         try:
             sb = c.create(**kw)
         except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
@@ -206,6 +219,26 @@ class LuxorProvider(Provider):
             "disk_gib": i.disk_size_gb,
         }
 
+    @property
+    def tag(self) -> str:
+        return str(self.config.get("tag") or TAG)
+
+    @property
+    def created_key(self) -> str:
+        """Extra metadata key: when the box was made (not a label; list drops it)."""
+        return f"{self.tag}-created"
+
+    def _ready_snapshot(self, c, sid: str) -> str:
+        """sid once Luxor shows it READY; else kind image, before any box is made or paid for."""
+        _, lx = _sdk()
+        try:
+            st = str(c.snapshots.get(sid).state)
+        except lx.SnapshotNotFoundError:
+            raise ProviderError(f"snapshot {sid} not found", "image") from None
+        if st != "READY":
+            raise ProviderError(f"snapshot {sid} is {st.lower()}, not ready (still saving, or broken)", "image")
+        return sid
+
     def _find_ref(self, c, md: dict):
         """The box carrying this create's allbox-ref, or None (also when the listing fails)."""
         from ..guard import REF_LABEL
@@ -214,7 +247,7 @@ class LuxorProvider(Provider):
         if not ref:
             return None
         try:
-            for sb in c.list(tags=[TAG]):
+            for sb in c.list(tags=[self.tag]):
                 if (sb.info.metadata or {}).get(REF_LABEL) == ref and str(sb.info.state) not in TERMINAL:
                     return sb
         except Exception:  # noqa: BLE001 - the pending ledger row still finds it by ref later
@@ -232,7 +265,7 @@ class LuxorProvider(Provider):
 
     def op_put(self, req: dict) -> dict:
         sb = self.box(str(req["id"]), running=True)
-        data, is_dir = io.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = io.pack_req(req, self.config)
         tgz = f"{HOME}/.allbox-{io.tmp_name('').rsplit('-', 1)[-1]}.tgz"
         name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
         try:
@@ -290,13 +323,15 @@ class LuxorProvider(Provider):
 
     def op_list(self, req: dict) -> dict:
         want = io.labels_of(req)
+        if req.get("snapshots"):
+            return self.list_snapshots(want)
         boxes = []
-        for sb in self.client().list(tags=[TAG]):
+        for sb in self.client().list(tags=[self.tag]):
             md = dict(sb.info.metadata or {})
             st = str(sb.info.state)
             if st in TERMINAL or not io.matches(md, want):
                 continue
-            created = md.pop(CREATED, "")
+            created = md.pop(self.created_key, "")
             boxes.append({"id": sb.id, "labels": md, "created": created, "state": st.lower()})
         return {"boxes": boxes}
 
@@ -316,16 +351,53 @@ class LuxorProvider(Provider):
         return {}
 
     def op_snapshot(self, req: dict) -> dict:
-        s = self.box(str(req["id"])).snapshot(name=f"allbox-snap-{io.tmp_name('').rsplit('-', 1)[-1]}")
+        if req.get("snapshot") and not req.get("start"):  # the wait form
+            name = str(req["snapshot"])
+            self.client().snapshots.wait_ready(name, timeout=float(self.config.get("snapshot_wait_s", 900)))
+            return {"snapshot": name, "ready": True}
+        sb = self.box(str(req["id"]))
+        name = io.snap_name(io.labels_of(req), req.get("tail"))
+        if req.get("start"):  # ask for the save, answer its id at once
+            s = self.client().snapshots.create_async(sb.id, name=name)
+            return {"snapshot": str(s.id), "ready": str(getattr(s, "state", "")) == "READY"}
+        s = sb.snapshot(name=name)
         return {"snapshot": str(getattr(s, "id", s))}
 
     def op_drop_snapshot(self, req: dict) -> dict:
+        """Refuses a snapshot still saving (a delete then might not take), then reads back that it went."""
         _, lx = _sdk()
+        c, sid = self.client(), str(req["snapshot"])
         try:
-            self.client().snapshots.delete(str(req["snapshot"]))
+            st = str(c.snapshots.get(sid).state)
+            if st in SAVING:
+                raise ProviderError(f"snapshot {sid} is still saving ({st.lower()}); drop it once saved", "other")
+            c.snapshots.delete(sid)
+            st = str(c.snapshots.get(sid).state)
         except lx.SnapshotNotFoundError:
-            pass
+            return {}
+        if st not in ("DELETING", "DELETED"):
+            raise ProviderError(f"snapshot {sid} is still {st.lower()} after its delete", "other")
         return {}
+
+    def list_snapshots(self, want: dict) -> dict:
+        """The workspace's snapshots this provider named (io.snap_name), filtered on the install and folder labels
+        asked for (8 characters ride in the name). READY reads as active."""
+        out = []
+        for s in self.client().snapshots.list():
+            labels, created = io.snap_labels(str(getattr(s, "name", "") or ""))
+            if not labels or any(want.get(k) and io._id8(want[k]) != labels[k] for k in ("install", "folder")):
+                continue
+            at = getattr(s, "created_at", None)
+            st = str(getattr(s, "state", "")).upper()
+            out.append(
+                {
+                    "name": str(s.id),
+                    "created": at.isoformat() if hasattr(at, "isoformat") else created,
+                    "state": "active" if st == "READY" else "saving" if st in SAVING else st.lower(),
+                    "labels": labels,
+                }
+            )
+        return {"snapshots": out}
 
     def op_url(self, req: dict) -> dict:
         sb = self.box(str(req["id"]), running=True)
