@@ -192,3 +192,25 @@ def test_external_plugin_sees_state_dir_not_keys(tmp_path, monkeypatch):
     env = ExternalProvider("x", str(exe), secret="s1").call("list", {})
     assert env["ALLBOX_STATE_DIR"] == str(tmp_path / "st") and env["XDG_STATE_HOME"] == str(tmp_path / "xdg")
     assert "E2B_API_KEY" not in env and "ALLBOX_CONFIG" not in env and env["ALLBOX_SECRET"] == "s1"
+
+
+def test_put_uses_shared_pack_cache_and_put_never(tmp_path):
+    p = prov(tmp_path, put_never=[".nimrod/host"])
+    box = p.call("create", {})
+    src = tmp_path / "ws"
+    (src / ".nimrod" / "host").mkdir(parents=True)
+    (src / ".nimrod" / "host" / "known.json").write_text("secret")
+    (src / ".git").mkdir()
+    (src / ".git" / "x").write_text("x")
+    (src / "a.txt").write_text("a")
+    cache = tmp_path / "cache"
+    req = {"id": box["id"], "local": str(src), "remote": "/work/ws", "cache": str(cache), "cache_keep": 2}
+    p.call("put", {**req, "skip": [".git"]})
+    assert len(list(cache.glob("*.tgz"))) == 1
+    out = p.call("exec", {"id": box["id"], "cmd": "cd /work/ws && find . -type f | sort"})["stdout"].split()
+    assert out == ["./a.txt"]
+    with pytest.raises(ProviderError) as e:
+        p.call("put", {"id": box["id"], "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
+    assert e.value.kind == "bad_request"
+    p.call("put", {"id": box["id"], "local": str(src / "a.txt"), "remote": "/work/sub/b.txt"})
+    assert p.call("exec", {"id": box["id"], "cmd": "cat /work/sub/b.txt"})["stdout"] == "a"

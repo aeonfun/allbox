@@ -400,3 +400,26 @@ def test_real_sdk_v0_client_and_call_shapes():
     with pytest.raises(ProviderError) as e:
         mod._v1_client("x", "https://daytona.example/api", "us")
     assert e.value.kind == "unsupported"
+
+
+def test_put_uses_cache_and_put_never(fake, tmp_path):
+    import io as _io
+    import tarfile
+
+    _, state = fake
+    p = prov(put_never=[".nimrod/host"])
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    src = tmp_path / "ws"
+    (src / ".nimrod" / "host").mkdir(parents=True)
+    (src / ".nimrod" / "host" / "known.json").write_text("secret")
+    (src / "a.txt").write_text("a")
+    cache = tmp_path / "cache"
+    p.call("put", {"id": sid, "local": str(src), "remote": "/work", "cache": str(cache), "cache_keep": 2})
+    tgzs = list(cache.glob("*.tgz"))
+    written = list(state["files"].values())[-1]
+    assert len(tgzs) == 1 and written == tgzs[0].read_bytes()
+    names = tarfile.open(fileobj=_io.BytesIO(written)).getnames()
+    assert "a.txt" in names and not any("host" in n for n in names)
+    with pytest.raises(ProviderError) as e:
+        p.call("put", {"id": sid, "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
+    assert e.value.kind == "bad_request"

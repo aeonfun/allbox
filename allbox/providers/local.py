@@ -48,6 +48,7 @@ from pathlib import Path
 
 from .. import ENV, config
 from ..contract import CAP, NETWORK_MODES, Capabilities, OutputFn, Price, Provider, ProviderError, cap_text
+from . import _boxio as io
 
 DEFAULT_IMAGE = "python:3.12-slim"
 
@@ -350,24 +351,23 @@ class LocalProvider(Provider):
         raise ProviderError(f"local (subprocess) only maps /work and box home paths, got {path!r}", "bad_request")
 
     def op_put(self, req: dict) -> dict:
+        """The same tar as every provider (_boxio.pack_req): skip, cache/cache_keep and options.put_never."""
         sid = str(req["id"])
         d = self.boxdir(sid)
-        src = str(req["local"])
-        if not os.path.exists(src):
-            raise ProviderError(f"no such local path: {src}", "bad_request")
-        skip = [str(s).strip("/") for s in req.get("skip") or []]
+        data, is_dir = io.pack_req(req, self.config)
+        name = os.path.basename(str(req["local"]).rstrip("/"))
         if self.meta(sid).get("backend") == "docker":
             with tempfile.TemporaryDirectory() as tmp:
                 stage = os.path.join(tmp, "x")
-                _copy(src, stage, skip)
+                io.unpack_local(data, stage, is_dir, name)
                 dst = req["remote"]
-                self._docker(sid, ["mkdir", "-p", dst if os.path.isdir(src) else os.path.dirname(dst) or "/"])
-                arg = stage + "/." if os.path.isdir(src) else stage
+                self._docker(sid, ["mkdir", "-p", dst if is_dir else os.path.dirname(dst) or "/"])
+                arg = stage + "/." if is_dir else stage
                 p = subprocess.run(["docker", "cp", arg, f"{sid}:{dst}"], capture_output=True, text=True)
                 if p.returncode != 0:
                     raise ProviderError(f"docker cp: {p.stderr.strip()[-300:]}", "transfer")
             return {}
-        _copy(src, self._map(d, str(req["remote"])), skip)
+        io.unpack_local(data, self._map(d, str(req["remote"])), is_dir, name)
         return {}
 
     def op_get(self, req: dict) -> dict:

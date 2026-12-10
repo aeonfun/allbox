@@ -427,3 +427,22 @@ def test_real_sdk_call_shapes(fake):
     inspect.signature(real.PortsService.signed_preview_link).bind(None, 8080, expires_in_seconds=3600)
     inspect.signature(real.Sandbox.wait).bind(None, until="started", timeout=120)
     inspect.signature(real.Resources).bind(cpu=1, memory=1, disk=5)
+
+
+def test_put_uses_cache_and_put_never(fake, tmp_path):
+    p = prov(put_never=[".nimrod/host"])
+    sb = p.call("create", create_req())["id"]
+    src = tmp_path / "ws"
+    (src / ".nimrod" / "host").mkdir(parents=True)
+    (src / ".nimrod" / "host" / "known.json").write_text("secret")
+    (src / "a.txt").write_text("a")
+    cache = tmp_path / "cache"
+    p.call("put", {"id": sb, "local": str(src), "remote": "/work", "cache": str(cache), "cache_keep": 2})
+    tgzs = list(cache.glob("*.tgz"))
+    written = [v for k, v in fake["files"].items() if k.startswith("/tmp/allbox-")][-1]
+    assert len(tgzs) == 1 and written == tgzs[0].read_bytes()
+    names = tarfile.open(fileobj=stdio.BytesIO(written)).getnames()
+    assert "a.txt" in names and not any("host" in n for n in names)
+    with pytest.raises(ProviderError) as e:
+        p.call("put", {"id": sb, "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
+    assert e.value.kind == "bad_request"

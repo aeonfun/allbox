@@ -510,7 +510,7 @@ class DaytonaV1(DaytonaProvider):
 
     def op_put(self, req: dict) -> dict:
         sb = self.box(str(req["id"]))
-        data, is_dir = io.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = io.pack_req(req, self.config)
         tgz = io.tmp_name()
         io.retry(lambda: sb.fs.upload_file(data, tgz))
         name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
@@ -964,7 +964,7 @@ class DaytonaV2(DaytonaProvider):
 
     def op_put(self, req: dict) -> dict:
         sb = self.box(str(req["id"]))
-        data, is_dir = io.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = io.pack_req(req, self.config)
         tgz = io.tmp_name()
         io.retry(lambda: sb.fs.write_bytes(tgz, data), sleep=self.sleep)
         name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
