@@ -306,3 +306,40 @@ def test_lock_lives_in_state_dir_and_refuses_links(prov, cli, tmp_path):
     with pytest.raises(OSError):
         prov.lock_file("tbx_linked")
     assert not (tmp_path / "victim").exists()
+
+
+def test_get_file_is_one_download_no_box_shell(prov, cli, tmp_path):
+    bid = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})["id"]
+    runs = len(FakePopen.runs)
+    real = cli.__call__
+
+    def dl(argv, cwd, timeout):
+        args = argv[1:-2]
+        if args[:2] == ["testbox", "download"]:
+            cli.calls.append((args, cwd))
+            if args[-2] == "/work/dir":
+                os.mkdir(args[-1])
+            else:
+                with open(args[-1], "wb") as f:
+                    f.write(b"raw bytes")
+            return 0, "", ""
+        return real(argv, cwd, timeout)
+
+    prov.runner = dl
+    dst = tmp_path / "deep" / "out.bin"
+    assert prov.call("get", {"id": bid, "remote": "/work/./a.bin", "local": str(dst), "file": True}) == {}
+    assert dst.read_bytes() == b"raw bytes" and len(FakePopen.runs) == runs  # no testbox run, no tar
+    assert cli.calls[-1][0][-2] == "/work/a.bin"
+    with pytest.raises(ProviderError) as ei:
+        prov.call("get", {"id": bid, "remote": "/work/dir", "local": str(tmp_path / "d"), "file": True})
+    assert ei.value.kind == "bad_request" and not (tmp_path / "d").exists()
+
+
+def test_list_snapshots_is_empty_and_prebuilt_is_plain_base(prov, cli):
+    assert prov.call("list", {"snapshots": True, "labels": LABELS}) == {"snapshots": []}
+    assert cli.calls == []
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "prebuilt": "lean-janus", "labels": LABELS})
+    assert out["id"] == "tbx_fake1"
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "from": "snap-1", "labels": LABELS})
+    assert ei.value.kind == "image"
