@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "allbox"
 version = "0.1.0"
-description = "One safe CLI and library for many cloud sandbox providers: owner labels, TTL auto-delete, cost caps, network modes."
+description = "Run code in any cloud sandbox with the same commands, from your terminal, Python or an AI agent - OpenRouter for sandbox."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
