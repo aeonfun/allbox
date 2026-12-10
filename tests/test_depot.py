@@ -204,7 +204,7 @@ def test_create_refuses_closed_network_and_missing_owner(fake):
         prov().call("create", create_req(network="none"))
     assert e.value.kind == "unsupported"
     with pytest.raises(ProviderError) as e:
-        prov().call("create", {"name": "x", "labels": {}, "network": "open"})
+        prov().call("create", {"name": "x", "labels": {REF_LABEL: REF}, "network": "open"})  # ref with no owner
     assert e.value.kind == "bad_request"
     assert fake.calls == []
 
