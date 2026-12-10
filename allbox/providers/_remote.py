@@ -8,6 +8,7 @@ key files made here (no agent, no user ssh config).
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -141,6 +142,16 @@ def my_ip(urls: list[str] | None = None, opener=None) -> str:
             return ip
         last = f"{url} answered {ip[:40]!r}"
     raise ProviderError(f"cannot find this machine's public IPv4 (for the SSH rule): {last}", "outage")
+
+
+def prebuilt_ref(cfg: dict, req: dict) -> str:
+    """The image for the create request's "prebuilt" name from options.prebuilt (name -> image ref): "" when
+    the request names none, starts from a snapshot or a registry image, or the name is not mapped (a plain box)."""
+    name = str(req.get("prebuilt") or "")
+    if not name or req.get("from") or req.get("image"):
+        return ""
+    ref = (cfg.get("prebuilt") or {}).get(name, "")
+    return ref.strip() if isinstance(ref, str) else ""
 
 
 # ------------------------------------------------------------------ state + SSH keys
@@ -341,8 +352,9 @@ class Ssh:
             e += f"\n[timed out after {t}s]"
         return {"exit": code, "stdout": cap_text(out), "stderr": cap_text(e)}
 
-    def put(self, req: dict) -> dict:
-        data, is_dir = pack(str(req["local"]), req.get("skip"))
+    def put(self, req: dict, config: dict | None = None) -> dict:
+        """config: the provider's options (put_never); the request's cache fields are used too (pack_req)."""
+        data, is_dir = pack_req(req, config)
         tgz = f"/tmp/.{NAME}-{os.urandom(6).hex()}.tgz"
         name = os.path.basename(str(req["local"]).rstrip("/"))
         cmd = f"cat > {tgz} && {{ {unpack_remote_cmd(tgz, str(req['remote']), is_dir, name)}; }}"
@@ -365,6 +377,19 @@ class Ssh:
                 raise ProviderError(keys.scrub(f"get {remote}: copy failed (exit {code}): {e}"), kind)
             is_dir = err.strip().endswith(b"DIR")
             unpack_local(dl, str(req["local"]), is_dir, os.path.basename(remote.rstrip("/")))
+        return {}
+
+    def get_file(self, req: dict) -> dict:
+        """get with "file": true: one regular file (symlinks followed) copied with scp (SFTP), no shell or tar
+        in the box. Anything but a regular file fails (scp without -r refuses a folder)."""
+        remote, local = str(req["remote"]), str(req["local"])
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        argv = ["scp", "-q", *ssh_opts(self.key, self.known_hosts), f"{self.user}@{self.host}:{remote}", local]
+        code, _, err = self.runner(argv, 1800, None, None)
+        if code:
+            e = err.decode("utf-8", "replace").strip()[-300:]
+            kind = "transfer" if code in (124, 255) and (code == 124 or SSH_FAIL.search(e)) else "other"
+            raise ProviderError(keys.scrub(f"get {remote}: scp failed (exit {code}): {e}"), kind)
         return {}
 
 
@@ -437,19 +462,130 @@ def _skipped(rel: str, skip: list | None) -> bool:
     return False
 
 
-def pack(local: str, skip: list | None = None) -> tuple[bytes, bool]:
-    """local as one tar.gz: a directory's contents (minus skip paths) or one file."""
+def _never(rel: str, never: list | None) -> bool:
+    """rel holds one of never's folder paths (e.g. a/b) at any depth: a folder no box ever gets."""
+    parts = Path(rel.replace(os.sep, "/")).parts
+    for n in never or []:
+        np = tuple(x for x in str(n).strip("/").split("/") if x)
+        if np and any(parts[i : i + len(np)] == np for i in range(len(parts) - len(np) + 1)):
+            return True
+    return False
+
+
+def pack(
+    local: str, skip: list | None = None, cache: str | None = None, keep: int = 0, never: list | None = None
+) -> tuple[bytes, bool]:
+    """local as one tar.gz: a directory's contents (minus skip paths) or one file.
+
+    never (options.put_never): folder paths left out at any depth of a folder put; a put of a path inside
+    one is refused. cache + keep (a folder put's "cache" and "cache_keep" fields): the tarball is kept in
+    the cache folder named by pack_digest and reused for a put of the same bytes; the newest keep stay. A
+    cache that cannot be read or written is skipped."""
     p = Path(local)
     if not p.exists():
         raise ProviderError(f"no such local path: {local}", "bad_request")
+    if never and _never(str(p.resolve()), never):
+        raise ProviderError(f"{local} is in a put_never folder: never put in a box", "bad_request")
+    if cache and int(keep or 0) > 0 and p.is_dir():
+        key: Path | None
+        try:
+            key = Path(cache, pack_digest(p, skip, never) + ".tgz")
+            if key.is_file():
+                os.utime(key)
+                return key.read_bytes(), True
+        except OSError:
+            key = None
+        data, is_dir = pack(local, skip, never=never)
+        if key is not None:
+            _cache_put(key, data, int(keep))
+        return data, is_dir
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
         if p.is_dir():
             for c in sorted(p.iterdir()):
-                t.add(str(c), arcname=c.name, filter=lambda ti: None if _skipped(ti.name, skip) else ti)
+                t.add(
+                    str(c),
+                    arcname=c.name,
+                    filter=lambda ti: None if _skipped(ti.name, skip) or _never(ti.name, never) else ti,
+                )
         else:
             t.add(str(p), arcname=p.name)
     return buf.getvalue(), p.is_dir()
+
+
+def pack_digest(p: Path, skip: list | None, never: list | None = None) -> str:
+    """sha256 of every member pack() puts of folder p, in its order: path, type, mode, bytes, link target (the
+    same filter, so equal digests mean an equal tarball but for file times)."""
+    h = hashlib.sha256()
+
+    def walk(path: Path, rel: str) -> None:
+        if _skipped(rel, skip) or _never(rel, never):
+            return
+        st = path.lstat()
+        h.update(f"{rel}\0{st.st_mode:o}\0".encode())
+        if path.is_symlink():
+            h.update(os.readlink(path).encode() + b"\0")
+        elif path.is_dir():
+            for c in sorted(os.listdir(path)):
+                walk(path / c, f"{rel}/{c}")
+        elif path.is_file():
+            h.update(f"{st.st_size}\0".encode())
+            with open(path, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+        h.update(b"\1")
+
+    for c in sorted(p.iterdir()):
+        walk(c, c.name)
+    return h.hexdigest()
+
+
+CACHE_PART_AGE = 3600  # a cache .part file older than this (seconds) is a write that died
+
+
+def _cache_put(key: Path, data: bytes, keep: int) -> None:
+    """Write key (atomic rename), then drop all but the newest keep tarballs and old .part files. Errors skipped."""
+    tmp = None
+    try:
+        key.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=key.parent, suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, key)
+            tmp = None
+        finally:
+            if tmp is not None:
+                Path(tmp).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    def age(q: Path) -> float:
+        try:
+            return q.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    try:
+        for q in sorted(key.parent.glob("*.tgz"), key=age, reverse=True)[keep:]:
+            q.unlink(missing_ok=True)
+        cut = time.time() - CACHE_PART_AGE
+        for q in key.parent.glob("*.part"):
+            if age(q) < cut:
+                q.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def pack_req(req: dict, config: dict | None = None) -> tuple[bytes, bool]:
+    """pack() for a put request: its skip, cache and cache_keep fields, and the provider's options.put_never."""
+    return pack(
+        str(req["local"]),
+        req.get("skip"),
+        req.get("cache"),
+        int(req.get("cache_keep") or 0),
+        (config or {}).get("put_never"),
+    )
 
 
 def unpack_remote_cmd(tgz: str, remote: str, is_dir: bool, name: str) -> str:
