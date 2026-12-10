@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""A fake `docker` for the ssh provider's offline tests: containers are folders under $FAKE_DOCKER_ROOT.
+
+Only what allbox/providers/ssh.py runs: info, ps -aq --filter, run, inspect [-f], exec, cp -L, rm -f.
+A container's file system is <root>/<name>/fs; `exec` runs the command here with every "/work" in its
+arguments pointed at <fs>/work (a test stand-in for the container's mount namespace, no isolation).
+FAKE_DOCKER_DENY=1: the daemon refuses this user (not in the docker group). An image with "missing" in its
+name does not exist. Every call is logged to <root>/calls.log, one JSON argv per line.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.environ["FAKE_DOCKER_ROOT"]
+os.makedirs(ROOT, exist_ok=True)
+with open(os.path.join(ROOT, "calls.log"), "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+
+
+def meta_path(n):
+    return os.path.join(ROOT, n, "meta.json")
+
+
+def load(n):
+    try:
+        with open(meta_path(n)) as f:
+            return json.load(f)
+    except OSError:
+        return None
+
+
+def names():
+    return sorted(d for d in os.listdir(ROOT) if os.path.isfile(meta_path(d)))
+
+
+def die(msg, code=1):
+    sys.stderr.write(msg + "\n")
+    sys.exit(code)
+
+
+def fmt(c, f):
+    if f == "{{.Config.User}}":
+        return c["Config"].get("User", "")
+    if f.startswith("{{index .Config.Labels "):
+        key = f.split('"')[1]
+        return c["Config"]["Labels"].get(key, "<no value>")
+    if f == ".":
+        return "."
+    die(f"fake docker: format {f!r} not known")
+
+
+def fs(n):
+    return os.path.join(ROOT, n, "fs")
+
+
+def main(a):
+    if os.environ.get("FAKE_DOCKER_DENY") and a[:1] != []:
+        die("permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock")
+    cmd, a = a[0], a[1:]
+    if cmd == "info":
+        print("27.0.0")
+        return 0
+    if cmd == "ps":
+        want = [x.split("=", 1)[1] for i, x in enumerate(a) if i and a[i - 1] == "--filter"]
+        for n in names():
+            labels = load(n)["Config"]["Labels"]
+            if all(labels.get(w.split("=", 1)[0]) == w.split("=", 1)[1] for w in want):
+                print(n)
+        return 0
+    if cmd == "run":
+        opts, i = {"label": []}, 0
+        flags = {"-d", "--rm", "--init"}
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] in flags:
+                i += 1
+                continue
+            k = a[i].lstrip("-")
+            if k == "label":
+                opts["label"].append(a[i + 1])
+            else:
+                opts[k] = a[i + 1]
+            i += 2
+        image, args = a[i], a[i + 1 :]
+        if "missing" in image:
+            die(
+                f"Unable to find image '{image}' locally\ndocker: Error response from daemon: manifest unknown: "
+                "manifest unknown.",
+                125,
+            )
+        n = opts["name"]
+        if load(n):
+            die(f'docker: Error response from daemon: Conflict. The container name "/{n}" is already in use.', 125)
+        os.makedirs(fs(n))
+        labels = dict(x.split("=", 1) for x in opts["label"])
+        c = {
+            "Name": "/" + n,
+            "Created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "Config": {"Labels": labels, "User": os.environ.get("FAKE_DOCKER_USER", ""), "Image": image},
+            "State": {"Status": "running", "Running": True, "FinishedAt": "0001-01-01T00:00:00Z"},
+            "HostConfig": {"NetworkMode": opts.get("network", "bridge")},
+            "Args": [opts.get("entrypoint", "")] + args,
+            "Opts": opts,
+        }
+        with open(meta_path(n), "w") as f:
+            json.dump(c, f)
+        print("f" * 64)
+        return 0
+    if cmd == "inspect":
+        f = None
+        if a[:1] == ["-f"]:
+            f, a = a[1], a[2:]
+        out, rc = [], 0
+        for n in a:
+            c = load(n)
+            if c is None:
+                sys.stderr.write(f"Error: No such object: {n}\n")
+                rc = 1
+                continue
+            out.append(c)
+        if f is not None:
+            for c in out:
+                print(fmt(c, f))
+        else:
+            print(json.dumps(out))
+        return rc
+    if cmd == "exec":
+        user = None
+        while a and a[0].startswith("-"):
+            if a[0] == "-u":
+                user, a = a[1], a[2:]
+            else:
+                a = a[1:]
+        n, args = a[0], a[1:]
+        if load(n) is None:
+            die(f"Error response from daemon: No such container: {n}")
+        root = fs(n)
+        args = [x.replace("/work", root + "/work") for x in args]
+        return subprocess.run(args, cwd=root).returncode
+    if cmd == "cp":
+        a = [x for x in a if x != "-L"]
+        src, dst = a
+        n, _, path = src.partition(":")
+        if load(n) is None:
+            die(f"Error response from daemon: No such container: {n}")
+        p = fs(n) + path
+        if not os.path.exists(p):
+            die(f"Error response from daemon: Could not find the file {path} in container {n}")
+        if os.path.isdir(p):
+            shutil.copytree(p, dst)
+        else:
+            shutil.copy(p, dst)
+        return 0
+    if cmd == "rm":
+        for n in [x for x in a if not x.startswith("-")]:
+            shutil.rmtree(os.path.join(ROOT, n), ignore_errors=True)
+            print(n)
+        return 0
+    die(f"fake docker: {cmd} not known")
+
+
+sys.exit(main(sys.argv[1:]))

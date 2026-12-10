@@ -1,7 +1,7 @@
 # allbox
 
 One easy, safe CLI (`allbox`) and Python library for cloud sandboxes: **e2b, daytona, depot, luxor, nirvana,
-dedalus, azure, blacksmith** (Testboxes), plus `local` (subprocess or Docker) for tests.
+dedalus, azure, blacksmith** (Testboxes), **ssh** (your own host, Docker per box), plus `local` (subprocess or Docker) for tests.
 
 Same commands on every provider, and the same safety rules:
 
@@ -16,7 +16,7 @@ Same commands on every provider, and the same safety rules:
 - **Plug-ins in any language**: providers speak JSON over stdin/stdout; drop `allbox-provider-<name>` on PATH.
 
 Status: core, CLI, MCP server, agent skills and every built-in provider (e2b, daytona, depot, luxor, nirvana,
-dedalus, azure, blacksmith, local) work, each with offline tests; `allbox providers` lists them. See [docs/SPEC.md](docs/SPEC.md) and [FEATURES.json](FEATURES.json).
+dedalus, azure, blacksmith, ssh, local) work, each with offline tests; `allbox providers` lists them. See [docs/SPEC.md](docs/SPEC.md) and [FEATURES.json](FEATURES.json).
 
 ## Install
 
