@@ -164,14 +164,21 @@ def test_docker_required(host, monkeypatch):
         prov().call("create", {"network": "none"})
     assert e.value.kind == "other" and "docker group" in str(e.value)
     monkeypatch.delenv("FAKE_DOCKER_DENY")
-    monkeypatch.setenv(
-        "PATH",
-        os.pathsep.join(
-            x
-            for x in os.environ["PATH"].split(os.pathsep)
-            if not (Path(x) / "docker").exists() or x == str(host / "bin")
-        ),
-    )
+    # hide only docker: a PATH folder holding one (on Linux that is /usr/bin, with bash, tar and timeout) is
+    # swapped for a copy of its links without docker, so the host script still finds everything else
+    shadow = host / "nodocker"
+    shadow.mkdir()
+    dirs = []
+    for x in os.environ["PATH"].split(os.pathsep):
+        if x == str(host / "bin") or not (Path(x) / "docker").exists():
+            dirs.append(x)
+            continue
+        for f in Path(x).iterdir():
+            if f.name != "docker" and not (shadow / f.name).exists():
+                (shadow / f.name).symlink_to(f)
+        if str(shadow) not in dirs:
+            dirs.append(str(shadow))
+    monkeypatch.setenv("PATH", os.pathsep.join(dirs))
     (host / "bin" / "docker").unlink()
     with pytest.raises(ProviderError) as e:
         prov().call("create", {"network": "none"})
