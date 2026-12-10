@@ -1,5 +1,5 @@
 """daytona older platform (v1): env snapshots in one or two calls, list and drop of own snapshots, create from a
-snapshot, prebuilt and root images, cleanup of a box a failed create names, stopped boxes in list (nimrod parity)."""
+snapshot, prebuilt and root images, cleanup of a box a failed create names, stopped boxes in list (myapp parity)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def fake(monkeypatch):
     return install_fake(monkeypatch)
 
 
-LAB = {"nimrod": "1", "install": "inst1234abcd", "folder": "fold5678efgh"}
+LAB = {"myapp": "1", "install": "inst1234abcd", "folder": "fold5678efgh"}
 
 
 def started(p, state):
@@ -30,9 +30,9 @@ def test_start_answers_at_once_with_labelled_name(fake):
     sid, out = started(p, state)
     assert out == {"snapshot": f"allbox-snap-inst1234-fold5678-{sid[:8]}-0a1b2c3d", "ready": False}
     assert ("snap_start", out["snapshot"]) in state["calls"] and state["boxes"][sid]["state"] == "snapshotting"
-    p2 = prov(snapshot_prefix="nimrod-box-")
+    p2 = prov(snapshot_prefix="myapp-box-")
     name = p2.call("snapshot", {"id": sid, "start": True, "labels": {}})["snapshot"]
-    assert name.startswith("nimrod-box-00000000-00000000-") and len(name.rsplit("-", 1)[1]) == 8  # random tail
+    assert name.startswith("myapp-box-00000000-00000000-") and len(name.rsplit("-", 1)[1]) == 8  # random tail
     with pytest.raises(ProviderError) as e:
         prov(snapshot_prefix="Bad_").call("snapshot", {"id": sid, "start": True})
     assert e.value.kind == "bad_request"
@@ -111,7 +111,7 @@ def test_list_snapshots_own_only_with_labels(fake):
     ):
         state["snaps"][n] = {"state": st, "size": (1, 1, 3)}
     p = prov()
-    got = p.call("list", {"snapshots": True, "labels": {"nimrod": "1", "install": "inst1234abcd"}})["snapshots"]
+    got = p.call("list", {"snapshots": True, "labels": {"myapp": "1", "install": "inst1234abcd"}})["snapshots"]
     assert [s["name"][-8:] for s in got] == ["aaaaaaaa", "cccccccc"]
     assert got[0]["labels"] == {"install": "inst1234", "folder": "fold5678", "tail": "aaaaaaaa"}
     assert got[1]["state"] == "pending" and got[0]["created"]
@@ -200,7 +200,7 @@ def test_failed_create_named_box_deleted_without_ref(fake):
 
     sdk.Daytona.create = made_then_timeout
     with pytest.raises(ProviderError):
-        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"nimrod": "1"}})
+        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"myapp": "1"}})
     assert ("delete", box_uuid) in state["calls"] and not state["boxes"]
 
 

@@ -320,7 +320,7 @@ def test_real_sdk_call_shapes(fake):
 
 
 def test_create_timeout_without_ref_still_finds_box(fake, monkeypatch):
-    """A plug-in host (nimrod) sends no allbox-ref: create adds its own, so a timed-out create finds its box."""
+    """A plug-in host (myapp) sends no allbox-ref: create adds its own, so a timed-out create finds its box."""
     sdk, state = fake
     cls = sdk[0].Client
     orig = cls.create
@@ -331,5 +331,5 @@ def test_create_timeout_without_ref_still_finds_box(fake, monkeypatch):
 
     monkeypatch.setattr(cls, "create", made_then_timeout)
     with pytest.raises(ProviderError):
-        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"nimrod": "1"}})
+        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"myapp": "1"}})
     assert [b["state"] for b in state["boxes"].values()] == ["TERMINATED"]

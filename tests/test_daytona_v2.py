@@ -430,11 +430,11 @@ def test_real_sdk_call_shapes(fake):
 
 
 def test_put_uses_cache_and_put_never(fake, tmp_path):
-    p = prov(put_never=[".nimrod/host"])
+    p = prov(put_never=[".myapp/host"])
     sb = p.call("create", create_req())["id"]
     src = tmp_path / "ws"
-    (src / ".nimrod" / "host").mkdir(parents=True)
-    (src / ".nimrod" / "host" / "known.json").write_text("secret")
+    (src / ".myapp" / "host").mkdir(parents=True)
+    (src / ".myapp" / "host" / "known.json").write_text("secret")
     (src / "a.txt").write_text("a")
     cache = tmp_path / "cache"
     p.call("put", {"id": sb, "local": str(src), "remote": "/work", "cache": str(cache), "cache_keep": 2})
@@ -444,12 +444,12 @@ def test_put_uses_cache_and_put_never(fake, tmp_path):
     names = tarfile.open(fileobj=stdio.BytesIO(written)).getnames()
     assert "a.txt" in names and not any("host" in n for n in names)
     with pytest.raises(ProviderError) as e:
-        p.call("put", {"id": sb, "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
+        p.call("put", {"id": sb, "local": str(src / ".myapp" / "host" / "known.json"), "remote": "/work/k"})
     assert e.value.kind == "bad_request"
 
 
 def test_create_error_without_ref_still_deletes_box(fake, monkeypatch):
-    """A plug-in host (nimrod) sends no allbox-ref: create adds its own, so a failed create finds its box."""
+    """A plug-in host (myapp) sends no allbox-ref: create adds its own, so a failed create finds its box."""
     import allbox.providers.daytona as m
 
     sdk = m._sdk2()
@@ -463,5 +463,5 @@ def test_create_error_without_ref_still_deletes_box(fake, monkeypatch):
 
     monkeypatch.setattr(cls, "create", made_then_timeout)
     with pytest.raises(ProviderError):
-        prov().call("create", create_req(labels={"nimrod": "1", "case": "c1"}))
+        prov().call("create", create_req(labels={"myapp": "1", "case": "c1"}))
     assert ("delete", "sb-1") in fake["calls"]

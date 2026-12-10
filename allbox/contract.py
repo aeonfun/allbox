@@ -221,7 +221,7 @@ def whole(v):
 
 
 def whole_sizes(out: dict) -> dict:
-    """A create answer with whole sizes as ints: a host decoding them into int fields (nimrod's Go side) rejects 2.0."""
+    """A create answer with whole sizes as ints: a host decoding them into int fields (Go, for one) rejects 2.0."""
     return {**out, **{k: whole(out[k]) for k in SIZE_KEYS if k in out}}
 
 

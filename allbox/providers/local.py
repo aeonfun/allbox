@@ -12,7 +12,7 @@ open = default bridge. package is not enforced. cpu and memory go to --cpus / --
 
 Neither backend ends a box on its own (native_ttl False): the reaper and `allbox reap` do.
 
-subprocess only (tests of a host that drives boxes, e.g. nimrod's loop tests):
+subprocess only (tests of a host that drives boxes, e.g. a host's own loop tests):
 - allow_unenforced = true takes network "none" and "package" too, still fully online (plumbing tests only).
   Capabilities keep declaring "open" only.
 - network op: records the mode in the box's meta.json; exec shows it in env ALLBOX_LOCAL_NETWORK (option

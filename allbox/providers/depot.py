@@ -10,7 +10,7 @@ See docs/providers/depot.md.
   (`<name>--<owner>--<ref>`), user labels in env ALLBOX_LABELS (JSON). `list` reads the labels back from the name,
   so the host's live check (rm, extend, reaper) refuses a box whose name does not match its ledger row. Boxes
   whose name is not in that shape are listed with no labels and every op on them is refused. A plug-in caller that
-  sends its own labels with no owner or ref (nimrod) gets options.owner (else PLUGIN_OWNER) and a random ref.
+  sends its own labels with no owner or ref gets options.owner (else PLUGIN_OWNER) and a random ref.
 - create with `prebuilt` uses the image options.prebuilt maps it to (Depot's own registry only); put takes the
   request's cache/cache_keep and options.put_never (_boxio.pack_req).
 - life_s = timeoutMinutes (Depot ends the box then, 24 h max); extend = SetSandboxTimeout, counted from now.
@@ -95,8 +95,8 @@ PLUGIN_OWNER = "00000000"
 
 
 def box_name(name: str, labels: dict, config: dict | None = None) -> str:
-    """The Depot name that carries owner and ref (Depot has no labels). A request with neither (a plug-in caller
-    such as nimrod) gets options.owner (else PLUGIN_OWNER) and a fresh random ref, so its boxes still carry an
+    """The Depot name that carries owner and ref (Depot has no labels). A request with neither (a plug-in caller)
+    gets options.owner (else PLUGIN_OWNER) and a fresh random ref, so its boxes still carry an
     allbox name and every later op and list knows them."""
     from ..guard import OWNER_LABEL, REF_LABEL
 

@@ -1,4 +1,4 @@
-"""Every provider's create answer carries whole sizes as ints: a host decoding them into int fields (nimrod's Go
+"""Every provider's create answer carries whole sizes as ints: a host decoding them into int fields (myapp's Go
 side) rejects 2.0."""
 
 from __future__ import annotations

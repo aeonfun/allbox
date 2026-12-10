@@ -1,4 +1,4 @@
-"""e2b features ported from nimrod's adapter: prebuilt, deny, upload timeout options, put cache and put_never,
+"""e2b features ported from myapp's adapter: prebuilt, deny, upload timeout options, put cache and put_never,
 snapshot start/wait, list snapshots. Fake SDK from test_e2b."""
 
 from __future__ import annotations
@@ -45,9 +45,9 @@ def snaps(fake):  # noqa: F811
 
 def test_create_prebuilt_maps_to_template_and_missing_is_image(fake):  # noqa: F811
     sdk, state = fake
-    p = prov(prebuilt={"lean-evm": "nimrod-lean-evm"})
+    p = prov(prebuilt={"lean-evm": "myapp-lean-evm"})
     p.call("create", {"cpu": 2, "mem_gib": 0.5, "prebuilt": "lean-evm"})
-    assert creates(state)[-1]["template"] == "nimrod-lean-evm"
+    assert creates(state)[-1]["template"] == "myapp-lean-evm"
     assert not [c for c in state["calls"] if c[0] == "build"]  # no sized build for a prebuilt image
     p.call("create", {"cpu": 2, "mem_gib": 0.5, "prebuilt": "not-mapped"})
     assert creates(state)[-1]["template"] == "base"
@@ -85,11 +85,11 @@ def test_upload_timeout_options():
 
 def test_put_uses_cache_and_put_never(fake, tmp_path):  # noqa: F811
     _, state = fake
-    p = prov(put_never=[".nimrod/host"])
+    p = prov(put_never=[".myapp/host"])
     p.call("create", {"cpu": 2, "mem_gib": 0.5})
     src = tmp_path / "ws"
-    (src / ".nimrod" / "host").mkdir(parents=True)
-    (src / ".nimrod" / "host" / "known.json").write_text("secret")
+    (src / ".myapp" / "host").mkdir(parents=True)
+    (src / ".myapp" / "host" / "known.json").write_text("secret")
     (src / "a.txt").write_text("a")
     cache = tmp_path / "cache"
     p.call("put", {"id": "sb1", "local": str(src), "remote": "/work", "cache": str(cache), "cache_keep": 2})
@@ -103,7 +103,7 @@ def test_put_uses_cache_and_put_never(fake, tmp_path):  # noqa: F811
     names = tarfile.open(fileobj=pyio.BytesIO(written), mode="r:gz").getnames()
     assert "a.txt" in names and not any("host" in n for n in names)
     with pytest.raises(ProviderError) as e:
-        p.call("put", {"id": "sb1", "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
+        p.call("put", {"id": "sb1", "local": str(src / ".myapp" / "host" / "known.json"), "remote": "/work/k"})
     assert e.value.kind == "bad_request"
 
 
@@ -111,7 +111,7 @@ def test_snapshot_start_wait_and_one_call(snaps):
     _, state = snaps
     p = prov()
     p.call("create", {"cpu": 2, "mem_gib": 0.5})
-    labels = {"nimrod": "1", "install": "abcdef0123456789", "folder": "fedcba9876543210"}
+    labels = {"myapp": "1", "install": "abcdef0123456789", "folder": "fedcba9876543210"}
     out = p.call("snapshot", {"id": "sb1", "start": True, "labels": labels, "tail": "0badc0de"})
     assert out["ready"] is True and out["snapshot"].startswith("team/allbox-snap-abcdef01-fedcba98-")
     assert out["snapshot"].endswith("-0badc0de:default")
@@ -134,7 +134,7 @@ def test_list_snapshots_reads_labels_from_names(snaps):
     a = p.call("snapshot", {"id": "sb1", "start": True, "labels": mine, "tail": "11111111"})["snapshot"]
     p.call("snapshot", {"id": "sb1", "start": True, "labels": {"install": "99999999"}, "tail": "22222222"})
     state["snaps"].append(types.SimpleNamespace(snapshot_id="other:default", names=["other:default"]))
-    out = p.call("list", {"snapshots": True, "labels": {"nimrod": "1", "install": "abcdef0123456789"}})
+    out = p.call("list", {"snapshots": True, "labels": {"myapp": "1", "install": "abcdef0123456789"}})
     assert [s["name"] for s in out["snapshots"]] == [a]
     s = out["snapshots"][0]
     assert s["labels"] == {"install": "abcdef01", "folder": "fedcba98", "tail": "11111111"}

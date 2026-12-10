@@ -1,4 +1,4 @@
-"""luxor features ported from nimrod's adapter: prebuilt, options.tag, put cache and put_never, snapshot
+"""luxor features ported from myapp's adapter: prebuilt, options.tag, put cache and put_never, snapshot
 start/wait, list snapshots, drop_snapshot refusing a save in progress, create from a snapshot not ready."""
 
 from __future__ import annotations
@@ -63,9 +63,9 @@ def snaps(fake, monkeypatch):  # noqa: F811
 
 def test_create_prebuilt_image(fake):  # noqa: F811
     _, state = fake
-    p = prov(prebuilt={"lean-janus": "ws/nimrod-lean-janus@sha256:ab"}, image="ws/base")
+    p = prov(prebuilt={"lean-janus": "ws/myapp-lean-janus@sha256:ab"}, image="ws/base")
     p.call("create", {"cpu": 2, "mem_gib": 2, "prebuilt": "lean-janus"})
-    assert creates(state)[-1]["image"] == "ws/nimrod-lean-janus@sha256:ab"
+    assert creates(state)[-1]["image"] == "ws/myapp-lean-janus@sha256:ab"
     p.call("create", {"cpu": 2, "mem_gib": 2, "prebuilt": "nope"})
     assert creates(state)[-1]["image"] == "ws/base"
     p.call("create", {"cpu": 2, "mem_gib": 2, "prebuilt": "lean-janus", "image": "ws/own"})
@@ -74,38 +74,38 @@ def test_create_prebuilt_image(fake):  # noqa: F811
 
 def test_options_tag_names_the_tag_and_created_key(fake):  # noqa: F811
     _, state = fake
-    p = prov(tag="nimrod")
-    sid = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"nimrod": "1", "install": "i1"}})["id"]
+    p = prov(tag="myapp")
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"myapp": "1", "install": "i1"}})["id"]
     kw = creates(state)[-1]
-    assert kw["tags"] == ["nimrod"] and "nimrod-created" in kw["metadata"]
+    assert kw["tags"] == ["myapp"] and "myapp-created" in kw["metadata"]
     boxes = p.call("list", {"labels": {"install": "i1"}})["boxes"]
     assert [b["id"] for b in boxes] == [sid]
     ref = kw["metadata"]["allbox-ref"]  # added for a create without one, so a failed create finds its box
-    assert boxes[0]["labels"] == {"nimrod": "1", "install": "i1", "allbox-ref": ref} and boxes[0]["created"]
-    assert ("list", ["nimrod"]) in state["calls"]
+    assert boxes[0]["labels"] == {"myapp": "1", "install": "i1", "allbox-ref": ref} and boxes[0]["created"]
+    assert ("list", ["myapp"]) in state["calls"]
 
 
 def test_put_uses_cache_and_put_never(fake, tmp_path):  # noqa: F811
     _, state = fake
-    p = prov(put_never=[".nimrod/host"])
+    p = prov(put_never=[".myapp/host"])
     sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
     src = tmp_path / "ws"
-    (src / ".nimrod" / "host").mkdir(parents=True)
-    (src / ".nimrod" / "host" / "k.json").write_text("x")
+    (src / ".myapp" / "host").mkdir(parents=True)
+    (src / ".myapp" / "host" / "k.json").write_text("x")
     (src / "a").write_text("a")
     cache = tmp_path / "c"
     p.call("put", {"id": sid, "local": str(src), "remote": "/work", "cache": str(cache), "cache_keep": 1})
     written = [c[2] for c in state["calls"] if c[0] == "write"][-1]
     assert [q.read_bytes() for q in cache.glob("*.tgz")] == [written]
     with pytest.raises(ProviderError):
-        p.call("put", {"id": sid, "local": str(src / ".nimrod" / "host"), "remote": "/work/h"})
+        p.call("put", {"id": sid, "local": str(src / ".myapp" / "host"), "remote": "/work/h"})
 
 
 def test_snapshot_start_wait_list_drop(snaps):
     state = snaps
     p = prov()
     sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
-    labels = {"nimrod": "1", "install": "abcdef0123", "folder": "0123456789"}
+    labels = {"myapp": "1", "install": "abcdef0123", "folder": "0123456789"}
     out = p.call("snapshot", {"id": sid, "start": True, "labels": labels, "tail": "deadbeef"})
     assert out == {"snapshot": "snap-1", "ready": False}
     name = [c for c in state["calls"] if c[0] == "create_async"][-1][2]

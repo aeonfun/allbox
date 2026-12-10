@@ -408,11 +408,11 @@ def test_put_uses_cache_and_put_never(fake, tmp_path):
     import tarfile
 
     _, state = fake
-    p = prov(put_never=[".nimrod/host"])
+    p = prov(put_never=[".myapp/host"])
     sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
     src = tmp_path / "ws"
-    (src / ".nimrod" / "host").mkdir(parents=True)
-    (src / ".nimrod" / "host" / "known.json").write_text("secret")
+    (src / ".myapp" / "host").mkdir(parents=True)
+    (src / ".myapp" / "host" / "known.json").write_text("secret")
     (src / "a.txt").write_text("a")
     cache = tmp_path / "cache"
     p.call("put", {"id": sid, "local": str(src), "remote": "/work", "cache": str(cache), "cache_keep": 2})
@@ -422,12 +422,12 @@ def test_put_uses_cache_and_put_never(fake, tmp_path):
     names = tarfile.open(fileobj=_io.BytesIO(written)).getnames()
     assert "a.txt" in names and not any("host" in n for n in names)
     with pytest.raises(ProviderError) as e:
-        p.call("put", {"id": sid, "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
+        p.call("put", {"id": sid, "local": str(src / ".myapp" / "host" / "known.json"), "remote": "/work/k"})
     assert e.value.kind == "bad_request"
 
 
 def test_create_timeout_without_ref_still_deletes_box(fake):
-    """A plug-in host (nimrod) sends no allbox-ref: create adds its own, so a timed-out create finds its box."""
+    """A plug-in host (myapp) sends no allbox-ref: create adds its own, so a timed-out create finds its box."""
     sdk, state = fake
     orig = sdk.Daytona.create
 
@@ -437,10 +437,10 @@ def test_create_timeout_without_ref_still_deletes_box(fake):
 
     sdk.Daytona.create = made_then_timeout
     with pytest.raises(ProviderError):
-        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"nimrod": "1", "case": "c1"}})
+        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"myapp": "1", "case": "c1"}})
     assert ("delete", "dt1") in state["calls"] and not state["boxes"]
     labels = creates(state)[0]["labels"]
-    assert labels["nimrod"] == "1" and len(labels["allbox-ref"]) == 12
+    assert labels["myapp"] == "1" and len(labels["allbox-ref"]) == 12
 
 
 def test_create_answers_whole_sizes_as_ints(fake):
