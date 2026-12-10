@@ -1,6 +1,27 @@
-# allbox
+<p align="center">
+  <img src="docs/assets/readme-hero.jpg" alt="allbox: a glossy orange box inside a white ring, over a dusk sky and a sea of clouds" width="100%" />
+</p>
 
-**One CLI and Python library for cloud sandboxes.** Connect the providers you already pay for, then create, use
+<h1 align="center">allbox</h1>
+
+<p align="center">
+  <strong>Star us&nbsp;❤️&nbsp;→</strong>&nbsp;&nbsp;
+  <a href="https://github.com/aeonfun/allbox/stargazers"><img src="docs/assets/btn-star.svg" alt="Star allbox on GitHub" height="34" align="absmiddle"></a>&nbsp;&nbsp;
+  <a href="https://pypi.org/project/allbox/"><img src="docs/assets/btn-pypi.svg" alt="allbox on PyPI" height="34" align="absmiddle"></a>&nbsp;&nbsp;
+  <a href="docs/connect.md"><img src="docs/assets/btn-docs.svg" alt="allbox docs: connect your sandboxes" height="34" align="absmiddle"></a>&nbsp;&nbsp;
+  <a href="https://x.com/aeonframework"><img src="docs/assets/btn-x.svg" alt="@aeonframework on X" height="34" align="absmiddle"></a>
+</p>
+
+<div align="center">
+
+[![PyPI](https://img.shields.io/pypi/v/allbox?style=flat-square&label=pypi&color=F4EFE1&labelColor=0d0c0a&logo=pypi&logoColor=F4EFE1)](https://pypi.org/project/allbox/)
+[![python](https://img.shields.io/badge/python-3.10+-F4EFE1?style=flat-square&labelColor=0d0c0a)](https://www.python.org/)
+[![license](https://img.shields.io/badge/license-MIT-F4EFE1?style=flat-square&labelColor=0d0c0a)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/aeonfun/allbox/ci.yml?branch=main&style=flat-square&label=ci&color=F4EFE1&labelColor=0d0c0a)](https://github.com/aeonfun/allbox/actions/workflows/ci.yml)
+
+</div>
+
+**Run code in any cloud sandbox with the same commands, from your terminal, Python or an AI agent - OpenRouter for sandbox.** Connect the providers you already pay for, then create, use
 and delete boxes with the same commands everywhere:
 
 **e2b · daytona · depot · luxor · nirvana · azure · dedalus · blacksmith** (CI Testboxes), plus `local` for tests.
@@ -45,14 +66,14 @@ No account yet? `allbox create -p local --ttl 10 --name t1` runs a box as a plai
 
 | provider | best for |
 |---|---|
-| e2b | small throwaway boxes, fast starts |
-| daytona | Docker in Docker, any image, GPUs |
-| depot | native arm64, fast Docker builds |
-| luxor | 8 to 32 vCPU, many boxes at once |
-| nirvana | cheapest big CPU boxes, SSH |
-| azure | very big boxes (64 vCPU / 512 GB), long runs |
-| dedalus | a disk that survives sleep |
-| blacksmith | a warm GitHub Actions runner (CI only) |
+| [e2b](https://e2b.dev) | small throwaway boxes, fast starts |
+| [daytona](https://www.daytona.io) | Docker in Docker, any image, GPUs |
+| [depot](https://depot.dev) | native arm64, fast Docker builds |
+| [luxor](https://luxor.ai) | 8 to 32 vCPU, many boxes at once |
+| [nirvana](https://nirvanalabs.io) | cheapest big CPU boxes, SSH |
+| [azure](https://azure.microsoft.com) | very big boxes (64 vCPU / 512 GB), long runs |
+| [dedalus](https://dedaluslabs.ai) | a disk that survives sleep |
+| [blacksmith](https://www.blacksmith.sh) | a warm GitHub Actions runner (CI only) |
 
 Connect several and allbox routes each box to the first one that fits. `allbox route --cpu 16 --mem 64` shows
 the pick and why every other provider was left out. Details: [docs/connect.md#6](docs/connect.md#6-several-providers-how-allbox-picks-one).
