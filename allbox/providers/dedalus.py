@@ -410,7 +410,7 @@ class DedalusProvider(Provider):
 
     def op_put(self, req: dict) -> dict:
         mid = str(req["id"])
-        data, is_dir = R.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = R.pack_req(req, self.config)
         self.wake(mid)
         tgz = f"{SPOOL}/put-{secrets.token_hex(6)}.tgz"
         name = os.path.basename(str(req["local"]).rstrip("/"))

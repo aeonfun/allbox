@@ -494,7 +494,7 @@ class AzureProvider(Provider):
     def op_put(self, req: dict) -> dict:
         if not os.path.exists(str(req["local"])):
             raise ProviderError(f"no such local path: {req['local']}", "bad_request")
-        return self.on_box(str(req["id"]), lambda s: s.put(req))
+        return self.on_box(str(req["id"]), lambda s: s.put(req, self.config))
 
     def op_get(self, req: dict) -> dict:
         return self.on_box(str(req["id"]), lambda s: s.get(req))

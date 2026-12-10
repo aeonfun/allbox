@@ -390,7 +390,7 @@ class BlacksmithProvider(Provider):
 
     def op_put(self, req: dict) -> dict:
         bid = self.check_id(str(req["id"]))
-        data, is_dir = R.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = R.pack_req(req, self.config)
         tgz = f".{LABEL}-{secrets.token_hex(6)}.tgz"
         name = os.path.basename(str(req["local"]).rstrip("/"))
         cmd = R.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name)
