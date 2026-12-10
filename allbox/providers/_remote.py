@@ -144,6 +144,16 @@ def my_ip(urls: list[str] | None = None, opener=None) -> str:
     raise ProviderError(f"cannot find this machine's public IPv4 (for the SSH rule): {last}", "outage")
 
 
+def prebuilt_ref(cfg: dict, req: dict) -> str:
+    """The image for the create request's "prebuilt" name from options.prebuilt (name -> image ref): "" when
+    the request names none, starts from a snapshot or a registry image, or the name is not mapped (a plain box)."""
+    name = str(req.get("prebuilt") or "")
+    if not name or req.get("from") or req.get("image"):
+        return ""
+    ref = (cfg.get("prebuilt") or {}).get(name, "")
+    return ref.strip() if isinstance(ref, str) else ""
+
+
 # ------------------------------------------------------------------ state + SSH keys
 
 

@@ -47,6 +47,7 @@ class FakeAz:
         self.fail_ssh_ready = False
         self.fail_delete = 0
         self.stderr_extra = ""
+        self.envs: list = []
 
     def add_group(self, name, tags=None, state="Succeeded"):
         self.groups[name] = {"name": name, "tags": tags or {}, "properties": {"provisioningState": state}}
@@ -54,8 +55,9 @@ class FakeAz:
     def cmds(self, *prefix):
         return [c for c in self.calls if c[: len(prefix)] == list(prefix)]
 
-    def __call__(self, argv, timeout):
+    def __call__(self, argv, timeout, env=None):
         assert argv[0] == "az" and "--only-show-errors" in argv
+        self.envs.append(env)
         args = argv[1 : argv.index("--only-show-errors")]
         self.calls.append(args)
         head = " ".join(args[:3])
@@ -84,6 +86,12 @@ class FakeAz:
                 self.fail_delete -= 1
                 return 1, "", "ERROR: (InternalServerError) try later"
             self.groups[_opt(args, "-n")]["properties"]["provisioningState"] = "Deleting"
+            return ok(tsv="")
+        if head.startswith("group update"):
+            k, _, v = _opt(args, "--set").partition("=")
+            self.groups[_opt(args, "-n")]["tags"][k.removeprefix("tags.")] = v
+            return ok(tsv="")
+        if head.startswith("role assignment create"):
             return ok(tsv="")
         if head.startswith("group list"):
             k, _, v = _opt(args, "--tag").partition("=")
@@ -116,6 +124,8 @@ class FakeAz:
             self.vms[_opt(args, "-g")]["shutdown"] = None if "--off" in args else _opt(args, "--time")
             return ok(tsv="")
         if head.startswith("vm list"):
+            if "-d" in args:
+                return ok([{"rg": v["rg"], "power": v.get("power", "VM running")} for v in self.vms.values()])
             return ok([{"rg": v["rg"], "name": v["name"]} for v in self.vms.values()])
         return 2, "", f"fake az: no route for {args}"
 
@@ -383,3 +393,81 @@ def test_cost_cap_refuses_before_any_az_call(az, tmp_path):
         c.create(provider="azure", cpu=64, mem_gib=512, ttl_min=600)
     assert "--max-usd" in str(ei.value)
     assert az.calls == []
+
+
+# ---- nimrod adapter parity
+
+
+def test_az_kind_parity_words():
+    assert A.az_kind("ERROR: (SubscriptionNotFound) x") == "credit"
+    assert A.az_kind("this is a disabled subscription") == "credit"
+    assert A.az_kind("(InvalidParameter) bad size") == "size"
+    assert A.az_kind("connection reset by peer") == "outage"
+    text = '"message": "The Resource x was not found here" "message": "Real create error: SkuNotAvailable"'
+    assert A._last_error(text) == "Real create error: SkuNotAvailable"
+
+
+def test_prebuilt_maps_to_image_unless_image_or_from(az):
+    p = A.AzureProvider(config={"prebuilt": {"lean": "/subscriptions/s/images/lean"}})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, "prebuilt": "lean"})
+    assert _opt(az.vms[out["id"]]["args"], "--image") == "/subscriptions/s/images/lean"
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, "prebuilt": "other"})
+    assert _opt(az.vms[out["id"]]["args"], "--image") == A.IMAGES["x64"]  # not mapped: plain box
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, "prebuilt": "lean", "image": "Img:x:y:z"})
+    assert _opt(az.vms[out["id"]]["args"], "--image") == "Img:x:y:z"
+
+
+def test_extra_tags_expiry_and_cleaner_grant(az, tmp_path):
+    rec = tmp_path / "cleaner.json"
+    rec.write_text(json.dumps({"principal_id": "pid", "role_id": "rid", "subscription": "sub1"}))
+    p = A.AzureProvider(config={"tags": {"created-by": "tool-azure"}, "cleaner": str(rec), "subscription": "sub1"})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, "life_s": 600})
+    tags = az.groups[out["id"]]["tags"]
+    assert tags["created-by"] == "tool-azure" and tags["allbox-expires"].endswith("Z")
+    (grant,) = az.cmds("role", "assignment", "create")
+    assert _opt(grant, "--scope") == f"/subscriptions/sub1/resourceGroups/{out['id']}"
+    assert _opt(grant, "--role") == "rid" and _opt(grant, "--assignee-object-id") == "pid"
+    # a group order: grant right after the group, before the VM
+    order = [" ".join(c[:3]) for c in az.calls]
+    assert order.index("role assignment create") < order.index("vm create -g")
+    # another subscription, "off", or no record: no grant
+    for cfg in ({"cleaner": str(rec), "subscription": "sub2"}, {"cleaner": "off"}, {}):
+        az.calls.clear()
+        A.AzureProvider(config=cfg).call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+        assert not az.cmds("role", "assignment", "create")
+
+
+def test_config_dir_sets_azure_config_dir(az, tmp_path):
+    p = A.AzureProvider(config={"config_dir": str(tmp_path / "azcfg")})
+    p.call("list", {"labels": {"allbox-ref": "nope"}})
+    assert az.envs[-1]["AZURE_CONFIG_DIR"] == str(tmp_path / "azcfg")
+    A.AzureProvider(config={}).call("list", {"labels": {"allbox-ref": "nope"}})
+    assert az.envs[-1] is None
+
+
+def test_list_marks_deallocated_box_stopped_and_snapshots_empty(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, "life_s": 600})
+    (b,) = prov.call("list", {"labels": {"team": "x"}})["boxes"]
+    assert b["state"] == "ready" and "stopped" not in b
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    (b,) = prov.call("list", {"labels": {"team": "x"}})["boxes"]
+    assert b["state"] == "stopped" and b["stopped"] < b["labels"]["allbox-expires"]  # now: before the expiry
+    az.groups[out["id"]]["tags"]["allbox-expires"] = "2020-01-01T00:00:00Z"
+    (b,) = prov.call("list", {"labels": {"team": "x"}})["boxes"]
+    assert b["stopped"] == "2020-01-01T00:00:00Z"  # stopped at its expiry (auto-shutdown), not now
+    assert prov.call("list", {"snapshots": True, "labels": {"team": "x"}}) == {"snapshots": []}
+
+
+def test_extend_moves_expiry_tag(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, "life_s": 600})
+    before = az.groups[out["id"]]["tags"]["allbox-expires"]
+    prov.call("extend", {"id": out["id"], "life_s": 7200})
+    assert az.groups[out["id"]]["tags"]["allbox-expires"] > before
+    prov.call("extend", {"id": out["id"], "life_s": 0})
+    assert az.groups[out["id"]]["tags"]["allbox-expires"] == ""
+
+
+def test_ready_cmd_matches_whole_hostname(prov, az):
+    prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    ready = next(c[-1] for c in A.AzureProvider.ssh_runner.calls if "cloud-init" in c[-1])
+    assert "awk -v h=" in ready and "grep -qw" not in ready
