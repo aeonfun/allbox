@@ -20,7 +20,39 @@ class Params(dict):
 
 
 def make_sdk():
-    state = {"boxes": {}, "calls": [], "files": {}, "n": 0}
+    state = {"boxes": {}, "calls": [], "files": {}, "n": 0, "snaps": {}}
+
+    class Snap:
+        def __init__(self, name):
+            rec = state["snaps"][name]
+            self.name, self.state, self.created_at = name, rec["state"], "2026-12-09T00:00:00Z"
+            self.cpu, self.mem, self.disk = rec["size"]
+
+    class Snapshots:
+        def get(self, name):
+            if name not in state["snaps"]:
+                raise Exception(f"DaytonaNotFoundError: Snapshot {name} not found")
+            state["snaps"][name]["gets"] = state["snaps"][name].get("gets", 0) + 1
+            return Snap(name)
+
+        def delete(self, snap):
+            state["calls"].append(("dsnap", snap.name))
+            if state["snaps"][snap.name]["state"] not in ("pending", "snapshotting"):
+                state["snaps"].pop(snap.name)
+
+        def list(self, page=1, limit=100):
+            names = sorted(state["snaps"])
+            items = [Snap(n) for n in names[(page - 1) * 2 : page * 2]]  # 2 a page, so paging is walked
+            return types.SimpleNamespace(items=items, total_pages=max(1, (len(names) + 1) // 2))
+
+    class SandboxApi:
+        def __init__(self, box):
+            self.box = box
+
+        def create_sandbox_snapshot(self, sid, model):
+            state["calls"].append(("snap_start", model["name"]))
+            state["snaps"][model["name"]] = {"state": "pending", "size": self.box.rec["size"]}
+            self.box.rec["state"] = "snapshotting"
 
     class Process:
         def __init__(self, box):
@@ -66,8 +98,11 @@ def make_sdk():
             self.network_block_all = rec.get("block")
             self.domain_allow_list = rec.get("domains")
             self.network_allow_list = rec.get("cidrs")
+            self.updated_at = "2026-01-01T01:00:00Z"
             self.process = Process(rec)
             self.fs = FS()
+            if state.get("raw_api", True):
+                self._sandbox_api = SandboxApi(self)
 
         def update_network_settings(self, **kw):
             state["calls"].append(("net", kw))
@@ -88,13 +123,14 @@ def make_sdk():
         def create_signed_preview_url(self, port, expires_in_seconds=None):
             return types.SimpleNamespace(url=f"https://{port}-{self.id}.proxy.example/?t=signed")
 
-        def create_snapshot(self, name):
+        def create_snapshot(self, name, timeout=None):
             state["calls"].append(("snap", name))
+            state["snaps"][name] = {"state": "active", "size": self.rec["size"]}
 
     class Daytona:
         def __init__(self, cfg):
             state["calls"].append(("client", cfg))
-            self.snapshot = types.SimpleNamespace(get=lambda n: n, delete=lambda s: state["calls"].append(("dsnap", s)))
+            self.snapshot = Snapshots()
 
         def create(self, params, timeout=None):
             state["calls"].append(("create", params))
@@ -102,6 +138,8 @@ def make_sdk():
             sid = f"dt{state['n']}"
             res = params.get("resources")
             size = (res["cpu"], res["memory"], res["disk"]) if res else (1, 1, 3)
+            if params.get("snapshot") in state["snaps"]:  # a snapshot box is the snapshot's size
+                size = state["snaps"][params["snapshot"]]["size"]
             state["boxes"][sid] = {"labels": params["labels"], "state": "started", "size": size, "code": 0}
             return Box(sid, state["boxes"][sid])
 
@@ -124,6 +162,9 @@ def make_sdk():
         CreateSandboxFromSnapshotParams=Params,
         CreateSandboxFromImageParams=Params,
         Resources=lambda **kw: kw,
+        Image=types.SimpleNamespace(
+            base=lambda ref: types.SimpleNamespace(dockerfile_commands=lambda cmds: ("layered", ref, tuple(cmds)))
+        ),
         ListSandboxesQuery=lambda labels=None: {"labels": labels},
         SessionExecuteRequest=lambda **kw: kw,
     )
@@ -132,8 +173,13 @@ def make_sdk():
 
 @pytest.fixture
 def fake(monkeypatch):
+    return install_fake(monkeypatch)
+
+
+def install_fake(monkeypatch):
     sdk, state = make_sdk()
     monkeypatch.setattr(mod, "_sdk", lambda: sdk)
+    monkeypatch.setattr(mod, "_snapshot_request", lambda: dict)
     monkeypatch.setattr(
         mod, "_v1_client", lambda s, u, t: sdk.Daytona(sdk.DaytonaConfig(api_key=s, api_url=u, target=t))
     )
@@ -239,9 +285,11 @@ def test_extend_pause_url_snapshot(fake):
     assert state["boxes"][sid]["state"] == "stopped"
     p.call("resume", {"id": sid})
     assert "signed" in p.call("url", {"id": sid, "port": 8080})["url"]
-    snap = p.call("snapshot", {"id": sid})["snapshot"]
-    assert snap.startswith("allbox-snap-")
-    p.call("drop_snapshot", {"snapshot": snap})
+    state["raw_api"] = False  # an SDK with no raw snapshot request: the save runs in this call
+    snap = p.call("snapshot", {"id": sid})
+    assert snap["snapshot"].startswith("allbox-snap-") and snap["ready"] is True
+    p.call("drop_snapshot", {"snapshot": snap["snapshot"]})
+    assert snap["snapshot"] not in state["snaps"]
 
 
 def test_error_scrubbed(fake):

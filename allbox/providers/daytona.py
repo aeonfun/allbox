@@ -31,7 +31,27 @@ v1:
 - exec: up to 60 s and no streaming = one held exec call. Longer or streamed = a detached session command whose
   output files are polled with short calls (a call held open for many minutes through Daytona's proxy dies with
   a read timeout while the command itself is fine). The guest's `timeout` gives exit 124.
-- pause = stop (disk kept, memory and processes lost), resume = start.
+- pause = stop (disk kept, memory and processes lost), resume = start. list adds `stopped` (the last update) to a
+  stopped or archived box, so a host bills it only up to then.
+- A failed create whose error names a sandbox made anyway ("Sandbox ID was created before the timeout", "... entered
+  error state") deletes that box, also when the create carried no allbox-ref label (a host without allbox's guard).
+- options.prebuilt = {NAME = "image ref"}: a create's `prebuilt` NAME builds from that image (not with `from` or
+  `image`; an unmapped name = a plain box). options.root_images: images whose user cannot make /work get a thin
+  layer (USER root, mkdir /work) built once.
+- Snapshots: `snapshot` saves the running box's disk as a Daytona snapshot named PREFIX + the install and folder
+  labels (8 chars each) + the box id (8) + the request's 8 hex `tail` (random without one); PREFIX is
+  options.snapshot_prefix (default allbox-snap-). Three request shapes:
+    {"id", "start": true, "labels", "tail"}  asks for the save and answers at once {"snapshot", "ready": false}
+      (falls back to a save in this call, ready true, when the SDK has no raw snapshot request);
+    {"id", "snapshot": NAME}  waits under one deadline (options.snapshot_wait_s, default 900) until the box is back
+      from "snapshotting" and the snapshot active: {"snapshot", "ready": true}; any other end state fails;
+    {"id"}  both in one call; on any failure it tries to drop the snapshot.
+  The box is paused by Daytona for the whole save. A create with `from` checks the snapshot first: PREFIX name,
+  the create's install label matching the name's, state active, at least the asked size (Daytona takes no
+  resources with a snapshot), else kind image or size before any box is made; the box runs as image_user.
+  drop_snapshot takes only PREFIX names, refuses a snapshot still saving (Daytona answers ok to that delete and
+  keeps it), reads back that it is going; already gone = {}. list {"snapshots": true, "labels"} lists PREFIX
+  snapshots with the labels their names carry (install, folder, tail), filtered on the asked install/folder/tail.
 """
 
 from __future__ import annotations
@@ -39,6 +59,8 @@ from __future__ import annotations
 import base64
 import math
 import os
+import re
+import secrets
 import shlex
 import time
 from datetime import datetime, timezone
@@ -55,6 +77,9 @@ DEFAULT_IMAGE = "python:3.12-slim"
 DEFAULT_SNAPSHOT_SIZE = (1, 1, 3)  # vCPU, GiB, GiB disk of Daytona's default snapshot
 MAX_PACKAGE_HOSTS = 100  # Daytona's limit on domain_allow_list entries
 DONE = {"destroyed", "destroying"}  # error and build_failed boxes are listed and deleted (they may hold disk)
+STOPPED = {"stopped", "archived", "archiving"}  # listed; their last update is when they stopped
+SNAP_PREFIX = "allbox-snap-"  # options.snapshot_prefix changes it (nimrod: nimrod-box-)
+SAVING = {"pending", "building", "pulling", "snapshotting", "not listed yet"}  # a snapshot not done saving
 SYNC_MAX = 60
 POLL_CALL_S = 30
 GRACE_S = 60
@@ -397,17 +422,28 @@ class DaytonaV1(DaytonaProvider):
             common["network_block_all"] = True
         elif mode == "package":
             common["domain_allow_list"] = self.allow_list(req)
-        image = req.get("image") or self.config.get("image") or ""
+        # A snapshot box is the saved box itself (its image too): `from` wins over any image.
+        image = "" if req.get("from") else (req.get("image") or self.prebuilt(req) or self.config.get("image") or "")
         snap = req.get("from") or self.config.get("snapshot") or ""
         dc, dm, dd = DEFAULT_SNAPSHOT_SIZE
         if not image and not snap and (cpu > dc or mem > dm or disk > dd):
             image = DEFAULT_IMAGE  # the default snapshot is too small: build a sized box from an image
-        if image and not req.get("from"):
+        if image and image in (self.config.get("root_images") or []):
+            # an image whose user cannot make /work (no root, no sudo, os_user ignored): Daytona builds a thin layer once
+            image = sdk.Image.base(image).dockerfile_commands(["USER root", "RUN mkdir -p /work && chmod 1777 /work"])
+        if image:
             params = sdk.CreateSandboxFromImageParams(
                 image=image,
                 os_user=self.config.get("image_user", "root"),
                 resources=sdk.Resources(cpu=cpu, memory=mem, disk=max(disk, dd)),
                 **common,
+            )
+        elif req.get("from"):
+            # checked before the create: no box is paid for or waits on a snapshot still saving, too small or another
+            # install's; the saved box ran as image_user (its home holds the env), so this one does too
+            own = self.own_snapshot(str(req["from"]), cpu, mem, disk, req.get("labels"))
+            params = sdk.CreateSandboxFromSnapshotParams(
+                snapshot=own, os_user=self.config.get("image_user", "root"), **common
             )
         else:
             params = sdk.CreateSandboxFromSnapshotParams(snapshot=snap or None, **common)
@@ -415,7 +451,7 @@ class DaytonaV1(DaytonaProvider):
         try:
             sb = d.create(params, timeout=float(self.config.get("create_timeout_s", 300)))
         except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
-            made = self._find_ref(d, sdk, common["labels"])
+            made = self._find_ref(d, sdk, common["labels"]) or _made_by(d, e)
             if made is not None:
                 _safe.cleanup_or_raise(e, made.id, lambda: d.delete(made, timeout=120))
             raise
@@ -513,6 +549,8 @@ class DaytonaV1(DaytonaProvider):
         return {}
 
     def op_list(self, req: dict) -> dict:
+        if req.get("snapshots"):
+            return self.list_snapshots(io.labels_of(req))
         sdk = _sdk()
         want = io.labels_of(req)
         boxes = []
@@ -520,7 +558,11 @@ class DaytonaV1(DaytonaProvider):
             md = dict(sb.labels or {})
             if _state(sb) in DONE or not io.matches(md, want):
                 continue
-            boxes.append({"id": sb.id, "labels": md, "created": _iso(sb.created_at), "state": _state(sb)})
+            row = {"id": sb.id, "labels": md, "created": _iso(sb.created_at), "state": _state(sb)}
+            stopped = getattr(sb, "updated_at", None)
+            if _state(sb) in STOPPED and stopped:  # a host bills it only up to here
+                row["stopped"] = _iso(stopped)
+            boxes.append(row)
         return {"boxes": boxes}
 
     def op_extend(self, req: dict) -> dict:
@@ -565,20 +607,167 @@ class DaytonaV1(DaytonaProvider):
             )
         return {}
 
-    def op_snapshot(self, req: dict) -> dict:
+    def prebuilt(self, req: dict) -> str:
+        """options.prebuilt's image for the create's `prebuilt` name; "" = none (also with `from` or `image`)."""
+        name = str(req.get("prebuilt") or "")
+        if not name or req.get("from") or req.get("image"):
+            return ""
+        ref = (self.config.get("prebuilt") or {}).get(name, "")
+        return ref.strip() if isinstance(ref, str) else ""
+
+    def prefix(self) -> str:
+        p = str(self.config.get("snapshot_prefix") or SNAP_PREFIX)
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*-", p):
+            raise ProviderError(
+                f"daytona options.snapshot_prefix {p!r}: lowercase letters, digits, -, ending in -", "bad_request"
+            )
+        return p
+
+    def snap_name(self, req: dict, box_id: str) -> str:
+        """PREFIX + install8 + folder8 + box8 + tail: a list tells this install and folder's snapshots from any
+        other's, and a save Daytona made after the caller gave up is known by the tail the caller logged."""
+        lab = req.get("labels") or {}
+        tag = "".join(f"{(str(lab.get(k) or '') + '00000000')[:8]}-" for k in ("install", "folder"))
+        tail = str(req.get("tail") or "")
+        if not re.fullmatch(r"[0-9a-f]{8}", tail):
+            tail = secrets.token_hex(4)
+        return f"{self.prefix()}{tag}{str(box_id)[:8]}-{tail}"
+
+    def snap_labels(self, name: str) -> dict:
+        """The install, folder and tail a snap_name carries ({} for a name with none, or not ours)."""
+        p = self.prefix()
+        if not name.startswith(p):
+            return {}
+        parts = name[len(p) :].split("-")
+        if len(parts) != 4 or "" in parts:
+            return {}
+        return {"install": parts[0], "folder": parts[1], "tail": parts[3]}
+
+    def own_snapshot(self, name: str, cpu: int, mem: int, disk: int, labels: dict | None) -> str:
+        if not name.startswith(self.prefix()):
+            raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "image")
+        want = str((labels or {}).get("install") or "")[:8]
+        if want and self.snap_labels(name).get("install") != want:
+            raise ProviderError(f"snapshot {name!r} is not this install's", "image")
+        try:
+            snap = self.client().snapshot.get(name)
+        except Exception as e:  # noqa: BLE001
+            if classify(e) == "gone":
+                raise ProviderError(f"snapshot not found: {name}", "image") from None
+            raise
+        st = _state(snap)
+        if st != "active":
+            raise ProviderError(f"snapshot {name} is {st}, not active (still saving, or broken)", "image")
+        have = (_num(getattr(snap, "cpu", 0)), _num(getattr(snap, "mem", 0)), _num(getattr(snap, "disk", 0)))
+        if have[0] < cpu or have[1] < mem or have[2] < disk:
+            raise ProviderError(
+                f"snapshot {name} is {have[0]} vCPU / {have[1]} GiB / {have[2]} GiB, asked {cpu}/{mem}/{disk}", "size"
+            )
+        return name
+
+    def snap_state(self, d, name: str) -> str:
+        try:
+            return _state(d.snapshot.get(name))
+        except Exception as e:  # noqa: BLE001
+            if classify(e) not in ("outage", "rate", "gone"):
+                raise
+            return "not listed yet"
+
+    def save_start(self, req: dict) -> dict:
         sb = self.box(str(req["id"]))
-        name = f"allbox-snap-{io.tmp_name('').rsplit('-', 1)[-1]}"
-        sb.create_snapshot(name)
-        return {"snapshot": name}
+        name = self.snap_name(req, sb.id)
+        api, model = getattr(sb, "_sandbox_api", None), _snapshot_request()
+        if api is None or model is None:  # no raw request in this SDK: save in this call (blocks until done)
+            sb.create_snapshot(name, timeout=float(self.config.get("snapshot_wait_s", 900)))
+            return {"snapshot": name, "ready": True}
+        # the SDK's create_snapshot waits for the whole save; this asks for it and answers at once
+        api.create_sandbox_snapshot(sb.id, model(name=name))
+        return {"snapshot": name, "ready": False}
+
+    def save_wait(self, sid: str, name: str) -> dict:
+        """Until the box is back from saving and the snapshot active, under one deadline; any other end state fails."""
+        limit = float(self.config.get("snapshot_wait_s", 900))
+        d, deadline, last, back = self.client(), self.clock() + limit, "", False
+        while self.clock() < deadline:
+            if not back:
+                try:
+                    back = _state(d.get(sid)) != "snapshotting"
+                except Exception as e:  # noqa: BLE001
+                    k = classify(e)
+                    if k not in ("gone", "outage", "rate"):
+                        raise
+                    back = k == "gone"
+            last = self.snap_state(d, name)
+            if last == "active" and back:
+                return {"snapshot": name, "ready": True}
+            if last not in SAVING and last != "active":
+                break
+            self.sleep(5)
+        raise ProviderError(
+            f"snapshot {name} is {last or 'unknown'} (box back: {back}) after {int(limit)}s, not active"
+        )
+
+    def op_snapshot(self, req: dict) -> dict:
+        if req.get("start"):
+            return self.save_start(req)
+        if req.get("snapshot"):
+            name = str(req["snapshot"])
+            if not name.startswith(self.prefix()):
+                raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "bad_request")
+            return self.save_wait(str(req["id"]), name)
+        # one call: start and wait; on any failure (or a kill) try to drop it, since the caller got no name
+        start = self.save_start(req)
+        name = start["snapshot"]
+        if start["ready"]:
+            return {"snapshot": name, "ready": True}
+        try:
+            return self.save_wait(str(req["id"]), name)
+        except BaseException:
+            try:
+                self.op_drop_snapshot({"snapshot": name})
+            except Exception:  # noqa: BLE001 - best effort; a snapshot list finds it by its name
+                pass
+            raise
 
     def op_drop_snapshot(self, req: dict) -> dict:
+        name = str(req.get("snapshot") or "")
+        if not name.startswith(self.prefix()):
+            raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "bad_request")
         d = self.client()
         try:
-            d.snapshot.delete(d.snapshot.get(str(req["snapshot"])))
+            snap = d.snapshot.get(name)
+        except Exception as e:  # noqa: BLE001
+            if classify(e) == "gone":
+                return {}
+            raise
+        if _state(snap) in SAVING:  # Daytona answers ok to a delete while it saves, and keeps the snapshot
+            raise ProviderError(f"snapshot {name} is still saving ({_state(snap)}); drop it once saved", "other")
+        try:
+            d.snapshot.delete(snap)
         except Exception as e:  # noqa: BLE001
             if classify(e) != "gone":
                 raise
+        st = self.snap_state(d, name)
+        if st not in ("not listed yet", "removing"):
+            raise ProviderError(f"snapshot {name} is still {st} after its delete", "other")
         return {}
+
+    def list_snapshots(self, want: dict) -> dict:
+        d, out, page = self.client(), [], 1
+        keys_ = {k: v for k, v in want.items() if k in ("install", "folder", "tail")}
+        while True:
+            r = d.snapshot.list(page=page, limit=200)
+            for s in r.items:
+                name = str(s.name)
+                if not name.startswith(self.prefix()):
+                    continue
+                lab = self.snap_labels(name)
+                if any(lab.get(k) != str(v)[:8] for k, v in keys_.items()):
+                    continue
+                out.append({"name": name, "created": _iso(s.created_at), "state": _state(s), "labels": lab})
+            if page >= int(getattr(r, "total_pages", 1) or 1):
+                return {"snapshots": out}
+            page += 1
 
     def op_pause(self, req: dict) -> dict:
         self.box(str(req["id"])).stop(timeout=120)
@@ -871,6 +1060,31 @@ def _policy_mode(got, want: dict) -> bool:
     if want["block_all"]:
         return block and not domains
     return not block and not domains
+
+
+def _snapshot_request():
+    """The raw API's CreateSandboxSnapshot model (start a save without waiting), or None."""
+    try:
+        from daytona_api_client.models.create_sandbox_snapshot import CreateSandboxSnapshot
+    except ImportError:
+        return None
+    return CreateSandboxSnapshot
+
+
+_MADE = re.compile(
+    r"sandbox ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) (?:was created|entered error)", re.I
+)
+
+
+def _made_by(d, e: BaseException):
+    """The sandbox a failed create names as made anyway, looked up; None when it names none or the lookup fails."""
+    m = _MADE.search(str(e))
+    if not m:
+        return None
+    try:
+        return d.get(m.group(1))
+    except Exception:  # noqa: BLE001 - its TTL still ends it
+        return None
 
 
 def _path_read(remote: str, fn):
