@@ -379,6 +379,19 @@ class Ssh:
             unpack_local(dl, str(req["local"]), is_dir, os.path.basename(remote.rstrip("/")))
         return {}
 
+    def get_file(self, req: dict) -> dict:
+        """get with "file": true: one regular file (symlinks followed) copied with scp (SFTP), no shell or tar
+        in the box. Anything but a regular file fails (scp without -r refuses a folder)."""
+        remote, local = str(req["remote"]), str(req["local"])
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        argv = ["scp", "-q", *ssh_opts(self.key, self.known_hosts), f"{self.user}@{self.host}:{remote}", local]
+        code, _, err = self.runner(argv, 1800, None, None)
+        if code:
+            e = err.decode("utf-8", "replace").strip()[-300:]
+            kind = "transfer" if code in (124, 255) and (code == 124 or SSH_FAIL.search(e)) else "other"
+            raise ProviderError(keys.scrub(f"get {remote}: scp failed (exit {code}): {e}"), kind)
+        return {}
+
 
 def wait_ssh(s: Ssh, deadline: float, ready_cmd: str, alive=None, sleep=time.sleep) -> None:
     """Retry ready_cmd over ssh until it exits 0 (sshd comes up some seconds after the VM)."""

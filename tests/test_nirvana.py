@@ -307,3 +307,72 @@ def test_put_get_5mb_through_local_ssh(prov, tmp_path, monkeypatch):
     with pytest.raises(ProviderError) as ei:
         prov.call("get", {"id": a["id"], "remote": str(tmp_path / "nope"), "local": str(back)})
     assert ei.value.kind == "bad_request"
+
+
+# ---- nimrod adapter parity
+
+
+def test_get_file_uses_scp_no_shell(prov, tmp_path):
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    prov.sshlog.calls.clear()
+    prov.call("get", {"id": out["id"], "remote": "/work/bin/tool", "local": str(tmp_path / "d" / "tool"), "file": True})
+    (argv,) = prov.sshlog.calls
+    assert argv[0] == "scp" and argv[-2] == "ubuntu@203.0.113.9:/work/bin/tool"
+    assert argv[-1] == str(tmp_path / "d" / "tool") and (tmp_path / "d").is_dir()
+    assert "-F" in argv and "BatchMode=yes" in argv
+
+
+def test_get_file_scp_failure_kinds(prov, tmp_path, monkeypatch):
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    for code, err, kind in (
+        (1, b"scp: /work/x: not a regular file", "other"),
+        (255, b"ssh: connect: Connection timed out", "transfer"),
+    ):
+        monkeypatch.setattr(N.NirvanaProvider, "ssh_runner", staticmethod(lambda *a, c=code, e=err, **k: (c, b"", e)))
+        with pytest.raises(ProviderError) as ei:
+            prov.call("get", {"id": out["id"], "remote": "/work/x", "local": str(tmp_path / "x"), "file": True})
+        assert ei.value.kind == kind
+
+
+def test_prebuilt_from_and_snapshots_list(prov):
+    prov.config = {"prebuilt": {"lean": "ubuntu-noble-lean-2026"}}
+    prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS, "prebuilt": "lean"})
+    assert prov.http.find("POST", "/compute/vms")[-1]["body"]["os_image_name"] == "ubuntu-noble-lean-2026"
+    prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS, "prebuilt": "nope"})
+    assert prov.http.find("POST", "/compute/vms")[-1]["body"]["os_image_name"] == "ubuntu-noble-2026-06-01"
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS, "from": "snap-1"})
+    assert ei.value.kind == "unsupported"
+    assert prov.call("list", {"snapshots": True, "labels": {}}) == {"snapshots": []}
+
+
+class _Proc:
+    def __init__(self, argv, **kw):
+        self.argv, self.kw, self.data = argv, kw, b""
+        self.stdin = self
+
+    def write(self, b):
+        self.data += b
+
+    def close(self):
+        pass
+
+
+def test_reaper_option_spawns_detached_reaper_and_reap_deletes(prov, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(
+        N.NirvanaProvider, "spawn", staticmethod(lambda argv, **kw: spawned.append(_Proc(argv, **kw)) or spawned[-1])
+    )
+    prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS, "life_s": 600})
+    assert spawned == []  # off by default: the allbox reaper ends boxes
+    prov.config = {"reaper": True}
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS, "life_s": 600})
+    (p,) = spawned
+    assert p.argv[1:] == ["-m", "allbox.plugin", "nirvana", "_reap"]
+    assert p.kw["start_new_session"] and p.kw["env"]["ALLBOX_SECRET"] == SECRET
+    assert SECRET not in " ".join(p.argv)
+    req = __import__("json").loads(p.data)
+    assert req["id"] == out["id"] and req["at"] > 0
+    assert out["id"] in prov.cloud.vms
+    assert prov.call("_reap", {"id": out["id"], "at": 0}) == {}
+    assert out["id"] not in prov.cloud.vms

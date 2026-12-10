@@ -23,6 +23,10 @@ Plain REST (stdlib urllib, no SDK) at https://api.nirvanalabs.io, key NIRVANA_AP
   name for about a minute and deleted.
 - Per box SSH key under STATE/providers/nirvana/keys/<vm name>/, dropped at destroy.
 - No provider-side lifetime (a VM bills until deleted): the allbox reaper deletes at TTL.
+- get with "file": true copies the one file with scp (SFTP; no shell or tar in the box).
+- Options: region, project_id, image, user, api_url, ip_urls, ready_s, vpc_wait_s, prebuilt (name -> OS
+  image name for a create's "prebuilt"), put_never, reaper (true: create also starts a detached local
+  process that deletes the box at create start + life_s, for a caller without the allbox reaper).
 - Price (cost quote API): $0.016 per vCPU hour + $0.004 per GB hour + $0.004 per public IP hour,
   $0.00013 per GB hour of ABS disk; the VPC itself about $0.0068 per hour while it exists.
 """
@@ -31,9 +35,12 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import re
 import secrets
+import subprocess
+import sys
 import time
 import urllib.parse
 
@@ -48,6 +55,7 @@ TAG, TAG_HEX, MAX_TAG = "al:", "alx:", 63
 VPC_NAME = f"{LABEL}-vpc"
 MIN_DISK, MAX_DISK = 64, 512
 GONE = ("deleted", "deleting")
+REAP_OP = "_reap"
 
 
 def label_tags(labels: dict) -> list[str]:
@@ -124,6 +132,8 @@ class NirvanaProvider(Provider):
 
     def call(self, op: str, req: dict, on_output: OutputFn | None = None) -> dict:
         try:
+            if op == REAP_OP:  # the detached life reaper (options.reaper), not a public op
+                return self._reap(req)
             return super().call(op, req, on_output)
         except Exception as e:  # noqa: BLE001 - every failure leaves with a kind and scrubbed text
             raise R.as_provider_error(e, op) from None
@@ -209,8 +219,9 @@ class NirvanaProvider(Provider):
         return v
 
     def image(self, req: dict) -> str:
-        if req.get("image") or self.config.get("image"):
-            return str(req.get("image") or self.config["image"])
+        pre = R.prebuilt_ref(self.config, req)  # options.prebuilt: name -> OS image name
+        if req.get("image") or pre or self.config.get("image"):
+            return str(req.get("image") or pre or self.config["image"])
         items = self.api("GET", "/v1/compute/vms/os_images?limit=100").get("items") or []
         noble = sorted(str(i.get("name", "")) for i in items if str(i.get("name", "")).startswith("ubuntu-noble-"))
         if not noble:
@@ -399,6 +410,9 @@ class NirvanaProvider(Provider):
         need_mode(self.CAPS, req.get("network") or "open")
         if req.get("arch") not in (None, "", "x64"):
             raise ProviderError("nirvana has x64 boxes only", "unsupported")
+        if req.get("from"):
+            raise ProviderError("nirvana: snapshots are not supported here", "unsupported")
+        t0 = time.time()
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         tags = [MARK] + label_tags(labels)
         if len(tags) > 50:
@@ -455,6 +469,9 @@ class NirvanaProvider(Provider):
                 "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + R.MKWORK
             )
             R.wait_ssh(self.ssh(v), end, ready, sleep=self.sleep)
+            life_s = int(req.get("life_s") or 0)
+            if self.config.get("reaper") and life_s > 0:
+                self.start_reaper(vid, t0 + life_s)
         except BaseException as e:
             # retried; if the VM still is not deleted, the error carries its id so the ledger keeps it
             R.cleanup_failed_create(lambda: self.op_destroy({"id": vid}), vid, e, sleep=self.sleep)
@@ -478,6 +495,34 @@ class NirvanaProvider(Provider):
             if i < len(waits):
                 self.sleep(float(waits[i]))
 
+    spawn = staticmethod(subprocess.Popen)  # tests swap this
+
+    def start_reaper(self, vid: str, at: float) -> None:
+        """options.reaper: a detached local process (`python -m allbox.plugin nirvana _reap`, same key and
+        options in its env, output to /dev/null) that deletes the box at `at` (wall clock, so a sleeping
+        machine still counts). For a caller with no reaper of its own; it dies with this machine."""
+        env = {**os.environ, "ALLBOX_SECRET": self.secret or "", "ALLBOX_CONFIG_JSON": json.dumps(self.config)}
+        p = self.spawn(
+            [sys.executable, "-m", "allbox.plugin", self.name, REAP_OP],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=env,
+        )
+        p.stdin.write(json.dumps({"id": vid, "at": at}).encode())
+        p.stdin.close()
+
+    def _reap(self, req: dict) -> dict:
+        while (left := float(req["at"]) - time.time()) > 0:
+            self.sleep(min(left, 60))  # short sleeps: time spent asleep (laptop lid) counts too
+        try:
+            self.op_destroy({"id": str(req["id"])})
+        except ProviderError:
+            pass  # the caller's own sweep is the backstop
+        return {}
+
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         return self.ready_ssh(str(req["id"])).exec(req, on_output)
 
@@ -487,7 +532,8 @@ class NirvanaProvider(Provider):
         return self.ready_ssh(str(req["id"])).put(req, self.config)
 
     def op_get(self, req: dict) -> dict:
-        return self.ready_ssh(str(req["id"])).get(req)
+        s = self.ready_ssh(str(req["id"]))
+        return s.get_file(req) if req.get("file") else s.get(req)
 
     def op_extend(self, req: dict) -> dict:
         self.own_vm(str(req["id"]))  # no native TTL: the ledger holds the new expiry, the reaper acts
@@ -527,6 +573,8 @@ class NirvanaProvider(Provider):
         return {}
 
     def op_list(self, req: dict) -> dict:
+        if req.get("snapshots"):
+            return {"snapshots": []}  # no snapshots here
         want = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         boxes = []
         for v in self.vms():
