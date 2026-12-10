@@ -59,7 +59,8 @@ Plug-in process env:
 | `ALLBOX_CONFIG_JSON` | the provider's `options` table from config, as JSON |
 
 Nothing else of the host env gets in but a short allow list (`PATH`, `HOME`, `LANG`, `LC_*`, `TERM`, `TZ`, `TMPDIR`,
-`USER`, `LOGNAME`, `SHELL`) and the names listed in config `providers.<name>.env` (e.g. a cloud CLI's config dir).
+`USER`, `LOGNAME`, `SHELL`, and the state dir names `ALLBOX_STATE_DIR` and `XDG_STATE_HOME`, so a plug-in keeps its
+ledgers and local boxes where the host does) and the names listed in config `providers.<name>.env` (e.g. a cloud CLI's config dir).
 So a plug-in only ever sees its own key: never another provider's key, nor the host's config path.
 
 Failure: exit non-zero and print `{"error": "text", "kind": "KIND"}` on stdout (or as the last stderr line).
@@ -89,18 +90,29 @@ Required: `create`, `exec`, `put`, `get`, `destroy`, `list`. Optional (listed in
 | op | request | response |
 |---|---|---|
 | `capabilities` | none | the `Capabilities` JSON (below) |
-| `create` | `{"name","cpu","mem_gib","disk_gib","network":"none\|package\|open","image","arch","life_s","labels":{},"hosts":[],"from"}` | `{"id","cpu","mem_gib","disk_gib"}` (size really given) plus optional `url`, `host`, `ssh` |
+| `create` | `{"name","cpu","mem_gib","disk_gib","network":"none\|package\|open","image","arch","life_s","labels":{},"hosts":[],"from","prebuilt"}` | `{"id","cpu","mem_gib","disk_gib"}` (size really given) plus optional `url`, `host`, `ssh` |
 | `exec` | `{"id","cmd":"sh string","cwd","env":{},"timeout_s","stream"}` | `{"exit","stdout","stderr"}`; timeout = `exit` 124, not an error; each stream capped at 1 MiB, tail kept |
 | `put` | `{"id","local":"/abs","remote":"/work/x","skip":[".git"]}` | `{}`; a directory's contents merge into remote, a file lands at remote, parents made |
-| `get` | `{"id","remote","local":"/abs"}` | `{}`; same path rules as put |
+| `get` | `{"id","remote","local":"/abs","file"}` | `{}`; same path rules as put. `"file": true`: one regular file (symlinks followed) through the provider's file API, no shell or `tar` in the box; anything else fails. A provider without a file API packs it with `tar` as a plain get |
 | `destroy` | `{"id"}` | `{}` (gone = success) |
-| `list` | `{"labels":{}}` (filter; `{}` = every box the key can see) | `{"boxes":[{"id","labels","created","state"}]}` |
+| `list` | `{"labels":{}}` (filter; `{}` = every box the key can see) | `{"boxes":[{"id","labels","created","state"}]}`, plus `"stopped"` (RFC3339) on a box the provider stopped |
+| `list` (snapshots) | `{"snapshots":true,"labels":{}}` | `{"snapshots":[{"name","created","state","labels":{"install","folder","tail"}}]}`: this provider's own snapshots, filtered on the labels it keeps; a provider that cannot list them answers its boxes |
 | `extend` | `{"id","life_s"}` (`0` = no end, only when `max_life_s` is null) | `{}` |
-| `snapshot` | `{"id"}` | `{"snapshot":"ID"}` |
-| `drop_snapshot` | `{"snapshot"}` | `{}` |
+| `snapshot` (one call) | `{"id","labels","tail"}` | `{"snapshot":"ID"}` (`"ready": true` or no `ready` = saved in this call) |
+| `snapshot` (start) | `{"id","start":true,"labels":{},"tail":"8 hex"}` | `{"snapshot":"ID","ready":false}` at once while the box still saves (`ready: true` when the provider saved in this call) |
+| `snapshot` (wait) | `{"id","snapshot":"ID"}` | `{"snapshot":"ID","ready":true}` once the box is back and the snapshot can start boxes; an error = it never got there |
+| `drop_snapshot` | `{"snapshot"}` | `{}` (already gone = success, or kind `gone`); refuses a snapshot still saving where the provider would answer ok and keep it |
 | `network` | `{"id","network","hosts":[]}` | `{}` only once the provider reports the new mode in force (read back) |
 | `pause` / `resume` | `{"id"}` | `{}` |
 | `url` | `{"id","port"}` | `{"url"}` |
+
+Snapshot fields: `labels` and `tail` name the snapshot where the provider keeps no labels on snapshots (`install`
+and `folder` labels plus the 8 hex `tail` come back as labels in a snapshot `list`, so a save made after a failed
+request is still found by its tail). `create` with `"from":"ID"` starts the box from a snapshot this provider made:
+a snapshot gone or still saving fails kind `image` before any box is made, one smaller than the ask kind `size`.
+`create` with `"prebuilt":"NAME"` is a hint: the provider maps NAME to its own image through `options.prebuilt`
+and makes a plain box when the name is not there, or the request also has `from` or `image`; a mapped image the
+provider no longer has fails kind `image`.
 
 `hosts` adds names to the `package` allow list (validated, `*.name` allowed). Default list:
 `contract.DEFAULT_PACKAGE_HOSTS`; a provider's `options.package_hosts` replaces it.

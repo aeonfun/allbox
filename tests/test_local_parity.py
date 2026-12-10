@@ -176,3 +176,19 @@ def test_plugin_passes_new_fields_through(tmp_path):
     run("get", {"id": box["id"], "remote": "/work/f", "local": str(tmp_path / "f"), "file": True})
     assert (tmp_path / "f").read_text() == "f\n"
     assert "snapshot" in run("capabilities", {})["ops"]
+
+
+def test_external_plugin_sees_state_dir_not_keys(tmp_path, monkeypatch):
+    """ExternalProvider hands a plug-in the host's state dir (local boxes, ledgers), never other keys."""
+    from allbox.plugin import ExternalProvider
+
+    exe = tmp_path / "envdump"
+    exe.write_text(f"#!{sys.executable}\nimport json, os\nprint(json.dumps(dict(os.environ)))\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("ALLBOX_STATE_DIR", str(tmp_path / "st"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("E2B_API_KEY", "should-not-leak")
+    monkeypatch.setenv("ALLBOX_CONFIG", str(tmp_path / "cfg.toml"))
+    env = ExternalProvider("x", str(exe), secret="s1").call("list", {})
+    assert env["ALLBOX_STATE_DIR"] == str(tmp_path / "st") and env["XDG_STATE_HOME"] == str(tmp_path / "xdg")
+    assert "E2B_API_KEY" not in env and "ALLBOX_CONFIG" not in env and env["ALLBOX_SECRET"] == "s1"
