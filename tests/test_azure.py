@@ -417,6 +417,15 @@ def test_prebuilt_maps_to_image_unless_image_or_from(az):
     assert _opt(az.vms[out["id"]]["args"], "--image") == "Img:x:y:z"
 
 
+def test_plugin_create_without_mark_label_still_passes_the_guard(prov, az):
+    # allbox.plugin callers send their own labels, not core's owner labels: the provider marks the box itself
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "network": "open", "labels": {"team": "x", "allbox": "0"}})
+    rg = out["id"]
+    assert az.groups[rg]["tags"]["allbox"] == "1" and _tags(az.vms[rg]["args"])["allbox"] == "1"
+    assert A.ours(az.groups[rg]) and prov.group(rg)["name"] == rg
+    assert prov.call("exec", {"id": rg, "cmd": "true"})["exit"] == 0
+
+
 def test_extra_tags_expiry_and_cleaner_grant(az, tmp_path):
     rec = tmp_path / "cleaner.json"
     rec.write_text(json.dumps({"principal_id": "pid", "role_id": "rid", "subscription": "sub1"}))

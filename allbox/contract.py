@@ -46,7 +46,6 @@ DEFAULT_PACKAGE_HOSTS = [
     "repo.yarnpkg.com",
     "nodejs.org",
     "bun.sh",
-    "bitcoincore.org",
     "pypi.org",
     "files.pythonhosted.org",
     "bootstrap.pypa.io",
