@@ -19,16 +19,15 @@ Python or an AI agent.
 
 ## 1. Install
 
-Python 3.10+ (3.11+ for e2b). allbox is not on PyPI yet, so install it from a checkout of this repo
-(or `pip install 'allbox[all] @ git+URL'` with the repo's git URL):
+Python 3.10+ (3.11+ for e2b):
 
 ```sh
-pip install './allbox[all]'      # every provider's SDK + MCP
-pip install './allbox[e2b]'      # or only the ones you use
+pip install 'allbox[all]'        # every provider's SDK + MCP
+pip install 'allbox[e2b]'        # or only the ones you use
 ```
 
 Extras: `e2b`, `daytona`, `luxor`, `mcp`, `all`. depot, nirvana, dedalus, azure and blacksmith need no extra
-(plain HTTPS or their own CLI). With uv: `uv tool install './allbox[all]'`.
+(plain HTTPS or their own CLI). With uv: `uv tool install 'allbox[all]'`.
 
 Try it with no account at all, on the `local` provider (a plain folder on your machine, **no isolation**):
 
@@ -241,7 +240,7 @@ Leave out `provider` to let allbox route. Guard failures raise `allbox.guard.Ref
 (files only from one folder, no `local` boxes, no cap raise unless your config allows it).
 
 ```sh
-pip install './allbox[mcp]'
+pip install 'allbox[mcp]'
 claude mcp add allbox -- allbox mcp                                   # Claude Code
 ```
 

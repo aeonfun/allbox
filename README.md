@@ -14,10 +14,10 @@ allbox rm demo
 
 ## Get started in 3 steps
 
-**1. Install** (Python 3.10+, 3.11+ for e2b; not on PyPI yet), from a checkout of this repo:
+**1. Install** (Python 3.10+, 3.11+ for e2b):
 
 ```sh
-pip install './allbox[all]'      # or: uv tool install './allbox[all]'
+pip install 'allbox[all]'        # or: uv tool install 'allbox[all]'
 ```
 
 **2. Connect a provider:** give allbox your account's key. e2b is the easiest first one:

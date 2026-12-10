@@ -98,7 +98,7 @@ the egress proxy re-signs HTTPS with Daytona's CA, which is in the box's CA bund
 | `snapshot_wait_s` | `900` | the snapshot wait's one deadline |
 | `prebuilt` | none | `{NAME = "image ref"}`: a create's `prebuilt` NAME builds from that image |
 | `root_images` | none | images whose user cannot make `/work`: Daytona builds a thin root layer once |
-| `ephemeral` | `false` | ephemeral boxes (nimrod's old adapter): Daytona deletes one as soon as it stops; no pause/resume; an op on a stopped or stopping box fails kind `gone` |
+| `ephemeral` | `false` | ephemeral boxes (for a host that wants no stopped boxes): Daytona deletes one as soon as it stops; no pause/resume; an op on a stopped or stopping box fails kind `gone` |
 | `create_timeout_s` | `300` | create wait |
 | `url_ttl_s` | `3600` | signed preview URL life |
 | `package_hosts` | built-in list | replaces the `package` allow list |

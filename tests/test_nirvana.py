@@ -309,7 +309,7 @@ def test_put_get_5mb_through_local_ssh(prov, tmp_path, monkeypatch):
     assert ei.value.kind == "bad_request"
 
 
-# ---- nimrod adapter parity
+# ---- myapp adapter parity
 
 
 def test_get_file_uses_scp_no_shell(prov, tmp_path):

@@ -21,7 +21,7 @@ v1:
 - Labels = Daytona labels; list filters server side and again here.
 - life_s = ttl_minutes: a wall-clock delete counted from create, whatever the state (native TTL). Idle auto-stop
   is off; a stopped box is kept (not ephemeral) so pause/resume works, and the TTL still deletes it.
-  options.ephemeral = true (nimrod's old adapter did this) makes ephemeral boxes instead: Daytona deletes one as
+  options.ephemeral = true (for a host that wants no stopped boxes) makes ephemeral boxes instead: Daytona deletes one as
   soon as it stops (an OOM, an org stop), no pause/resume, and an op on a box that is stopped or being deleted
   fails kind gone, so the host replaces it at once.
 - network none = network_block_all; package = domain_allow_list (names matched on SNI/Host; Daytona's egress
@@ -37,7 +37,7 @@ v1:
 - pause = stop (disk kept, memory and processes lost), resume = start. list adds `stopped` (the last update) to a
   stopped or archived box, so a host bills it only up to then.
 - A failed create (a wait that ran out) deletes the box it made anyway: found by its allbox-ref label (a create
-  without one, from a plug-in host such as nimrod, gets a fresh one), or by the id its error names ("Sandbox ID
+  without one, from a plug-in host, gets a fresh one), or by the id its error names ("Sandbox ID
   was created before the timeout", "... entered error state").
 - options.prebuilt = {NAME = "image ref"}: a create's `prebuilt` NAME builds from that image (not with `from` or
   `image`; an unmapped name = a plain box). options.root_images: images whose user cannot make /work get a thin
@@ -82,7 +82,7 @@ DEFAULT_SNAPSHOT_SIZE = (1, 1, 3)  # vCPU, GiB, GiB disk of Daytona's default sn
 MAX_PACKAGE_HOSTS = 100  # Daytona's limit on domain_allow_list entries
 DONE = {"destroyed", "destroying"}  # error and build_failed boxes are listed and deleted (they may hold disk)
 STOPPED = {"stopped", "archived", "archiving"}  # listed; their last update is when they stopped
-SNAP_PREFIX = "allbox-snap-"  # options.snapshot_prefix changes it (nimrod: nimrod-box-)
+SNAP_PREFIX = "allbox-snap-"  # options.snapshot_prefix changes it (e.g. myhost-box-)
 SAVING = {"pending", "building", "pulling", "snapshotting", "not listed yet"}  # a snapshot not done saving
 SYNC_MAX = 60
 POLL_CALL_S = 30

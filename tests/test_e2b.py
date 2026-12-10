@@ -430,7 +430,7 @@ def test_destroy_waits_until_the_list_drops_the_box(fake, monkeypatch):
 
 
 def test_create_error_without_ref_still_kills_box(fake):
-    """A plug-in host (nimrod) sends no allbox-ref: create adds its own, so a failed create finds its box."""
+    """A plug-in host (myapp) sends no allbox-ref: create adds its own, so a failed create finds its box."""
     sdk, state = fake
     orig = sdk.Sandbox.create.__func__
 
@@ -440,7 +440,7 @@ def test_create_error_without_ref_still_kills_box(fake):
 
     sdk.Sandbox.create = classmethod(made_then_timeout)
     with pytest.raises(ProviderError):
-        prov().call("create", {"cpu": 2, "mem_gib": 0.5, "labels": {"nimrod": "1"}})
+        prov().call("create", {"cpu": 2, "mem_gib": 0.5, "labels": {"myapp": "1"}})
     c = creates(state)[0]
     assert c["idempotency_key"] == c["metadata"]["allbox-ref"] and len(c["idempotency_key"]) == 12
     assert any(x[0] == "kill" and x[1] == "sb1" for x in state["calls"]) and not state["boxes"]
