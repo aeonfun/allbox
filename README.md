@@ -21,7 +21,7 @@
 
 </div>
 
-**One CLI and Python library for cloud sandboxes.** Connect the providers you already pay for, then create, use
+**Run code in any cloud sandbox with the same commands, from your terminal, Python or an AI agent - OpenRouter for sandbox.** Connect the providers you already pay for, then create, use
 and delete boxes with the same commands everywhere:
 
 **e2b · daytona · depot · luxor · nirvana · azure · dedalus · blacksmith** (CI Testboxes), plus `local` for tests.
