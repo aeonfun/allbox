@@ -13,7 +13,12 @@ Python SDK `e2b` 2.67+ (extra `allbox[e2b]`), key E2B_API_KEY. See docs/provider
   pause keeps the box's remaining life (STATE/providers/e2b/paused.json); resume sets the timeout to it (or to the
   request's life_s when the host sends one) and reads it back, so a resumed box ends when its TTL said.
 - network none = allow_internet_access False; package = network.allow_out host names (matched on TLS SNI or
-  HTTP Host) + deny_out 0.0.0.0/0; open = default (options.deny_hosts: IPv4 of those hosts in deny_out).
+  HTTP Host) + deny_out 0.0.0.0/0; open = default. Deny hosts (the create's `deny` plus options.deny_hosts): package
+  leaves them out of allow_out, open puts their IPv4 /32s in deny_out; a create with `deny` answers deny_ips.
+- create with `prebuilt` uses the template options.prebuilt maps it to (a missing one fails kind image); `from`
+  starts from a snapshot. put takes the request's cache/cache_keep and options.put_never (_boxio.pack_req); its
+  upload timeout is options.upload_timeout_s (120) + upload_s_per_mib (2) per MiB, at most upload_timeout_max_s (900).
+- snapshot names carry install, folder, time and tail (_boxio.snap_name): `list` with "snapshots" reads them back.
 - exec never resumes a paused box (Sandbox.connect would, and billing restarts): resume it first.
 - Exec runs as options.user (default "user", passwordless sudo). /work is made and given to that user at create.
 - Gotcha: when envd stops answering (often out of memory on base's 512 MiB after an npm install) exec fails with
@@ -80,7 +85,11 @@ class E2BProvider(Provider):
         key_env=["E2B_API_KEY"],
         needs=["py:e2b"],
         extra="e2b",
-        notes="Pro plan limits: 8 vCPU / 8 GiB / 20 GiB per box, 24 h max run (Hobby: 1 h). Lower with config max.",
+        notes=(
+            "Pro plan limits: 8 vCPU / 8 GiB / 20 GiB per box, 24 h max run (Hobby: 1 h). Lower with config max. "
+            "create takes prebuilt (options.prebuilt), from (a snapshot) and deny (answers deny_ips); snapshot "
+            "takes start/tail (ready at once) and the wait form; list takes snapshots; get takes file (envd)."
+        ),
         # e2b.dev/pricing, checked 2026-12-09: $0.000014/vCPU-s, $0.0000045/GiB-s, disk free (10 or 20 GiB by plan)
         price=Price(vcpu_hour=0.0504, gib_hour=0.0162),
     )
@@ -173,8 +182,11 @@ class E2BProvider(Provider):
         e2b = _sdk()
         mode = req.get("network") or "open"
         need_mode(self.CAPS, mode)
+        pre = io.prebuilt_ref(self.config, req)
         if req.get("from"):  # start from a snapshot: its size is the snapshotted box's, read back below
             t = {"name": str(req["from"]), "cpu": 0, "mem_gib": 0, "disk_gib": 0}
+        elif pre:  # options.prebuilt: the template's own size, read back below (no sized build for it)
+            t = {"name": pre, "cpu": 0, "mem_gib": 0, "disk_gib": 0}
         else:  # never build a sized template a snapshot create would not use
             t = self.pick_template(req)
         life = int(req.get("life_s") or 3600)
@@ -184,23 +196,37 @@ class E2BProvider(Provider):
             lifecycle["paused_retention"] = max(3600, retention)
         from ..guard import REF_LABEL
 
-        labels = io.labels_of(req)
-        args: dict[str, Any] = dict(template=t["name"], timeout=life, metadata=labels, lifecycle=lifecycle, **self.kw())
-        if labels.get(REF_LABEL):
-            args["idempotency_key"] = labels[REF_LABEL]  # a create retried after a lost answer is not made twice
+        labels = io.create_labels(req)
+        # a create retried after a lost answer is not made twice
+        args: dict[str, Any] = dict(
+            template=t["name"],
+            timeout=life,
+            metadata=labels,
+            lifecycle=lifecycle,
+            idempotency_key=labels[REF_LABEL],
+            **self.kw(),
+        )
+        # deny: the request's hosts (a website case's own) plus options.deny_hosts. package leaves them out of
+        # allow_out (its deny_out 0.0.0.0/0 drops them, though a request by address with an allowed SNI could pass,
+        # so deny_ips stays 0); open puts their IPv4 addresses, resolved here, in deny_out.
+        deny = [str(h).strip().lower() for h in (req.get("deny") or []) + list(self.config.get("deny_hosts") or [])]
+        denied: list[str] = []
         if mode == "none":
             args["allow_internet_access"] = False
         elif mode == "package":
-            args["network"] = {"allow_out": package_hosts(self.config, req), "deny_out": ["0.0.0.0/0"]}
-        elif self.config.get("deny_hosts"):
-            ips = deny_ipv4(self.config["deny_hosts"])
-            if ips:
-                args["network"] = {"deny_out": [ip + "/32" for ip in ips]}
+            allow = [h for h in package_hosts(self.config, req) if h not in deny]
+            args["network"] = {"allow_out": allow, "deny_out": ["0.0.0.0/0"]}
+        elif deny:
+            denied = deny_ipv4(deny)
+            if denied:
+                args["network"] = {"deny_out": [ip + "/32" for ip in denied]}
         try:
             sb = e2b.Sandbox.create(**args)
         except Exception as e:  # noqa: BLE001
             if req.get("from") and "not found" in str(e).lower():
                 raise ProviderError(f"snapshot {req['from']} not found", "image") from None
+            if pre and "not found" in str(e).lower():  # the caller then makes a plain box
+                raise ProviderError(f"prebuilt template {pre} not found", "image") from None
             made = self._find_ref(labels.get(REF_LABEL))  # the box may exist although the call failed
             if made:
                 _safe.cleanup_or_raise(e, made, lambda: e2b.Sandbox.kill(made, **self.kw()))
@@ -214,12 +240,15 @@ class E2BProvider(Provider):
             _safe.cleanup_or_raise(e, sb.sandbox_id, lambda: e2b.Sandbox.kill(sb.sandbox_id, **self.kw()))
             raise
         mem = (info.memory_mb / 1024) if getattr(info, "memory_mb", 0) else t["mem_gib"]
-        return {
+        out = {
             "id": sb.sandbox_id,
             "cpu": getattr(info, "cpu_count", 0) or t["cpu"] or req.get("cpu", 1),
             "mem_gib": int(mem) if mem == int(mem) else round(mem, 3),
             "disk_gib": t.get("disk_gib") or req.get("disk_gib", 0),
         }
+        if req.get("deny"):
+            out["deny_ips"] = len(denied)  # how many addresses the firewall drops (0 in package mode)
+        return out
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         e2b = _sdk()
@@ -245,9 +274,9 @@ class E2BProvider(Provider):
 
     def op_put(self, req: dict) -> dict:
         sb = self.connect(str(req["id"]))
-        data, is_dir = io.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = io.pack_req(req, self.config)
         tgz = io.tmp_name()
-        timeout = min(900.0, 120.0 + 2.0 * len(data) / (1 << 20))  # big tarballs outlast the SDK default
+        timeout = upload_timeout(self.config, len(data))  # big tarballs outlast the SDK default
         io.retry(lambda: sb.files.write(tgz, data, user=self.user, request_timeout=timeout))
         name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
         code, _, err = self.run(sb, io.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name), 600)
@@ -317,6 +346,8 @@ class E2BProvider(Provider):
         return None
 
     def op_list(self, req: dict) -> dict:
+        if req.get("snapshots"):
+            return self.list_snapshots(io.labels_of(req))
         e2b = _sdk()
         want = io.labels_of(req)
         q = e2b.SandboxQuery(metadata=want or None, state=[e2b.SandboxState.RUNNING, e2b.SandboxState.PAUSED])
@@ -338,11 +369,44 @@ class E2BProvider(Provider):
         return {}
 
     def op_snapshot(self, req: dict) -> dict:
+        """create_snapshot saves in the call (E2B pauses the box while it saves memory and disk, then it runs on),
+        so `start` answers ready at once and the wait form ({"id","snapshot"}) only reads the snapshot back. The
+        name carries the request's install and folder labels, the time and its tail (io.snap_name): E2B keeps no
+        labels on snapshots, and `list` with "snapshots" reads them back from it."""
+        if req.get("snapshot") and not req.get("start"):
+            name = str(req["snapshot"])
+            if not self._snapshots(name):
+                raise ProviderError(f"snapshot {name} is not listed: it never got saved", "image")
+            return {"snapshot": name, "ready": True}
         sb = self.connect(str(req["id"]))
-        sid = getattr(sb.create_snapshot(), "snapshot_id", "") or ""
+        name = io.snap_name(io.labels_of(req), req.get("tail"))
+        sid = getattr(sb.create_snapshot(name=name), "snapshot_id", "") or ""
         if not sid:
             raise ProviderError("create_snapshot returned no snapshot id", "other")
-        return {"snapshot": sid}
+        return {"snapshot": sid, "ready": True} if req.get("start") else {"snapshot": sid}
+
+    def _snapshots(self, name: str | None = None) -> list:
+        e2b, out = _sdk(), []
+        pager = e2b.Sandbox.list_snapshots(name=name, **self.kw()) if name else e2b.Sandbox.list_snapshots(**self.kw())
+        while pager.has_next:
+            out += list(pager.next_items())
+        return out
+
+    def list_snapshots(self, want: dict) -> dict:
+        """The snapshots this provider named (io.snap_name), filtered on the install and folder labels asked for
+        (8 characters ride in the name); other labels of the request (an owner mark) do not apply to snapshots."""
+        out = []
+        for s in self._snapshots():
+            sid = str(getattr(s, "snapshot_id", "") or "")
+            labels, created = {}, ""
+            for n in [sid, *(getattr(s, "names", None) or [])]:
+                labels, created = io.snap_labels(n)
+                if labels:
+                    break
+            if not labels or any(want.get(k) and io._id8(want[k]) != labels[k] for k in ("install", "folder")):
+                continue
+            out.append({"name": sid, "created": created, "state": "active", "labels": labels})
+        return {"snapshots": out}
 
     def op_drop_snapshot(self, req: dict) -> dict:
         _sdk().Sandbox.delete_snapshot(str(req["snapshot"]), **self.kw())  # False = already gone: success
@@ -428,6 +492,14 @@ def _seconds_left(end_at: Any) -> int | None:
     if end_at.tzinfo is None:
         end_at = end_at.replace(tzinfo=timezone.utc)
     return int((end_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def upload_timeout(config: dict, size: int) -> float:
+    """Seconds one files.write of size bytes may take: options.upload_timeout_s (default 120) plus
+    options.upload_s_per_mib (default 2) per MiB, at most options.upload_timeout_max_s (default 900, 0 = no cap)."""
+    t = float(config.get("upload_timeout_s", 120)) + float(config.get("upload_s_per_mib", 2)) * size / (1 << 20)
+    cap = float(config.get("upload_timeout_max_s", 900))
+    return min(t, cap) if cap > 0 else t
 
 
 def _iso(t: Any) -> str:

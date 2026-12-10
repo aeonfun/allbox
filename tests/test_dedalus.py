@@ -24,6 +24,7 @@ class Org:
         self.idem_seen: dict[str, str] = {}
         self.exec_result = lambda argv, stdin: (0, "allbox-ready\n", "")
         self.fail_create_once = False
+        self.limit = None
 
     def __call__(self, method, path, q, body):
         p = path.removeprefix("/v1")
@@ -41,6 +42,10 @@ class Org:
                 "created_at": "2026-01-01T00:00:00Z",
             }
             return 200, self.machines[mid]
+        if p == "/organization/autoresizing":
+            if self.limit is None:
+                return 404, {"error_code": "RESOURCE_NOT_FOUND", "message": "no plan"}
+            return 200, {"effective_cpu_max_vcpu": self.limit[0], "effective_memory_max_mib": self.limit[1]}
         if p == "/machines" and method == "GET":
             return 200, {"items": list(self.machines.values())}
         parts = p.split("/")
@@ -265,3 +270,78 @@ def test_record_file_is_private(prov):
 
     prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
     assert stat.S_IMODE(os.stat(prov._record_path()).st_mode) == 0o600
+
+
+# ---- nimrod adapter parity
+
+
+def test_plan_limit_is_a_size_error_before_create(prov):
+    prov.org.limit = (4, 8192)
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 8, "mem_gib": 4, "labels": {"a": "1"}})
+    assert ei.value.kind == "size" and prov.org.machines == {}
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 2, "mem_gib": 16, "labels": {"a": "1"}})
+    assert ei.value.kind == "size"
+    assert prov.call("create", {"cpu": 4, "mem_gib": 8, "labels": {"a": "1"}})["cpu"] == 4
+
+
+def test_prebuilt_image_and_probe_files(prov):
+    prov.config = {"prebuilt": {"lean": "img-lean"}}
+    prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"a": "1"}, "prebuilt": "lean"})
+    posts = [c for c in prov.http.calls if c["method"] == "POST" and c["url"].endswith("/v1/machines")]
+    assert posts[-1]["body"]["image_id"] == "img-lean"
+    prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"a": "1"}, "prebuilt": "lean", "image": "img-x"})
+    posts = [c for c in prov.http.calls if c["method"] == "POST" and c["url"].endswith("/v1/machines")]
+    assert posts[-1]["body"]["image_id"] == "img-x"
+    for f in ("/usr/bin/tr", "/usr/bin/mv", "/usr/bin/head", "/usr/bin/tar"):
+        assert f in D.PROBE
+
+
+def test_kind_of_parity():
+    assert D.kind_of(400, "AUTH_REQUIRED", "") == "auth"
+    assert D.kind_of(400, "BETA_ACCESS_REQUIRED", "") == "auth"
+    assert D.kind_of(403, "", "autoresizing is off for this org") == "other"
+    assert D.kind_of(403, "", "nope") == "auth"
+
+
+def test_list_sleeping_box_has_stopped_and_snapshots_empty(prov):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"a": "1"}})
+    prov.org.machines[out["id"]]["status"] = {"phase": "sleeping", "last_transition_at": "2026-12-09T01:00:00Z"}
+    (b,) = prov.call("list", {"labels": {"a": "1"}})["boxes"]
+    assert b["state"] == "sleeping" and b["stopped"] == "2026-12-09T01:00:00Z"
+    assert prov.call("list", {"snapshots": True, "labels": {}}) == {"snapshots": []}
+
+
+def test_get_file_refuses_directory(prov, tmp_path):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"a": "1"}})
+    prov.org.exec_result = lambda argv, stdin: (0, "DIR\n", "")
+    with pytest.raises(ProviderError) as ei:
+        prov.call("get", {"id": out["id"], "remote": "/work/d", "local": str(tmp_path / "d"), "file": True})
+    assert ei.value.kind == "bad_request" and "regular file" in str(ei.value)
+
+
+def test_invalid_state_execution_is_outage(prov):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": {"a": "1"}})
+    real = prov.org.__call__
+
+    def patched(method, path, q, body):
+        st, b = real(method, path, q, body)
+        if "/executions/" in path and not path.endswith("/output") and method == "GET":
+            b = {**b, "status": "failed", "error_code": "INVALID_STATE", "exit_code": None}
+        return st, b
+
+    prov.http.handler = patched
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": out["id"], "cmd": "true", "timeout_s": 5})
+    assert ei.value.kind == "outage"
+
+
+def test_create_answers_whole_sizes_as_ints(prov):
+    """nimrod decodes the sizes into Go ints, which reject 2.0; a part size stays a float."""
+    import json
+
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert json.dumps({k: out[k] for k in ("cpu", "mem_gib", "disk_gib")}) == '{"cpu": 2, "mem_gib": 4, "disk_gib": 10}'
+    out = prov.call("create", {"cpu": 0.3, "mem_gib": 1.5, "labels": LABELS})
+    assert (out["cpu"], out["mem_gib"]) == (0.5, 1.5)

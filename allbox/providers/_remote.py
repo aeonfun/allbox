@@ -8,16 +8,13 @@ key files made here (no agent, no user ssh config).
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import os
-import posixpath
 import re
 import shlex
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import threading
 import time
@@ -27,14 +24,12 @@ from pathlib import Path
 
 from .. import NAME, config, keys
 from ..contract import CAP, OutputFn, ProviderError, cap_text, classify
+from ._boxio import MKWORK as MKWORK  # one copy of the tar and prebuilt helpers, shared with the SDK providers
+from ._boxio import pack as pack
+from ._boxio import pack_remote_cmd, pack_req, unpack_local, unpack_remote_cmd
+from ._boxio import prebuilt_ref as prebuilt_ref
 
 USER_AGENT = f"{NAME}-client"  # some provider CDNs refuse Python-urllib's default agent (Cloudflare 1010)
-
-# Shell that makes /work and hands it to the user exec runs as (run once at create).
-MKWORK = (
-    'if [ -d /work ] && [ -w /work ]; then :; elif [ "$(id -u)" = 0 ]; then mkdir -p /work; '
-    'else sudo -n mkdir -p /work && sudo -n chown "$(id -u):$(id -g)" /work; fi'
-)
 
 # What ssh itself prints when the way to the box failed (exit 255), not the command.
 SSH_FAIL = re.compile(
@@ -341,8 +336,9 @@ class Ssh:
             e += f"\n[timed out after {t}s]"
         return {"exit": code, "stdout": cap_text(out), "stderr": cap_text(e)}
 
-    def put(self, req: dict) -> dict:
-        data, is_dir = pack(str(req["local"]), req.get("skip"))
+    def put(self, req: dict, config: dict | None = None) -> dict:
+        """config: the provider's options (put_never); the request's cache fields are used too (pack_req)."""
+        data, is_dir = pack_req(req, config)
         tgz = f"/tmp/.{NAME}-{os.urandom(6).hex()}.tgz"
         name = os.path.basename(str(req["local"]).rstrip("/"))
         cmd = f"cat > {tgz} && {{ {unpack_remote_cmd(tgz, str(req['remote']), is_dir, name)}; }}"
@@ -365,6 +361,19 @@ class Ssh:
                 raise ProviderError(keys.scrub(f"get {remote}: copy failed (exit {code}): {e}"), kind)
             is_dir = err.strip().endswith(b"DIR")
             unpack_local(dl, str(req["local"]), is_dir, os.path.basename(remote.rstrip("/")))
+        return {}
+
+    def get_file(self, req: dict) -> dict:
+        """get with "file": true: one regular file (symlinks followed) copied with scp (SFTP), no shell or tar
+        in the box. Anything but a regular file fails (scp without -r refuses a folder)."""
+        remote, local = str(req["remote"]), str(req["local"])
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        argv = ["scp", "-q", *ssh_opts(self.key, self.known_hosts), f"{self.user}@{self.host}:{remote}", local]
+        code, _, err = self.runner(argv, 1800, None, None)
+        if code:
+            e = err.decode("utf-8", "replace").strip()[-300:]
+            kind = "transfer" if code in (124, 255) and (code == 124 or SSH_FAIL.search(e)) else "other"
+            raise ProviderError(keys.scrub(f"get {remote}: scp failed (exit {code}): {e}"), kind)
         return {}
 
 
@@ -424,83 +433,6 @@ def shell_cmd(cmd: str, cwd: str | None, env: dict | None) -> str:
     if cwd:
         pre += f"cd {shlex.quote(cwd)} && "
     return pre + cmd
-
-
-def _skipped(rel: str, skip: list | None) -> bool:
-    if not skip:
-        return False
-    rel = posixpath.normpath(rel.replace(os.sep, "/"))
-    for s in skip:
-        s = posixpath.normpath(str(s).strip().strip("/") or ".")
-        if s not in (".", "..") and (rel == s or rel.startswith(s + "/")):
-            return True
-    return False
-
-
-def pack(local: str, skip: list | None = None) -> tuple[bytes, bool]:
-    """local as one tar.gz: a directory's contents (minus skip paths) or one file."""
-    p = Path(local)
-    if not p.exists():
-        raise ProviderError(f"no such local path: {local}", "bad_request")
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as t:
-        if p.is_dir():
-            for c in sorted(p.iterdir()):
-                t.add(str(c), arcname=c.name, filter=lambda ti: None if _skipped(ti.name, skip) else ti)
-        else:
-            t.add(str(p), arcname=p.name)
-    return buf.getvalue(), p.is_dir()
-
-
-def unpack_remote_cmd(tgz: str, remote: str, is_dir: bool, name: str) -> str:
-    q, t = shlex.quote(remote), shlex.quote(tgz)
-    if is_dir:
-        return f"mkdir -p {q} && tar --no-same-owner -xzf {t} -C {q} && rm -f {t}"
-    d = shlex.quote(os.path.dirname(remote) or "/")
-    return f'set -e; x=$(mktemp -d); tar --no-same-owner -xzf {t} -C "$x"; mkdir -p {d}; mv "$x"/{shlex.quote(name)} {q}; rm -rf "$x" {t}'
-
-
-def pack_remote_cmd(remote: str, tgz: str) -> str:
-    q = remote.rstrip("/") or "/"
-    qq, tq = shlex.quote(q), shlex.quote(tgz)
-    return (
-        f"set -e; test -e {qq}; "
-        f"if [ -d {qq} ]; then tar -czf {tq} -C {qq} .; "
-        f"else tar -czf {tq} -C {shlex.quote(os.path.dirname(q) or '/')} {shlex.quote(os.path.basename(q))}; fi; "
-        f"if [ -d {qq} ]; then echo DIR; else echo FILE; fi"
-    )
-
-
-def unpack_local(data: bytes | str | Path, local: str, is_dir: bool, name: str) -> None:
-    """Unpack a tar.gz (bytes, or a path to the file) to local: a directory merges in, a file lands at local."""
-    dst = Path(local)
-    src = {"fileobj": io.BytesIO(data)} if isinstance(data, bytes) else {"name": str(data)}
-    with tempfile.TemporaryDirectory() as tmp, tarfile.open(mode="r:gz", **src) as t:
-        try:
-            t.extractall(tmp, filter="data")
-        except TypeError:  # Python < 3.10.12 has no filter
-            for m in t.getmembers():
-                if m.name.startswith("/") or ".." in m.name.split("/"):
-                    raise ProviderError(f"unsafe path in archive: {m.name}", "transfer") from None
-            t.extractall(tmp)
-        if is_dir:
-            dst.mkdir(parents=True, exist_ok=True)
-            _merge(Path(tmp), dst)
-        else:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(Path(tmp) / name), str(dst))  # move, not rename: tmp may be another disk
-
-
-def _merge(src: Path, dst: Path) -> None:
-    for c in src.iterdir():
-        if c.is_dir() and (dst / c.name).is_dir():
-            _merge(c, dst / c.name)
-        else:
-            if (dst / c.name).is_dir() and not c.is_dir():
-                shutil.rmtree(dst / c.name)
-            elif (dst / c.name).exists() and c.is_dir():
-                (dst / c.name).unlink()
-            shutil.move(str(c), str(dst / c.name))
 
 
 def as_provider_error(e: BaseException, op: str = "") -> ProviderError:

@@ -21,6 +21,9 @@ box, 15m), cli.
 - Life: native_ttl is False, so the host's reaper stops the box at its TTL (testbox stop). The warmup's idle
   timeout is a backstop that never runs past the TTL (life_s rounded down to minutes, at least 1); the
   workflow's timeout-minutes (120 in the template) is the hard end. network open only (an Actions runner).
+- get with "file": true is `testbox download` (scp) of that one path alone (no box shell or tar); anything
+  but a regular file fails. create ignores a "prebuilt" name (the workflow's runner image is the only image;
+  a prebuilt image is a cache) and refuses "image" and "from". list {"snapshots": true} = [] (none here).
 - exec env goes in its own file next to the script (both in a fresh 0700 dir in the box), sourced and removed
   before the command: no value is ever on a command line or in the CLI's argv.
 - Price (www.blacksmith.sh/pricing, checked 2026-12-09): x64 $0.004 a minute per 2 vCPU = 0.12 per
@@ -390,7 +393,7 @@ class BlacksmithProvider(Provider):
 
     def op_put(self, req: dict) -> dict:
         bid = self.check_id(str(req["id"]))
-        data, is_dir = R.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = R.pack_req(req, self.config)
         tgz = f".{LABEL}-{secrets.token_hex(6)}.tgz"
         name = os.path.basename(str(req["local"]).rstrip("/"))
         cmd = R.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name)
@@ -408,6 +411,8 @@ class BlacksmithProvider(Provider):
     def op_get(self, req: dict) -> dict:
         bid = self.check_id(str(req["id"]))
         remote = str(req["remote"])
+        if req.get("file"):
+            return self.get_file(bid, remote, str(req["local"]))
         tgz = f"/var/tmp/{LABEL}-{secrets.token_hex(6)}.tgz"
         q = shlex.quote(remote.rstrip("/") or "/")
         code, out, err = self.run_box(bid, f"test -e {q} || exit {NO_PATH}; " + R.pack_remote_cmd(remote, tgz), 1800)
@@ -428,6 +433,21 @@ class BlacksmithProvider(Provider):
             shutil.rmtree(tmp, ignore_errors=True)
         return {}
 
+    def get_file(self, bid: str, remote: str, local: str) -> dict:
+        """get with "file": true: `testbox download` (scp) of the one path, no box shell or tar. Anything but a
+        regular file fails (bad_request), and nothing is written to local then."""
+        tmp = tempfile.mkdtemp(prefix=f"{LABEL}-bs-get-")
+        try:
+            got = os.path.join(tmp, "f")
+            self.download(bid, os.path.normpath(remote), got)
+            if not os.path.isfile(got) or os.path.islink(got):
+                raise ProviderError(keys.scrub(f"get {remote}: not a regular file"), "bad_request")
+            os.makedirs(os.path.dirname(os.path.abspath(local)), exist_ok=True)
+            shutil.move(got, local)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return {}
+
     def op_destroy(self, req: dict) -> dict:
         bid = self.check_id(str(req["id"]))
         last = ""
@@ -443,6 +463,8 @@ class BlacksmithProvider(Provider):
         raise self.fail(f"testbox stop {bid}", last)
 
     def op_list(self, req: dict) -> dict:
+        if req.get("snapshots"):
+            return {"snapshots": []}  # a Testbox has no snapshots
         want = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         code, out, err = self.bs("testbox", "list", timeout=60)
         if code:

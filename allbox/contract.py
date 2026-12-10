@@ -60,6 +60,7 @@ DEFAULT_PACKAGE_HOSTS = [
     "sum.golang.org",
     "go.dev",
     "dl.google.com",
+    "vuln.go.dev",
     "repo1.maven.org",
     "repo.maven.apache.org",
     "services.gradle.org",
@@ -80,6 +81,7 @@ DEFAULT_PACKAGE_HOSTS = [
     "objects.githubusercontent.com",
     "raw.githubusercontent.com",
     "release-assets.githubusercontent.com",
+    "gitlab.com",
     "registry-1.docker.io",
     "auth.docker.io",
     "production.cloudflare.docker.com",
@@ -90,6 +92,10 @@ DEFAULT_PACKAGE_HOSTS = [
     "security.debian.org",
     "archive.ubuntu.com",
     "security.ubuntu.com",
+    "binaries.soliditylang.org",
+    "foundry.paradigm.xyz",
+    "api.osv.dev",
+    "storage.googleapis.com",
 ]
 
 _HOST = re.compile(r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$")
@@ -202,7 +208,21 @@ class Provider:
             raise ProviderError(f"{self.name}: op {op!r} not supported", "unsupported")
         if op == "exec":
             return fn(req, on_output=on_output) or {}
-        return fn(req) or {}
+        out = fn(req) or {}
+        return whole_sizes(out) if op == "create" else out
+
+
+SIZE_KEYS = ("cpu", "mem_gib", "disk_gib")
+
+
+def whole(v):
+    """A whole float as an int (2.0 -> 2); anything else as is."""
+    return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+def whole_sizes(out: dict) -> dict:
+    """A create answer with whole sizes as ints: a host decoding them into int fields (nimrod's Go side) rejects 2.0."""
+    return {**out, **{k: whole(out[k]) for k in SIZE_KEYS if k in out}}
 
 
 def package_hosts(options: dict, req: dict | None = None) -> list[str]:
@@ -260,6 +280,8 @@ def classify(e: BaseException) -> str:
                 "403",
                 "forbidden",
                 "invalid api key",
+                "invalidauth",
+                "invalid auth",
                 "invalid credentials",
                 "permissiondenied",
             ),
@@ -267,10 +289,33 @@ def classify(e: BaseException) -> str:
         ("credit", ("credit", "balance", "payment", "402", "insufficient funds")),
         ("rate", ("ratelimit", "rate limit", "429", "too many requests")),
         ("quota", ("quota", "concurrent", "maximum number", "limit reached")),
-        ("image", ("template not found", "snapshot not found", "image not found", "no such image", "unknown template")),
+        (
+            "image",
+            (
+                "templateexception",
+                "template not found",
+                "snapshot not found",
+                "image not found",
+                "no such image",
+                "unknown template",
+            ),
+        ),
         ("gone", ("notfound", "not found", "404", "does not exist", "no longer")),
         ("size", ("exceeds maximum", "too large", "per sandbox", "per-sandbox", "invalidresourceconfig")),
-        ("outage", ("unavailable", "502", "503", "504", "timed out", "timeout", "connection", "internal server")),
+        (
+            "outage",
+            (
+                "capacityunavailable",
+                "unavailable",
+                "502",
+                "503",
+                "504",
+                "timed out",
+                "timeout",
+                "connection",
+                "internal server",
+            ),
+        ),
     ]
     for kind, keys in rules:
         if any(_has(t, k) for k in keys):

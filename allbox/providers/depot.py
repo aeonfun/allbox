@@ -9,14 +9,18 @@ See docs/providers/depot.md.
 - Depot keeps no labels, only a name and an env map. The owner id and the ref go in the box name
   (`<name>--<owner>--<ref>`), user labels in env ALLBOX_LABELS (JSON). `list` reads the labels back from the name,
   so the host's live check (rm, extend, reaper) refuses a box whose name does not match its ledger row. Boxes
-  whose name is not in that shape are listed with no labels and every op on them is refused.
+  whose name is not in that shape are listed with no labels and every op on them is refused. A plug-in caller that
+  sends its own labels with no owner or ref (nimrod) gets options.owner (else PLUGIN_OWNER) and a random ref.
+- create with `prebuilt` uses the image options.prebuilt maps it to (Depot's own registry only); put takes the
+  request's cache/cache_keep and options.put_never (_boxio.pack_req).
 - life_s = timeoutMinutes (Depot ends the box then, 24 h max); extend = SetSandboxTimeout, counted from now.
 - network: no egress control in the API, so only "open" is declared. Boxes stay off the org's tailnet and the
   Depot Cache env (a token that reads and writes the org cache) is left out unless options.depot_cache is true.
 - Sizes: 2 to 64 vCPU, at most 4 GiB memory per vCPU (the vCPUs are raised to fit the memory), disk floor 150 GiB.
 - exec runs `/usr/bin/timeout -k 10 S /bin/bash -lc CMD` (exit 124 past timeout_s), output streamed.
 - snapshot keeps the home dir and /workspace only (not /work, not /tmp); create with `from` restores it into a new
-  box. The API has no snapshot delete, so there is no drop_snapshot.
+  box. It saves in the call, so a `start` request is answered saved (no "ready" field). The API has no snapshot
+  delete or list, so there is no drop_snapshot and `list` with "snapshots" answers boxes (read as none).
 - Billed per vCPU second only (memory and disk free). Most expensive per vCPU.
 """
 
@@ -25,6 +29,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import shlex
 import struct
@@ -84,11 +89,21 @@ class RpcError(ProviderError):
         self.code = code
 
 
-def box_name(name: str, labels: dict) -> str:
-    """The Depot name that carries owner and ref (Depot has no labels)."""
+# Owner id of boxes made for a plug-in caller that is not the allbox host (it sends its own labels, no owner or
+# ref): options.owner (hex) overrides it. The caller's labels ride in ALLBOX_LABELS as usual.
+PLUGIN_OWNER = "00000000"
+
+
+def box_name(name: str, labels: dict, config: dict | None = None) -> str:
+    """The Depot name that carries owner and ref (Depot has no labels). A request with neither (a plug-in caller
+    such as nimrod) gets options.owner (else PLUGIN_OWNER) and a fresh random ref, so its boxes still carry an
+    allbox name and every later op and list knows them."""
     from ..guard import OWNER_LABEL, REF_LABEL
 
     owner, ref = labels.get(OWNER_LABEL, ""), labels.get(REF_LABEL, "")
+    if not owner and not ref:
+        owner = str((config or {}).get("owner") or PLUGIN_OWNER).lower()
+        ref = os.urandom(6).hex()
     if not (HEX.match(owner) and HEX.match(ref)):
         raise ProviderError("depot create needs the host's owner and ref labels (hex)", "bad_request")
     return f"{name or 'allbox'}{SEP}{owner}{SEP}{ref}"
@@ -122,7 +137,11 @@ class DepotProvider(Provider):
         key_env=["DEPOT_TOKEN"],
         needs=[],
         extra="depot",
-        notes="2 to 64 vCPU, at most 4 GiB per vCPU, 24 h max; labels live in the box name; open network only.",
+        notes=(
+            "2 to 64 vCPU, at most 4 GiB per vCPU, 24 h max; labels live in the box name; open network only. "
+            "create takes prebuilt (options.prebuilt) and from; get takes file (ReadFile, as runner); snapshot saves "
+            "in the call (no drop or list of snapshots)."
+        ),
         price=Price(vcpu_hour=0.18),
     )
 
@@ -304,7 +323,7 @@ class DepotProvider(Provider):
     def op_create(self, req: dict) -> dict:
         need_mode(self.CAPS, req.get("network") or "open")
         labels = io.labels_of(req)
-        name = box_name(str(req.get("name") or ""), labels)
+        name = box_name(str(req.get("name") or ""), labels, self.config)
         from ..guard import MARK_LABEL, OWNER_LABEL, REF_LABEL
 
         user = {k: v for k, v in labels.items() if k not in (MARK_LABEL, OWNER_LABEL, REF_LABEL)}
@@ -332,8 +351,9 @@ class DepotProvider(Provider):
                 body["architecture"] = ARCH[arch]
         else:
             body["architecture"] = ARCH[arch]
-            if req.get("image") or self.config.get("image"):
-                body["runtime"] = {"imageRef": req.get("image") or self.config["image"]}
+            image = req.get("image") or io.prebuilt_ref(self.config, req) or self.config.get("image")
+            if image:  # options.prebuilt maps a create's `prebuilt` name to a Depot image
+                body["runtime"] = {"imageRef": image}
         sb = self._create(body, name)
         sid = sb["sandboxId"]
         try:
@@ -438,7 +458,7 @@ class DepotProvider(Provider):
     def op_put(self, req: dict) -> dict:
         sid = str(req["id"])
         self.get_box(sid)
-        data, is_dir = io.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = io.pack_req(req, self.config)
         tgz = io.tmp_name()
         name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
         try:

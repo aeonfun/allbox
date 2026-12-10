@@ -14,8 +14,12 @@ call whose answer was lost is sent again under the same key and runs once.
 - pause = sleep, resume = wake.
 - exec runs `timeout -k 10 N bash -c CMD` as root in one execution, polled to its end; the API keeps
   64 KiB per stream inline, so bigger output is spooled to guest files and read back (tail kept).
+- create: an ask past the org plan's largest machine (GET /v1/organization/autoresizing) is a size
+  error before any create; options.prebuilt maps a create's "prebuilt" name to an image_id.
+- list: a sleeping machine of ours carries "stopped" (its last transition time); {"snapshots": true} = [].
 - put/get: no file API. A tar.gz moves through executions: base64 on stdin in chunks under the 1 MiB
-  request limit, base64 on stdout in slices under the 64 KiB inline output limit.
+  request limit, base64 on stdout in slices under the 64 KiB inline output limit. get with "file": true
+  has no file API either: the box's tar packs the file, and a directory is refused.
 """
 
 from __future__ import annotations
@@ -31,7 +35,7 @@ import time
 import urllib.parse
 
 from .. import LABEL
-from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, cap_text, need_mode
+from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, cap_text, need_mode, whole
 from . import _remote as R
 
 API = "https://dcs.dedaluslabs.ai"
@@ -42,15 +46,20 @@ MARKER = f"/var/lib/{LABEL}/owner"
 INLINE_MAX = 60 << 10
 PUT_CHUNK = 512 << 10
 GET_CHUNK = 48 << 10
-PROBE = (
-    "for f in /bin/bash /usr/bin/timeout /usr/bin/stat /usr/bin/base64 /usr/bin/gzip /usr/bin/tar; do "
-    '[ -e "$f" ] || continue; cat "$f" >/dev/null || exit 126; done'
+# Programs every box command and file move needs, read whole at create: a guest whose disk fails reads of
+# them (Input/output error, seen on Dedalus) is found then, not in the middle of a run.
+PROBE_FILES = (
+    "/bin/bash /usr/bin/timeout /usr/bin/stat /usr/bin/cat /usr/bin/head /usr/bin/tail /usr/bin/base64 "
+    "/usr/bin/gzip /usr/bin/tr /usr/bin/mkdir /usr/bin/rm /usr/bin/mv /usr/bin/tar"
 )
+PROBE = f'for f in {PROBE_FILES}; do [ -e "$f" ] || continue; cat "$f" >/dev/null || exit 126; done'
 
 
 def kind_of(status: int, code: str, msg: str) -> str:
     code = (code or "").upper()
-    if status in (401, 403) and "RESIZ" not in code:
+    if status in (401, 403) and "RESIZ" not in code and "resiz" not in (msg or "").lower():
+        return "auth"
+    if code in ("AUTH_REQUIRED", "BETA_ACCESS_REQUIRED"):
         return "auth"
     if status == 402:
         return "credit"
@@ -226,7 +235,7 @@ class DedalusProvider(Provider):
             self.sleep(max(delay, (ex.get("retry_after_ms") or 0) / 1000))
             delay = min(delay * 1.5, 2.0)
             ex = self.api("GET", f"{base}/{eid}")
-        if ex.get("error_code") and not ex.get("started_at"):
+        if ex.get("error_code") == "INVALID_STATE" or (ex.get("error_code") and not ex.get("started_at")):
             raise ProviderError(
                 f"dedalus exec on {mid}: {ex.get('status')} {ex.get('error_code')}: {ex.get('error_message', '')}",
                 "outage",
@@ -234,7 +243,7 @@ class DedalusProvider(Provider):
         out = self.api("GET", f"{base}/{eid}/output")
         so, se = str(out.get("stdout") or ""), str(out.get("stderr") or "")
         if ex.get("status") == "expired":
-            return 124, so, se
+            return 124, so, se + "\n[dedalus stopped the command at its timeout_ms]"
         if ex.get("signal"):
             return 128 + int(ex["signal"]), so, se
         code = ex.get("exit_code")
@@ -338,7 +347,14 @@ class DedalusProvider(Provider):
             "storage_gib": disk,
             "autosleep": f"{max(60, int(self.config.get('autosleep_s') or 1800))}s",
         }
-        image = req.get("image") or self.config.get("image")
+        lim = self.plan_limit()
+        if lim and (cpu > lim[0] or mem_mib > lim[1] * 1024):
+            raise ProviderError(
+                f"a box of {cpu:g} vCPU / {mem_mib / 1024:g} GiB is past the plan's largest "
+                f"({lim[0]:g} vCPU / {lim[1]:g} GiB)",
+                "size",
+            )
+        image = req.get("image") or R.prebuilt_ref(self.config, req) or self.config.get("image")
         if image:
             body["image_id"] = image
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
@@ -372,7 +388,20 @@ class DedalusProvider(Provider):
         if created:
             self._record({"id": mid, "created": created})
         mem = int(m.get("memory_mib") or mem_mib)
-        return {"id": mid, "cpu": float(m.get("vcpu") or cpu), "mem_gib": mem / 1024, "disk_gib": disk}
+        return {"id": mid, "cpu": whole(float(m.get("vcpu") or cpu)), "mem_gib": whole(mem / 1024), "disk_gib": disk}
+
+    def plan_limit(self) -> tuple[float, float] | None:
+        """The org's largest machine (vCPU, GiB) read live, or None when it cannot be read (auth fails)."""
+        try:
+            r = self.api("GET", "/v1/organization/autoresizing", timeout=20)
+        except ProviderError as e:
+            if e.kind == "auth":
+                raise
+            return None
+        cpu, mem = r.get("effective_cpu_max_vcpu"), r.get("effective_memory_max_mib")
+        if not cpu or not mem:
+            return None
+        return float(cpu), float(mem) / 1024
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         mid = str(req["id"])
@@ -410,7 +439,7 @@ class DedalusProvider(Provider):
 
     def op_put(self, req: dict) -> dict:
         mid = str(req["id"])
-        data, is_dir = R.pack(str(req["local"]), req.get("skip"))
+        data, is_dir = R.pack_req(req, self.config)
         self.wake(mid)
         tgz = f"{SPOOL}/put-{secrets.token_hex(6)}.tgz"
         name = os.path.basename(str(req["local"]).rstrip("/"))
@@ -438,6 +467,12 @@ class DedalusProvider(Provider):
             raise ProviderError(f"get {remote}: no such path in the box", "bad_request")
         if code:
             raise ProviderError(f"get {remote}: packing failed (exit {code}): {err.strip()[-300:]}", "other")
+        if req.get("file") and out.strip().endswith("DIR"):  # no file API: tar it, but only a regular file
+            try:
+                self.sh(mid, f"rm -f {tgz}")
+            except ProviderError:
+                pass
+            raise ProviderError(f"get {remote}: a directory, not a regular file", "bad_request")
         try:
             data = self.read_remote(mid, tgz)
         finally:
@@ -490,6 +525,8 @@ class DedalusProvider(Provider):
         return {}
 
     def op_list(self, req: dict) -> dict:
+        if req.get("snapshots"):
+            return {"snapshots": []}  # no snapshots here
         want = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         recs = self.records()
         boxes = []
@@ -501,7 +538,19 @@ class DedalusProvider(Provider):
                 labels = {}
             if not all(labels.get(k) == v for k, v in want.items()):
                 continue
-            boxes.append({"id": mid, "labels": labels, "created": m.get("created_at", ""), "state": self.phase(m)})
+            b = {"id": mid, "labels": labels, "created": m.get("created_at", ""), "state": self.phase(m)}
+            if b["state"] == "sleeping" and rec:  # asleep: no compute billed since then
+                t = (m.get("status") or {}).get("last_transition_at")
+                if not t:
+                    try:
+                        t = (self.api("GET", f"/v1/machines/{urllib.parse.quote(mid)}").get("status") or {}).get(
+                            "last_transition_at"
+                        )
+                    except ProviderError:
+                        t = ""
+                if t:
+                    b["stopped"] = t
+            boxes.append(b)
         return {"boxes": boxes}
 
     def op_extend(self, req: dict) -> dict:

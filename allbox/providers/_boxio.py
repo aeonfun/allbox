@@ -7,6 +7,8 @@ put local=/a/dir remote=/work/x -> /work/x holds dir's contents; a file lands at
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import io
 import os
 import posixpath
@@ -17,6 +19,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,17 @@ TRANSFER_OPS = ("put", "get")
 
 def labels_of(req: dict) -> dict[str, str]:
     return {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
+
+
+def create_labels(req: dict) -> dict[str, str]:
+    """A create's labels plus a fresh allbox-ref when it has none (a plug-in caller such as nimrod sends none), so
+    a create that fails after the box was made (a wait that ran out) still finds that box by its ref and deletes it."""
+    from ..guard import REF_LABEL
+
+    labels = labels_of(req)
+    if not labels.get(REF_LABEL):
+        labels[REF_LABEL] = os.urandom(6).hex()
+    return labels
 
 
 def matches(have: dict | None, want: dict[str, str]) -> bool:
@@ -124,19 +138,178 @@ def _skipped(rel: str, skip: list | None) -> bool:
     return False
 
 
-def pack(local: str, skip: list | None = None) -> tuple[bytes, bool]:
-    """local as one tar.gz: a folder's contents (minus skip paths) or one file. Returns (data, is_dir)."""
+def _never(rel: str, never: list | None) -> bool:
+    """rel holds one of never's folder paths (e.g. a/b) at any depth: a folder no box ever gets."""
+    parts = Path(rel.replace(os.sep, "/")).parts
+    for n in never or []:
+        np = tuple(x for x in str(n).strip("/").split("/") if x)
+        if np and any(parts[i : i + len(np)] == np for i in range(len(parts) - len(np) + 1)):
+            return True
+    return False
+
+
+def pack(
+    local: str, skip: list | None = None, cache: str | None = None, keep: int = 0, never: list | None = None
+) -> tuple[bytes, bool]:
+    """local as one tar.gz: a folder's contents (minus skip paths) or one file. Returns (data, is_dir).
+
+    never (options.put_never): folder paths left out at any depth of a folder put; a put of a path inside one
+    is refused. cache + keep (a folder put's "cache" and "cache_keep" fields): the tarball is kept in the cache
+    folder named by pack_digest and reused for a put of the same bytes; the newest keep stay. A cache that
+    cannot be read or written is skipped."""
     p = Path(local)
     if not p.exists():
         raise ProviderError(f"no such local path: {local}", "bad_request")
+    if never and _never(str(p.resolve()), never):
+        raise ProviderError(f"{local} is in a put_never folder: never put in a box", "bad_request")
+    if cache and int(keep or 0) > 0 and p.is_dir():
+        key: Path | None
+        try:
+            key = Path(cache, pack_digest(p, skip, never) + ".tgz")
+            if key.is_file():
+                os.utime(key)
+                return key.read_bytes(), True
+        except OSError:
+            key = None
+        data, is_dir = pack(local, skip, never=never)
+        if key is not None:
+            _cache_put(key, data, int(keep))
+        return data, is_dir
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
         if p.is_dir():
             for c in sorted(p.iterdir()):
-                t.add(str(c), arcname=c.name, filter=lambda ti: None if _skipped(ti.name, skip) else ti)
+                t.add(
+                    str(c),
+                    arcname=c.name,
+                    filter=lambda ti: None if _skipped(ti.name, skip) or _never(ti.name, never) else ti,
+                )
         else:
             t.add(str(p), arcname=p.name)
     return buf.getvalue(), p.is_dir()
+
+
+def pack_req(req: dict, config: dict | None = None) -> tuple[bytes, bool]:
+    """pack() for a put request: its skip, cache and cache_keep fields, and the provider's options.put_never."""
+    return pack(
+        str(req["local"]),
+        req.get("skip"),
+        req.get("cache"),
+        int(req.get("cache_keep") or 0),
+        (config or {}).get("put_never"),
+    )
+
+
+def pack_digest(p: Path, skip: list | None, never: list | None = None) -> str:
+    """sha256 of every member pack() puts of folder p, in its order: path, type, mode, bytes, link target (the
+    same filter, so equal digests mean an equal tarball but for file times)."""
+    h = hashlib.sha256()
+
+    def walk(path: Path, rel: str) -> None:
+        if _skipped(rel, skip) or _never(rel, never):
+            return
+        st = path.lstat()
+        h.update(f"{rel}\0{st.st_mode:o}\0".encode())
+        if path.is_symlink():
+            h.update(os.readlink(path).encode() + b"\0")
+        elif path.is_dir():
+            for c in sorted(os.listdir(path)):
+                walk(path / c, f"{rel}/{c}")
+        elif path.is_file():
+            h.update(f"{st.st_size}\0".encode())
+            with open(path, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+        h.update(b"\1")
+
+    for c in sorted(p.iterdir()):
+        walk(c, c.name)
+    return h.hexdigest()
+
+
+CACHE_PART_AGE = 3600  # a cache .part file older than this (seconds) is a write that died
+
+
+def _cache_put(key: Path, data: bytes, keep: int) -> None:
+    """Write key (atomic rename), then drop all but the newest keep tarballs and old .part files. Errors skipped."""
+    tmp = None
+    try:
+        key.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=key.parent, suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, key)
+            tmp = None
+        finally:
+            if tmp is not None:
+                Path(tmp).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    def age(q: Path) -> float:
+        try:
+            return q.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    try:
+        for q in sorted(key.parent.glob("*.tgz"), key=age, reverse=True)[keep:]:
+            q.unlink(missing_ok=True)
+        cut = time.time() - CACHE_PART_AGE
+        for q in key.parent.glob("*.part"):
+            if age(q) < cut:
+                q.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- create from a prebuilt image, snapshot names
+
+
+def prebuilt_ref(config: dict, req: dict) -> str:
+    """The provider's own image for the create request's `prebuilt` name, from options.prebuilt (name -> ref):
+    "" when the request names none, starts from a snapshot or a registry image, or the name is not mapped (then
+    the box is the plain base: a prebuilt image is only a cache)."""
+    name = str((req or {}).get("prebuilt") or "")
+    if not name or req.get("from") or req.get("image"):
+        return ""
+    ref = (config.get("prebuilt") or {}).get(name, "")
+    return ref.strip() if isinstance(ref, str) else ""
+
+
+SNAP_PREFIX = "allbox-snap-"
+_SNAP = re.compile(r"^([a-z0-9]{8})-([a-z0-9]{8})-([0-9a-f]{8})-([0-9a-f]{8})$")
+
+
+def _id8(v) -> str:
+    """The first 8 of a label value's [a-z0-9] characters, padded with 0 (fits every provider's name rules)."""
+    return (re.sub(r"[^a-z0-9]", "", str(v or "").lower()) + "00000000")[:8]
+
+
+def snap_name(labels: dict | None, tail: str | None, now: float | None = None, prefix: str = SNAP_PREFIX) -> str:
+    """A snapshot name that carries its labels, for providers with no labels on snapshots:
+    PREFIX + install8-folder8-<created, unix seconds hex>-tail. tail is the request's 8 hex (the core logs it
+    before the call, so a save made after a failed request is still known), else random."""
+    lab = labels or {}
+    tail = str(tail or "")
+    if not re.fullmatch(r"[0-9a-f]{8}", tail):
+        tail = os.urandom(4).hex()
+    ts = int(time.time() if now is None else now)
+    return f"{prefix}{_id8(lab.get('install'))}-{_id8(lab.get('folder'))}-{ts:08x}-{tail}"
+
+
+def snap_labels(name: str, prefix: str = SNAP_PREFIX) -> tuple[dict[str, str], str]:
+    """(labels {install, folder, tail}, created RFC3339) a snap_name carries; ({}, "") for any other name.
+    A namespaced id (team/name:tag) is read by its name part."""
+    base = str(name or "").rsplit("/", 1)[-1].split(":", 1)[0]
+    if not base.startswith(prefix):
+        return {}, ""
+    m = _SNAP.match(base[len(prefix) :])
+    if not m:
+        return {}, ""
+    created = datetime.fromtimestamp(int(m.group(3), 16), timezone.utc).isoformat(timespec="seconds")
+    return {"install": m.group(1), "folder": m.group(2), "tail": m.group(4)}, created
 
 
 def unpack_remote_cmd(tgz: str, remote: str, is_dir: bool, name: str) -> str:
@@ -163,9 +336,12 @@ def pack_remote_cmd(remote: str, tgz: str) -> str:
     )
 
 
-def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
+def unpack_local(data: bytes | str | Path, local: str, is_dir: bool, name: str) -> None:
+    """Unpack a tar.gz (bytes, or a path to the file) to local: a folder merges in, a file lands at local (inside
+    it when local is a folder already)."""
     dst = Path(local)
-    with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+    src = {"fileobj": io.BytesIO(data)} if isinstance(data, bytes) else {"name": str(data)}
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(mode="r:gz", **src) as t:
         try:
             t.extractall(tmp, filter="data")
         except TypeError:  # Python < 3.10.12 has no filter argument
@@ -175,8 +351,20 @@ def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
             dst.mkdir(parents=True, exist_ok=True)
             _merge(Path(tmp), dst)
         else:
+            if dst.is_dir() and not dst.is_symlink():
+                dst = dst / name
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(Path(tmp) / name, dst)
+            _move(Path(tmp) / name, dst)
+
+
+def _move(src: Path, dst: Path) -> None:
+    """os.replace, or a copy when the temp folder is on another disk than dst."""
+    try:
+        os.replace(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        shutil.move(str(src), str(dst))
 
 
 def check_members(t: tarfile.TarFile) -> None:
@@ -198,7 +386,7 @@ def _merge(src: Path, dst: Path) -> None:
             d.unlink()  # replace the link itself, never write through it
         elif c.is_dir() != d.is_dir() and d.exists():
             shutil.rmtree(d) if d.is_dir() else d.unlink()
-        os.replace(c, d)
+        _move(c, d)
 
 
 def write_file(data: bytes, local: str) -> None:

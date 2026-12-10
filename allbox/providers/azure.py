@@ -23,6 +23,13 @@ Needs `az`, `ssh`, `ssh-keygen`.
   extend sets it again or turns it off. exec/put/get start a box found deallocated or stopped.
 - A failed create deletes its group (tried again); if that fails, the error carries the group name.
 - Per box SSH key under STATE/providers/azure/keys/<group>/; the box's IP is cached beside it.
+- list reports a deallocated or stopped VM as state "stopped" with "stopped" = min(expiry, now); expiry is
+  the group's `allbox-expires` tag (set at create, moved by extend). list {"snapshots": true} = [] (none here).
+- Options beyond sizes/regions/image/storage: `prebuilt` (name -> image ref, used for a create's "prebuilt"
+  name with no image or from), `tags` (static tags on every group, e.g. what an Azure-side cleaner
+  matches), `cleaner` (an Azure-side cleaner's install record, "" = STATE/providers/azure/cleaner.json if
+  there, "off" = none: its role is granted on each new group alone), `config_dir` (AZURE_CONFIG_DIR for az),
+  `put_never` (folders no put sends, at any depth).
 """
 
 from __future__ import annotations
@@ -33,8 +40,10 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from .. import LABEL, keys
 from ..contract import Capabilities, OutputFn, Price, Provider, ProviderError, need_mode
@@ -49,6 +58,7 @@ IMAGES = {
 }
 MIN_DISK = 32  # the Ubuntu image's own disk is 30 GiB
 DAY_S = 24 * 3600
+EXPIRES_TAG = f"{LABEL}-expires"
 
 # Pay-as-you-go Linux list prices in eastus (USD per hour, retail prices API, 2026-12), a starting table:
 # options.sizes replaces it. Older families (F_v2, D_v5) are not offered to every subscription; arm64 sizes
@@ -109,11 +119,20 @@ def az_kind(text: str) -> str:
                 "interactive authentication is needed",
             ),
         ),
-        ("credit", ("readonlydisabledsubscription", "subscription is disabled", "spending limit")),
+        (
+            "credit",
+            (
+                "readonlydisabledsubscription",
+                "subscription is disabled",
+                "spending limit",
+                "disabled subscription",
+                "subscriptionnotfound",
+            ),
+        ),
         ("rate", ("toomanyrequests", "throttl", "429")),
         ("quota", ("quotaexceeded", "exceeding approved", "results in exceeding", "operationnotallowed")),
         ("image", ("imagenotfound", "invalid image", "platformimagenotfound")),
-        ("size", ("skunotavailable", "notavailableforsubscription")),
+        ("size", ("skunotavailable", "notavailableforsubscription", "invalidparameter")),
         ("gone", ("resourcegroupnotfound", "resourcenotfound", "could not be found", "was not found")),
         (
             "outage",
@@ -126,6 +145,7 @@ def az_kind(text: str) -> str:
                 "serviceunavailable",
                 "gatewaytimeout",
                 "timed out",
+                "connection",
             ),
         ),
     ):
@@ -142,13 +162,17 @@ def tag_value(v: str) -> str:
     return re.sub(r"[<>%&?/\\\s]", "-", v)[:200]
 
 
+def iso(t: datetime) -> str:
+    return t.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def ours(group: dict) -> bool:
     return str(group.get("name", "")).startswith(PREFIX) and (group.get("tags") or {}).get(MARK_LABEL) == "1"
 
 
-def run_az(argv: list[str], timeout: float) -> tuple[int, str, str]:
+def run_az(argv: list[str], timeout: float, env: dict | None = None) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env)
     except subprocess.TimeoutExpired:
         return 124, "", f"az timed out after {timeout:g}s"
     except FileNotFoundError:
@@ -209,7 +233,13 @@ class AzureProvider(Provider):
         argv = [str(self.config.get("az") or "az"), *args, "--only-show-errors", "-o", "json" if json_out else "tsv"]
         if self.subscription() and args[0] != "account":
             argv += ["--subscription", self.subscription()]
-        code, out, err = self.runner(argv, timeout)
+        cdir = str(self.config.get("config_dir") or "").strip()
+        if cdir:  # options.config_dir: az's login folder (AZURE_CONFIG_DIR), when the env does not carry it
+            code, out, err = self.runner(
+                argv, timeout, env={**os.environ, "AZURE_CONFIG_DIR": os.path.expanduser(cdir)}
+            )
+        else:
+            code, out, err = self.runner(argv, timeout)
         if code != 0:
             if not check:
                 return None
@@ -339,7 +369,7 @@ class AzureProvider(Provider):
         life_s = int(req["life_s"] if req.get("life_s") is not None else 3600)  # 0 = kept: no auto-shutdown
         ip = self.my_ip()
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
-        image = req.get("image") or self.config.get("image") or IMAGES[arch]
+        image = req.get("image") or R.prebuilt_ref(self.config, req) or self.config.get("image") or IMAGES[arch]
         refused = []
         for region in self.config.get("regions") or ["eastus"]:
             try:
@@ -364,11 +394,15 @@ class AzureProvider(Provider):
     def _create_in(self, region, size, disk, image, ip, life_s, mode, labels) -> str:
         rg = PREFIX + secrets.token_hex(5)
         created = datetime.now(timezone.utc)
-        tags = [f"{tag_key(k)}={tag_value(v)}" for k, v in labels.items()]
-        tags.append(f"{LABEL}-created={created.isoformat(timespec='seconds')}")
+        extra = {str(k): str(v) for k, v in (self.config.get("tags") or {}).items()}
+        tags = [f"{tag_key(k)}={tag_value(v)}" for k, v in {**extra, **labels}.items()]
+        tags.append(f"{LABEL}-created={iso(created)}")
+        if life_s > 0:  # read by list (a deallocated box's stop time) and by an Azure-side cleaner
+            tags.append(f"{EXPIRES_TAG}={iso(created + timedelta(seconds=life_s))}")
         key = R.box_key(self.name, rg)
         self.az("group", "create", "-n", rg, "-l", region, "--tags", *tags, json_out=False)
         try:
+            self.grant_cleaner(rg)
             nsg = rg + "NSG"
             # The VM is made on an NSG that already holds its rules: a none box never boots with a way out.
             self.az("network", "nsg", "create", "-g", rg, "-n", nsg, "-l", region, "--tags", *tags, json_out=False)
@@ -438,8 +472,10 @@ class AzureProvider(Provider):
             self.set_shutdown(rg, life_s, create=True)
             ready = (
                 # the box's own name in /etc/hosts, so sudo never waits on a DNS lookup a none box cannot make
-                '{ h=$(hostname); grep -qw "$h" /etc/hosts || echo "127.0.1.1 $h" | sudo -n tee -a /etc/hosts '
-                ">/dev/null; }; cloud-init status --wait >/dev/null 2>&1; "
+                # (a whole field match: grep -w would take allbox-ab for allbox-abc)
+                '{ h=$(hostname); [ -z "$h" ] || awk -v h="$h" \'{ for (i = 2; i <= NF; i++) if ($i == h) f = 1 } '
+                'END { exit !f }\' /etc/hosts || echo "127.0.1.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; }; '
+                "cloud-init status --wait >/dev/null 2>&1; "
                 "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + R.MKWORK
             )
             deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
@@ -449,6 +485,44 @@ class AzureProvider(Provider):
             R.cleanup_failed_create(lambda: self.op_destroy({"id": rg}), rg, e, sleep=self.sleep)
             raise
         return rg
+
+    def grant_cleaner(self, rg: str) -> None:
+        """options.cleaner: the install record (JSON with principal_id, role_id, subscription) of an
+        Azure-side cleaner that deletes expired box groups even when this machine is off. Its role is
+        assigned on this one group only. "" = STATE/providers/azure/cleaner.json when it is there, "off" =
+        none. Best effort: a failed grant only means the reaper is the one to delete the group."""
+        c = str(self.config.get("cleaner") or "")
+        if c == "off":
+            return
+        path = Path(os.path.expanduser(c)) if c else R.state(self.name) / "cleaner.json"
+        try:
+            info = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(info, dict) or not all(
+            isinstance(info.get(k), str) and info.get(k) for k in ("principal_id", "role_id", "subscription")
+        ):
+            return
+        sub = self.subscription() or info["subscription"]
+        if sub != info["subscription"]:
+            return
+        out = self.az(
+            "role",
+            "assignment",
+            "create",
+            "--assignee-object-id",
+            info["principal_id"],
+            "--assignee-principal-type",
+            "ServicePrincipal",
+            "--role",
+            info["role_id"],
+            "--scope",
+            f"/subscriptions/{sub}/resourceGroups/{rg}",
+            json_out=False,
+            check=False,
+        )
+        if out is None:
+            print(f"azure {rg}: the Azure-side cleaner could not be granted this group", file=sys.stderr)
 
     def set_shutdown(self, rg: str, life_s: int, create: bool = False) -> None:
         """Auto-shutdown (deallocate) at now + life_s when that is within a day (Azure's schedule is a daily
@@ -494,7 +568,7 @@ class AzureProvider(Provider):
     def op_put(self, req: dict) -> dict:
         if not os.path.exists(str(req["local"])):
             raise ProviderError(f"no such local path: {req['local']}", "bad_request")
-        return self.on_box(str(req["id"]), lambda s: s.put(req))
+        return self.on_box(str(req["id"]), lambda s: s.put(req, self.config))
 
     def op_get(self, req: dict) -> dict:
         return self.on_box(str(req["id"]), lambda s: s.get(req))
@@ -502,7 +576,10 @@ class AzureProvider(Provider):
     def op_extend(self, req: dict) -> dict:
         rg = str(req["id"])
         self.live(rg)
-        self.set_shutdown(rg, int(req.get("life_s") or 0))
+        life_s = int(req.get("life_s") or 0)
+        self.set_shutdown(rg, life_s)
+        at = iso(datetime.now(timezone.utc) + timedelta(seconds=life_s)) if life_s > 0 else ""
+        self.az("group", "update", "-n", rg, "--set", f"tags.{EXPIRES_TAG}={at}", json_out=False)
         return {}
 
     def op_destroy(self, req: dict) -> dict:
@@ -514,6 +591,8 @@ class AzureProvider(Provider):
         return {}
 
     def op_list(self, req: dict) -> dict:
+        if req.get("snapshots"):
+            return {"snapshots": []}  # no snapshots here
         want = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         args = ["group", "list"]
         ref = want.get(f"{LABEL}-ref")
@@ -528,6 +607,14 @@ class AzureProvider(Provider):
                 boxes.append(
                     {"id": g["name"], "labels": tags, "created": tags.get(f"{LABEL}-created", ""), "state": "ready"}
                 )
+        if boxes:  # a deallocated or stopped VM (auto-shutdown at the TTL): state stopped, with its stop time
+            rows = self.az("vm", "list", "-d", "--query", "[].{rg:resourceGroup, power:powerState}") or []
+            power = {str(x.get("rg", "")).lower(): str(x.get("power") or "").lower() for x in rows}
+            now = iso(datetime.now(timezone.utc))
+            for b in boxes:
+                if any(w in power.get(b["id"].lower(), "") for w in ("deallocat", "stopp")):
+                    b["state"] = "stopped"
+                    b["stopped"] = min(b["labels"].get(EXPIRES_TAG) or now, now)
         if not want:  # every VM the login can see: the rest are foreign (read only)
             mine = {str(g.get("name", "")).lower() for g in groups if ours(g)}  # deleting ones too
             for v in self.az("vm", "list", "--query", "[].{rg:resourceGroup, name:name}") or []:
@@ -541,7 +628,7 @@ def _last_error(text: str) -> str:
     msgs = re.findall(r'"message":\s*"([^"]{10,400})"', text) + re.findall(r"Message: (.{10,400})", text)
     seen = []
     for m in msgs:
-        if m not in seen and "already consumed" not in m:
+        if m not in seen and "already consumed" not in m and "was not found" not in m:
             seen.append(m)
     if seen:
         return " | ".join(seen[-3:])
