@@ -35,7 +35,7 @@ import time
 import urllib.parse
 
 from .. import LABEL
-from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, cap_text, need_mode
+from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, cap_text, need_mode, whole
 from . import _remote as R
 
 API = "https://dcs.dedaluslabs.ai"
@@ -388,7 +388,7 @@ class DedalusProvider(Provider):
         if created:
             self._record({"id": mid, "created": created})
         mem = int(m.get("memory_mib") or mem_mib)
-        return {"id": mid, "cpu": float(m.get("vcpu") or cpu), "mem_gib": mem / 1024, "disk_gib": disk}
+        return {"id": mid, "cpu": whole(float(m.get("vcpu") or cpu)), "mem_gib": whole(mem / 1024), "disk_gib": disk}
 
     def plan_limit(self) -> tuple[float, float] | None:
         """The org's largest machine (vCPU, GiB) read live, or None when it cannot be read (auth fails)."""

@@ -21,6 +21,9 @@ v1:
 - Labels = Daytona labels; list filters server side and again here.
 - life_s = ttl_minutes: a wall-clock delete counted from create, whatever the state (native TTL). Idle auto-stop
   is off; a stopped box is kept (not ephemeral) so pause/resume works, and the TTL still deletes it.
+  options.ephemeral = true (nimrod's old adapter did this) makes ephemeral boxes instead: Daytona deletes one as
+  soon as it stops (an OOM, an org stop), no pause/resume, and an op on a box that is stopped or being deleted
+  fails kind gone, so the host replaces it at once.
 - network none = network_block_all; package = domain_allow_list (names matched on SNI/Host; Daytona's egress
   proxy re-signs HTTPS with its own CA); open = default. Lower org tiers also limit open boxes to Daytona's own
   essential-services list.
@@ -33,8 +36,9 @@ v1:
   a read timeout while the command itself is fine). The guest's `timeout` gives exit 124.
 - pause = stop (disk kept, memory and processes lost), resume = start. list adds `stopped` (the last update) to a
   stopped or archived box, so a host bills it only up to then.
-- A failed create whose error names a sandbox made anyway ("Sandbox ID was created before the timeout", "... entered
-  error state") deletes that box, also when the create carried no allbox-ref label (a host without allbox's guard).
+- A failed create (a wait that ran out) deletes the box it made anyway: found by its allbox-ref label (a create
+  without one, from a plug-in host such as nimrod, gets a fresh one), or by the id its error names ("Sandbox ID
+  was created before the timeout", "... entered error state").
 - options.prebuilt = {NAME = "image ref"}: a create's `prebuilt` NAME builds from that image (not with `from` or
   `image`; an unmapped name = a plain box). options.root_images: images whose user cannot make /work get a thin
   layer (USER root, mkdir /work) built once.
@@ -282,31 +286,45 @@ class DaytonaV1(DaytonaProvider):
 
     # ------------------------------------------------------------ helpers
 
+    @property
+    def ephemeral(self) -> bool:
+        return bool(self.config.get("ephemeral"))
+
     def capabilities(self) -> Capabilities:
-        """options.tier_max = {cpu, mem_gib, disk_gib} raises the per-box caps to a higher org tier's."""
-        tm = self.config.get("tier_max") or {}
-        if not tm:
-            return self.CAPS
+        """options.tier_max = {cpu, mem_gib, disk_gib} raises the per-box caps to a higher org tier's.
+        options.ephemeral drops pause and resume (a stopped ephemeral box is deleted)."""
         from dataclasses import replace
 
+        caps = self.CAPS
+        if self.ephemeral:
+            caps = replace(caps, pause=False, ops=[o for o in caps.ops if o not in ("pause", "resume")])
+        tm = self.config.get("tier_max") or {}
+        if not tm:
+            return caps
         return replace(
-            self.CAPS,
-            max_cpu=float(tm.get("cpu") or self.CAPS.max_cpu),
-            max_mem_gib=float(tm.get("mem_gib") or self.CAPS.max_mem_gib),
-            max_disk_gib=float(tm.get("disk_gib") or self.CAPS.max_disk_gib),
+            caps,
+            max_cpu=float(tm.get("cpu") or caps.max_cpu),
+            max_mem_gib=float(tm.get("mem_gib") or caps.max_mem_gib),
+            max_disk_gib=float(tm.get("disk_gib") or caps.max_disk_gib),
         )
 
     def client(self):
         url = self.config.get("api_url") or os.environ.get("DAYTONA_API_URL") or DEFAULT_API_URL
         return _v1_client(self.secret, url, self.config.get("target") or "us")
 
-    def box(self, sid: str):
+    def box(self, sid: str, any_state: bool = False):
+        """The box; kind gone when Daytona has no such box, or (unless any_state) it is being deleted, or it is an
+        ephemeral box that stopped (Daytona deletes those)."""
         try:
-            return self.client().get(sid)
+            sb = self.client().get(sid)
         except Exception as e:  # noqa: BLE001
             if classify(e) == "gone":
                 raise ProviderError(f"box {sid} is gone", "gone") from None
             raise
+        st = _state(sb)
+        if not any_state and (st in DONE or (self.ephemeral and st in STOPPED | {"stopping"})):
+            raise ProviderError(f"box {sid} is gone ({st})", "gone")
+        return sb
 
     def allow_list(self, req: dict) -> str:
         hosts = package_hosts(self.config, req)
@@ -411,13 +429,16 @@ class DaytonaV1(DaytonaProvider):
         disk = max(0, math.ceil(float(req.get("disk_gib") or 0)))
         life_min = max(1, math.ceil(int(req.get("life_s") or 3600) / 60))
         common: dict[str, Any] = dict(
-            labels=io.labels_of(req),
+            labels=io.create_labels(req),
             auto_stop_interval=0,
-            auto_delete_interval=-1,
             ttl_minutes=life_min,
             name=req.get("name") or None,
             target=self.config.get("target") or "us",
         )
+        if self.ephemeral:
+            common["ephemeral"] = True  # deleted as soon as it stops
+        else:
+            common["auto_delete_interval"] = -1  # a stopped box is kept (pause), the TTL still deletes it
         if mode == "none":
             common["network_block_all"] = True
         elif mode == "package":
@@ -466,7 +487,7 @@ class DaytonaV1(DaytonaProvider):
         except BaseException as e:  # never leave a half made box billing
             _safe.cleanup_or_raise(e, sb.id, lambda: d.delete(sb, timeout=120))
             raise
-        return {"id": sb.id, "cpu": sb.cpu, "mem_gib": sb.memory, "disk_gib": sb.disk}
+        return {"id": sb.id, "cpu": _num(sb.cpu), "mem_gib": _num(sb.memory), "disk_gib": _num(sb.disk)}
 
     def _find_ref(self, d, sdk, labels: dict):
         """The box carrying this create's allbox-ref label, or None (also when the listing fails)."""
@@ -539,7 +560,7 @@ class DaytonaV1(DaytonaProvider):
 
     def op_destroy(self, req: dict) -> dict:
         try:
-            sb = self.box(str(req["id"]))
+            sb = self.box(str(req["id"]), any_state=True)
         except ProviderError as e:
             if e.kind == "gone":
                 return {}
@@ -770,12 +791,18 @@ class DaytonaV1(DaytonaProvider):
             page += 1
 
     def op_pause(self, req: dict) -> dict:
+        self.no_ephemeral("pause")
         self.box(str(req["id"])).stop(timeout=120)
         return {}
 
     def op_resume(self, req: dict) -> dict:
+        self.no_ephemeral("resume")
         self.box(str(req["id"])).start(timeout=120)
         return {}
+
+    def no_ephemeral(self, op: str) -> None:
+        if self.ephemeral:
+            raise ProviderError(f"daytona: no {op} with options.ephemeral (a stopped box is deleted)", "unsupported")
 
     def op_url(self, req: dict) -> dict:
         sb = self.box(str(req["id"]))
@@ -891,7 +918,7 @@ class DaytonaV2(DaytonaProvider):
         res: dict[str, Any] = {"cpu": max(1, math.ceil(vcpu / 2)), "memory": mem}  # cores; 1 core = 2 vCPU
         if disk:
             res["disk"] = disk
-        labels = io.labels_of(req)
+        labels = io.create_labels(req)
         from ..guard import REF_LABEL
 
         kw: dict[str, Any] = dict(
@@ -899,7 +926,7 @@ class DaytonaV2(DaytonaProvider):
             labels=labels,
             lifecycle_policy={"timeout_seconds": int(req.get("life_s") or 3600), "on_timeout": "delete"},
             region=self.config.get("region", "us"),
-            idempotency_key=labels.get(REF_LABEL) or None,  # a create retried after a lost answer is not made twice
+            idempotency_key=labels[REF_LABEL],  # a create retried after a lost answer is not made twice
             wait_seconds=int(self.config.get("create_timeout_s", 300)),
         )
         d = self.client()
@@ -915,8 +942,7 @@ class DaytonaV2(DaytonaProvider):
                     req.get("image") or self.config.get("image") or V2_IMAGE, resources=sdk2.v2.Resources(**res), **kw
                 )
         except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
-            ref = labels.get(REF_LABEL)
-            made = self._find_ref(d, ref) if ref else None
+            made = self._find_ref(d, labels[REF_LABEL])
             if made is not None:
                 _safe.cleanup_or_raise(e, made.id, lambda: d.delete(made.id, timeout=120))
             raise

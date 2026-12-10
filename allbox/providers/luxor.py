@@ -168,7 +168,7 @@ class LuxorProvider(Provider):
         cpu = max(1, int(-(-float(req.get("cpu") or 1) // 1)))
         mem_mb = max(512, int(-(-float(req.get("mem_gib") or 1) * 1024 // 1)))
         disk = max(5, int(-(-float(req.get("disk_gib") or 5) // 1)))
-        md = io.labels_of(req)
+        md = io.create_labels(req)
         md[self.created_key] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         kw = dict(
             name=req.get("name") or None,

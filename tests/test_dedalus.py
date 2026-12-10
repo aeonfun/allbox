@@ -335,3 +335,13 @@ def test_invalid_state_execution_is_outage(prov):
     with pytest.raises(ProviderError) as ei:
         prov.call("exec", {"id": out["id"], "cmd": "true", "timeout_s": 5})
     assert ei.value.kind == "outage"
+
+
+def test_create_answers_whole_sizes_as_ints(prov):
+    """nimrod decodes the sizes into Go ints, which reject 2.0; a part size stays a float."""
+    import json
+
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert json.dumps({k: out[k] for k in ("cpu", "mem_gib", "disk_gib")}) == '{"cpu": 2, "mem_gib": 4, "disk_gib": 10}'
+    out = prov.call("create", {"cpu": 0.3, "mem_gib": 1.5, "labels": LABELS})
+    assert (out["cpu"], out["mem_gib"]) == (0.5, 1.5)

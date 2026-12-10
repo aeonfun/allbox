@@ -205,7 +205,8 @@ def test_create_shapes(fake):
     assert out == {"id": "dt1", "cpu": 1, "mem_gib": 1, "disk_gib": 3}
     c = creates(state)[0]
     assert c["ttl_minutes"] == 11 and c["auto_stop_interval"] == 0 and c["network_block_all"] is True
-    assert c["labels"] == {"allbox": "1"} and "image" not in c
+    assert c["labels"] == {"allbox": "1", "allbox-ref": c["labels"]["allbox-ref"]} and "image" not in c
+    assert c["auto_delete_interval"] == -1 and "ephemeral" not in c
     cfg = [x[1] for x in state["calls"] if x[0] == "client"][0]
     assert cfg["api_key"] == KEY and cfg["api_url"] == mod.DEFAULT_API_URL
     p.call("create", {"cpu": 2, "mem_gib": 4, "network": "package", "hosts": ["example.org"]})
@@ -423,3 +424,85 @@ def test_put_uses_cache_and_put_never(fake, tmp_path):
     with pytest.raises(ProviderError) as e:
         p.call("put", {"id": sid, "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
     assert e.value.kind == "bad_request"
+
+
+def test_create_timeout_without_ref_still_deletes_box(fake):
+    """A plug-in host (nimrod) sends no allbox-ref: create adds its own, so a timed-out create finds its box."""
+    sdk, state = fake
+    orig = sdk.Daytona.create
+
+    def made_then_timeout(self, params, timeout=None):
+        orig(self, params, timeout)
+        raise Exception("Sandbox failed to start within the timeout period")
+
+    sdk.Daytona.create = made_then_timeout
+    with pytest.raises(ProviderError):
+        prov().call("create", {"cpu": 1, "mem_gib": 1, "labels": {"nimrod": "1", "case": "c1"}})
+    assert ("delete", "dt1") in state["calls"] and not state["boxes"]
+    labels = creates(state)[0]["labels"]
+    assert labels["nimrod"] == "1" and len(labels["allbox-ref"]) == 12
+
+
+def test_create_answers_whole_sizes_as_ints(fake):
+    import json
+
+    sdk, _ = fake
+    orig = sdk.Daytona.create
+
+    def float_sizes(self, params, timeout=None):
+        sb = orig(self, params, timeout)
+        sb.cpu, sb.memory, sb.disk = 2.0, 4.0, 3.0
+        return sb
+
+    sdk.Daytona.create = float_sizes
+    out = prov().call("create", {"cpu": 2, "mem_gib": 4})
+    assert json.dumps(out) == '{"id": "dt1", "cpu": 2, "mem_gib": 4, "disk_gib": 3}'
+
+
+def test_ephemeral_option_creates_ephemeral_boxes(fake):
+    _, state = fake
+    p = prov(ephemeral=True)
+    p.call("create", {"cpu": 1, "mem_gib": 1})
+    p.call("create", {"cpu": 2, "mem_gib": 4})
+    for c in creates(state):
+        assert c["ephemeral"] is True and "auto_delete_interval" not in c
+    caps = p.capabilities()
+    assert not caps.pause and "pause" not in caps.ops and "resume" not in caps.ops
+    for op in ("pause", "resume"):
+        with pytest.raises(ProviderError) as e:
+            p.call(op, {"id": "dt1"})
+        assert e.value.kind == "unsupported"
+    assert prov().capabilities().pause and "pause" in mod.CAPS_V1.ops
+
+
+def test_ephemeral_stopped_box_is_gone(fake, tmp_path):
+    _, state = fake
+    p = prov(ephemeral=True)
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    for st in ("stopping", "stopped", "archived", "destroying"):
+        state["boxes"][sid]["state"] = st
+        for op, req in (
+            ("exec", {"id": sid, "cmd": "true"}),
+            ("put", {"id": sid, "local": str(tmp_path), "remote": "/work"}),
+            ("get", {"id": sid, "remote": "/work", "local": str(tmp_path / "o")}),
+        ):
+            with pytest.raises(ProviderError) as e:
+                p.call(op, req)
+            assert e.value.kind == "gone", (st, op)
+    state["boxes"][sid]["state"] = "stopped"  # destroy still deletes it (Daytona may not have yet)
+    assert p.call("destroy", {"id": sid}) == {} and ("delete", sid) in state["calls"]
+    assert p.call("destroy", {"id": sid}) == {}
+
+
+def test_not_ephemeral_stopped_box_resumes_and_deleting_box_is_gone(fake):
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    p.call("pause", {"id": sid})
+    assert state["boxes"][sid]["state"] == "stopped"
+    p.call("resume", {"id": sid})
+    assert p.call("exec", {"id": sid, "cmd": "echo sync", "timeout_s": 30})["exit"] == 0
+    state["boxes"][sid]["state"] = "destroying"
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": sid, "cmd": "true"})
+    assert e.value.kind == "gone"

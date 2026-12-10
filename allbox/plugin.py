@@ -22,7 +22,7 @@ import sys
 import threading
 
 from . import ENV, keys
-from .contract import Capabilities, OutputFn, Provider, ProviderError, classify
+from .contract import Capabilities, OutputFn, Provider, ProviderError, classify, whole_sizes
 
 SECRET_ENV = f"{ENV}_SECRET"
 CONFIG_ENV = f"{ENV}_CONFIG_JSON"
@@ -133,7 +133,8 @@ class ExternalProvider(Provider):
             return self.capabilities().to_json()
         if op == "exec" and on_output is not None:
             return self._run_stream(req, on_output)
-        return self._run(op, req)
+        out = self._run(op, req)
+        return whole_sizes(out) if op == "create" else out
 
     def _timeout(self, op: str, req: dict) -> float | None:
         if op == "exec":

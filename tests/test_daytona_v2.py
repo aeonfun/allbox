@@ -446,3 +446,22 @@ def test_put_uses_cache_and_put_never(fake, tmp_path):
     with pytest.raises(ProviderError) as e:
         p.call("put", {"id": sb, "local": str(src / ".nimrod" / "host" / "known.json"), "remote": "/work/k"})
     assert e.value.kind == "bad_request"
+
+
+def test_create_error_without_ref_still_deletes_box(fake, monkeypatch):
+    """A plug-in host (nimrod) sends no allbox-ref: create adds its own, so a failed create finds its box."""
+    import allbox.providers.daytona as m
+
+    sdk = m._sdk2()
+    client = sdk.root.Daytona({"api_key": KEY}).v2
+    cls = type(client)
+    orig = cls.create
+
+    def made_then_timeout(self, image=None, **kw):
+        orig(self, image, **kw)
+        raise ServiceUnavailableError("wait for started ran out")
+
+    monkeypatch.setattr(cls, "create", made_then_timeout)
+    with pytest.raises(ProviderError):
+        prov().call("create", create_req(labels={"nimrod": "1", "case": "c1"}))
+    assert ("delete", "sb-1") in fake["calls"]

@@ -80,7 +80,8 @@ def test_options_tag_names_the_tag_and_created_key(fake):  # noqa: F811
     assert kw["tags"] == ["nimrod"] and "nimrod-created" in kw["metadata"]
     boxes = p.call("list", {"labels": {"install": "i1"}})["boxes"]
     assert [b["id"] for b in boxes] == [sid]
-    assert boxes[0]["labels"] == {"nimrod": "1", "install": "i1"} and boxes[0]["created"]
+    ref = kw["metadata"]["allbox-ref"]  # added for a create without one, so a failed create finds its box
+    assert boxes[0]["labels"] == {"nimrod": "1", "install": "i1", "allbox-ref": ref} and boxes[0]["created"]
     assert ("list", ["nimrod"]) in state["calls"]
 
 

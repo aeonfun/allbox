@@ -208,7 +208,21 @@ class Provider:
             raise ProviderError(f"{self.name}: op {op!r} not supported", "unsupported")
         if op == "exec":
             return fn(req, on_output=on_output) or {}
-        return fn(req) or {}
+        out = fn(req) or {}
+        return whole_sizes(out) if op == "create" else out
+
+
+SIZE_KEYS = ("cpu", "mem_gib", "disk_gib")
+
+
+def whole(v):
+    """A whole float as an int (2.0 -> 2); anything else as is."""
+    return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+def whole_sizes(out: dict) -> dict:
+    """A create answer with whole sizes as ints: a host decoding them into int fields (nimrod's Go side) rejects 2.0."""
+    return {**out, **{k: whole(out[k]) for k in SIZE_KEYS if k in out}}
 
 
 def package_hosts(options: dict, req: dict | None = None) -> list[str]:

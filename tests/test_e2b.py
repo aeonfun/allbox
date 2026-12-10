@@ -199,7 +199,11 @@ def test_create_shapes_and_network(fake):
     out = p.call("create", {"cpu": 2, "mem_gib": 0.5, "network": "none", "life_s": 900, "labels": {"allbox": "1"}})
     assert out["id"] == "sb1" and out["cpu"] == 2 and out["mem_gib"] == 0.5
     c = creates(state)[0]
-    assert c["template"] == "base" and c["timeout"] == 900 and c["metadata"] == {"allbox": "1"}
+    assert (
+        c["template"] == "base"
+        and c["timeout"] == 900
+        and c["metadata"] == {"allbox": "1", "allbox-ref": c["idempotency_key"]}
+    )
     assert c["allow_internet_access"] is False and c["lifecycle"]["on_timeout"] == "kill"
     assert c["api_key"] == KEY
     assert any(x[0] == "run" and "mkdir -p /work" in x[1] for x in state["calls"])
@@ -423,3 +427,20 @@ def test_destroy_waits_until_the_list_drops_the_box(fake, monkeypatch):
     assert p.call("destroy", {"id": sid}) == {}
     assert lag["n"] == 0 and sleeps == [1, 1]
     assert p.call("destroy", {"id": sid}) == {}  # gone: success, no wait
+
+
+def test_create_error_without_ref_still_kills_box(fake):
+    """A plug-in host (nimrod) sends no allbox-ref: create adds its own, so a failed create finds its box."""
+    sdk, state = fake
+    orig = sdk.Sandbox.create.__func__
+
+    def made_then_timeout(cls, **kw):
+        orig(cls, **kw)
+        raise TimeoutException("create timed out")
+
+    sdk.Sandbox.create = classmethod(made_then_timeout)
+    with pytest.raises(ProviderError):
+        prov().call("create", {"cpu": 2, "mem_gib": 0.5, "labels": {"nimrod": "1"}})
+    c = creates(state)[0]
+    assert c["idempotency_key"] == c["metadata"]["allbox-ref"] and len(c["idempotency_key"]) == 12
+    assert any(x[0] == "kill" and x[1] == "sb1" for x in state["calls"]) and not state["boxes"]

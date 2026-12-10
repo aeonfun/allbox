@@ -196,10 +196,16 @@ class E2BProvider(Provider):
             lifecycle["paused_retention"] = max(3600, retention)
         from ..guard import REF_LABEL
 
-        labels = io.labels_of(req)
-        args: dict[str, Any] = dict(template=t["name"], timeout=life, metadata=labels, lifecycle=lifecycle, **self.kw())
-        if labels.get(REF_LABEL):
-            args["idempotency_key"] = labels[REF_LABEL]  # a create retried after a lost answer is not made twice
+        labels = io.create_labels(req)
+        # a create retried after a lost answer is not made twice
+        args: dict[str, Any] = dict(
+            template=t["name"],
+            timeout=life,
+            metadata=labels,
+            lifecycle=lifecycle,
+            idempotency_key=labels[REF_LABEL],
+            **self.kw(),
+        )
         # deny: the request's hosts (a website case's own) plus options.deny_hosts. package leaves them out of
         # allow_out (its deny_out 0.0.0.0/0 drops them, though a request by address with an allowed SNI could pass,
         # so deny_ips stays 0); open puts their IPv4 addresses, resolved here, in deny_out.

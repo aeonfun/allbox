@@ -39,6 +39,17 @@ def labels_of(req: dict) -> dict[str, str]:
     return {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
 
 
+def create_labels(req: dict) -> dict[str, str]:
+    """A create's labels plus a fresh allbox-ref when it has none (a plug-in caller such as nimrod sends none), so
+    a create that fails after the box was made (a wait that ran out) still finds that box by its ref and deletes it."""
+    from ..guard import REF_LABEL
+
+    labels = labels_of(req)
+    if not labels.get(REF_LABEL):
+        labels[REF_LABEL] = os.urandom(6).hex()
+    return labels
+
+
 def matches(have: dict | None, want: dict[str, str]) -> bool:
     have = have or {}
     return all(str(have.get(k)) == v for k, v in want.items())

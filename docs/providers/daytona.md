@@ -66,14 +66,14 @@ The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewher
 
 | op | how |
 |---|---|
-| create | default snapshot (1 vCPU / 1 GiB / 3 GiB) when it fits, else an image (`options.image`, default `python:3.12-slim`) with the asked resources; `ttl_minutes` from `life_s`, labels, no idle auto-stop |
+| create | default snapshot (1 vCPU / 1 GiB / 3 GiB) when it fits, else an image (`options.image`, default `python:3.12-slim`) with the asked resources; `ttl_minutes` from `life_s`, labels (plus a fresh `allbox-ref` when the request has none, so a create that times out finds and deletes its box), no idle auto-stop |
 | exec | env goes into a file in a fresh 0700 dir (`fs.upload_file`), sourced and removed by the command, so values never sit in the exec request. Up to 60 s and not streamed: one exec call. Else a detached session command; its output files are polled and streamed in chunks. Guest `timeout` gives exit 124 |
 | put / get | one tar.gz through the toolbox file API; `get` with `file: true` downloads one file with no tar |
 | list | `list(ListSandboxesQuery(labels=...))`, filtered again locally, destroyed boxes left out (boxes in `error` or `build_failed` are listed, and `destroy` deletes them); a stopped or archived box carries `stopped` (its last update) |
 | destroy | `delete(wait=True)`; already gone = success |
 | extend | `set_ttl` (the TTL counts from create, so allbox adds the box's age) |
 | network | `update_network_settings`, then the box is read back; fails unless the record holds the new mode |
-| pause / resume | stop / start (disk kept, memory and processes lost) |
+| pause / resume | stop / start (disk kept, memory and processes lost); refused (`unsupported`) with `options.ephemeral` |
 | snapshot | the raw `create_sandbox_snapshot` request (the SDK's `create_snapshot` waits for the whole save). `{"id","start":true,"labels","tail"}` answers `{"snapshot","ready":false}` at once; `{"id","snapshot"}` waits (one deadline, `options.snapshot_wait_s`) until the box is back from `snapshotting` and the snapshot `active`; `{"id"}` does both and drops the snapshot on any failure. Name: `options.snapshot_prefix` + install8 + folder8 (from the labels) + box8 + the 8 hex tail |
 | create from | checks first, before any box: prefix name, the create's `install` label matching the name's, state `active`, at least the asked size (else kind `image` or `size`); the box runs as `image_user` |
 | drop_snapshot | prefix names only; refuses a snapshot still saving (Daytona answers ok and keeps it); deletes, then reads back that it is going; already gone = success |
@@ -98,6 +98,7 @@ the egress proxy re-signs HTTPS with Daytona's CA, which is in the box's CA bund
 | `snapshot_wait_s` | `900` | the snapshot wait's one deadline |
 | `prebuilt` | none | `{NAME = "image ref"}`: a create's `prebuilt` NAME builds from that image |
 | `root_images` | none | images whose user cannot make `/work`: Daytona builds a thin root layer once |
+| `ephemeral` | `false` | ephemeral boxes (nimrod's old adapter): Daytona deletes one as soon as it stops; no pause/resume; an op on a stopped or stopping box fails kind `gone` |
 | `create_timeout_s` | `300` | create wait |
 | `url_ttl_s` | `3600` | signed preview URL life |
 | `package_hosts` | built-in list | replaces the `package` allow list |
