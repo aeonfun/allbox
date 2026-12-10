@@ -124,3 +124,28 @@ def test_stub_providers_unsupported():
         with pytest.raises(ProviderError) as e:
             p.call("create", {})
         assert e.value.kind == "unsupported"
+
+
+def test_classify_nimrod_words():
+    class InvalidAuthException(Exception):
+        pass
+
+    class TemplateException(Exception):
+        pass
+
+    class CapacityUnavailableError(Exception):
+        pass
+
+    assert classify(InvalidAuthException("bad key")) == "auth"
+    assert classify(Exception("Invalid auth header")) == "auth"
+    assert classify(TemplateException("build failed")) == "image"
+    assert classify(CapacityUnavailableError("no hosts left")) == "outage"  # nimrod's mapping: try again later
+
+
+def test_default_package_hosts_match_nimrod():
+    from allbox.contract import DEFAULT_PACKAGE_HOSTS
+
+    for h in ("gitlab.com", "api.osv.dev", "vuln.go.dev", "binaries.soliditylang.org", "foundry.paradigm.xyz"):
+        assert h in DEFAULT_PACKAGE_HOSTS
+    assert "storage.googleapis.com" in DEFAULT_PACKAGE_HOSTS
+    assert len(DEFAULT_PACKAGE_HOSTS) == len(set(DEFAULT_PACKAGE_HOSTS)) == 55

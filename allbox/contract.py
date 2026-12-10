@@ -60,6 +60,7 @@ DEFAULT_PACKAGE_HOSTS = [
     "sum.golang.org",
     "go.dev",
     "dl.google.com",
+    "vuln.go.dev",
     "repo1.maven.org",
     "repo.maven.apache.org",
     "services.gradle.org",
@@ -80,6 +81,7 @@ DEFAULT_PACKAGE_HOSTS = [
     "objects.githubusercontent.com",
     "raw.githubusercontent.com",
     "release-assets.githubusercontent.com",
+    "gitlab.com",
     "registry-1.docker.io",
     "auth.docker.io",
     "production.cloudflare.docker.com",
@@ -90,6 +92,10 @@ DEFAULT_PACKAGE_HOSTS = [
     "security.debian.org",
     "archive.ubuntu.com",
     "security.ubuntu.com",
+    "binaries.soliditylang.org",
+    "foundry.paradigm.xyz",
+    "api.osv.dev",
+    "storage.googleapis.com",
 ]
 
 _HOST = re.compile(r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$")
@@ -260,6 +266,8 @@ def classify(e: BaseException) -> str:
                 "403",
                 "forbidden",
                 "invalid api key",
+                "invalidauth",
+                "invalid auth",
                 "invalid credentials",
                 "permissiondenied",
             ),
@@ -267,10 +275,33 @@ def classify(e: BaseException) -> str:
         ("credit", ("credit", "balance", "payment", "402", "insufficient funds")),
         ("rate", ("ratelimit", "rate limit", "429", "too many requests")),
         ("quota", ("quota", "concurrent", "maximum number", "limit reached")),
-        ("image", ("template not found", "snapshot not found", "image not found", "no such image", "unknown template")),
+        (
+            "image",
+            (
+                "templateexception",
+                "template not found",
+                "snapshot not found",
+                "image not found",
+                "no such image",
+                "unknown template",
+            ),
+        ),
         ("gone", ("notfound", "not found", "404", "does not exist", "no longer")),
         ("size", ("exceeds maximum", "too large", "per sandbox", "per-sandbox", "invalidresourceconfig")),
-        ("outage", ("unavailable", "502", "503", "504", "timed out", "timeout", "connection", "internal server")),
+        (
+            "outage",
+            (
+                "capacityunavailable",
+                "unavailable",
+                "502",
+                "503",
+                "504",
+                "timed out",
+                "timeout",
+                "connection",
+                "internal server",
+            ),
+        ),
     ]
     for kind, keys in rules:
         if any(_has(t, k) for k in keys):
