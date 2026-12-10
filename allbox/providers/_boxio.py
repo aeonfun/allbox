@@ -7,6 +7,7 @@ put local=/a/dir remote=/work/x -> /work/x holds dir's contents; a file lands at
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import os
@@ -324,9 +325,12 @@ def pack_remote_cmd(remote: str, tgz: str) -> str:
     )
 
 
-def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
+def unpack_local(data: bytes | str | Path, local: str, is_dir: bool, name: str) -> None:
+    """Unpack a tar.gz (bytes, or a path to the file) to local: a folder merges in, a file lands at local (inside
+    it when local is a folder already)."""
     dst = Path(local)
-    with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+    src = {"fileobj": io.BytesIO(data)} if isinstance(data, bytes) else {"name": str(data)}
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(mode="r:gz", **src) as t:
         try:
             t.extractall(tmp, filter="data")
         except TypeError:  # Python < 3.10.12 has no filter argument
@@ -336,8 +340,20 @@ def unpack_local(data: bytes, local: str, is_dir: bool, name: str) -> None:
             dst.mkdir(parents=True, exist_ok=True)
             _merge(Path(tmp), dst)
         else:
+            if dst.is_dir() and not dst.is_symlink():
+                dst = dst / name
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(Path(tmp) / name, dst)
+            _move(Path(tmp) / name, dst)
+
+
+def _move(src: Path, dst: Path) -> None:
+    """os.replace, or a copy when the temp folder is on another disk than dst."""
+    try:
+        os.replace(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        shutil.move(str(src), str(dst))
 
 
 def check_members(t: tarfile.TarFile) -> None:
@@ -359,7 +375,7 @@ def _merge(src: Path, dst: Path) -> None:
             d.unlink()  # replace the link itself, never write through it
         elif c.is_dir() != d.is_dir() and d.exists():
             shutil.rmtree(d) if d.is_dir() else d.unlink()
-        os.replace(c, d)
+        _move(c, d)
 
 
 def write_file(data: bytes, local: str) -> None:

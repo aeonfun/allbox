@@ -77,3 +77,47 @@ def test_ssh_put_uses_options_and_cache(tmp_path):
     s = R.Ssh("u", "h", tmp_path / "k", tmp_path / "kh", runner=runner)
     s.put({"local": str(root), "remote": "/work"}, {"put_never": [".hidden/host"]})
     assert ".hidden/host/k.json" not in _names(seen["data"]) and "src/a.txt" in _names(seen["data"])
+
+
+def test_one_copy_of_the_tar_helpers():
+    from allbox.providers import _boxio
+
+    for n in ("pack", "pack_req", "prebuilt_ref", "pack_remote_cmd", "unpack_remote_cmd", "unpack_local", "MKWORK"):
+        assert getattr(R, n) is getattr(_boxio, n), n
+    for n in ("_never", "_skipped", "pack_digest", "_cache_put", "_merge"):
+        assert not hasattr(R, n), n
+    assert R.prebuilt_ref({"prebuilt": {"py": " img:1 "}}, {"prebuilt": "py"}) == "img:1"
+
+
+def test_unpack_local_takes_a_path_and_a_folder_target(tmp_path):
+    from allbox.providers import _boxio
+
+    f = tmp_path / "f.txt"
+    f.write_text("hi")
+    data, is_dir = _boxio.pack(str(f))
+    tgz = tmp_path / "x.tgz"
+    tgz.write_bytes(data)
+    out = tmp_path / "out"
+    out.mkdir()
+    _boxio.unpack_local(str(tgz), str(out), is_dir, "f.txt")  # a path, into an existing folder
+    assert (out / "f.txt").read_text() == "hi"
+    _boxio.unpack_local(data, str(tmp_path / "g.txt"), is_dir, "f.txt")
+    assert (tmp_path / "g.txt").read_text() == "hi"
+
+
+def test_unpack_local_across_disks(tmp_path, monkeypatch):
+    import errno
+
+    from allbox.providers import _boxio
+
+    src = _tree(tmp_path / "src")
+    data, is_dir = _boxio.pack(str(src))
+    calls = []
+
+    def exdev(a, b):
+        calls.append(a)
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr(_boxio.os, "replace", exdev)
+    _boxio.unpack_local(data, str(tmp_path / "dst"), is_dir, "src")
+    assert (tmp_path / "dst" / "src" / "a.txt").read_text() == "a" and calls
