@@ -27,6 +27,7 @@ BUILTINS = {
     "dedalus": "allbox.providers.dedalus:DedalusProvider",
     "azure": "allbox.providers.azure:AzureProvider",
     "blacksmith": "allbox.providers.blacksmith:BlacksmithProvider",
+    "ssh": "allbox.providers.ssh:SshProvider",
 }
 
 

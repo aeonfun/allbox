@@ -1001,5 +1001,41 @@
   ],
   "source": "design brief",
   "status": "done"
+ },
+ {
+  "id": "ssh.create",
+  "feature": "create a Docker container on your own host over SSH with size, TTL (life_s, --rm), labels, network none or open; docker required, package refused, max_boxes",
+  "providers": [
+   "ssh"
+  ],
+  "source": "this provider (docs/providers/ssh.md)",
+  "status": "done"
+ },
+ {
+  "id": "ssh.exec",
+  "feature": "exec in the container with cwd, env over stdin, timeout (exit 124), output cap",
+  "providers": [
+   "ssh"
+  ],
+  "source": "this provider (docs/providers/ssh.md)",
+  "status": "done"
+ },
+ {
+  "id": "ssh.put_get",
+  "feature": "put/get file or directory (tar.gz through docker exec), skip paths, get file via docker cp",
+  "providers": [
+   "ssh"
+  ],
+  "source": "this provider (docs/providers/ssh.md)",
+  "status": "done"
+ },
+ {
+  "id": "ssh.destroy_list",
+  "feature": "destroy (gone = success, foreign refused) and list filtered on labels",
+  "providers": [
+   "ssh"
+  ],
+  "source": "this provider (docs/providers/ssh.md)",
+  "status": "done"
  }
 ]

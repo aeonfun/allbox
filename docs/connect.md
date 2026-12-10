@@ -51,6 +51,7 @@ Start with one. **e2b** is the easiest first pick for small throwaway boxes; add
 | [azure](providers/azure.md) | very big boxes (up to 64 vCPU / 512 GB), long runs | `az login` | `az`, `ssh`, `ssh-keygen` |
 | [dedalus](providers/dedalus.md) | a disk that survives sleep, no 24 h cap | `DEDALUS_API_KEY` | none |
 | [blacksmith](providers/blacksmith.md) | a warm CI runner (GitHub Actions) only; never for untrusted code | `blacksmith auth login` | `blacksmith`, `git` |
+| [ssh](providers/ssh.md) | your own Linux host (VM or server), one Docker container per box | `ALLBOX_SSH_KEY` (an SSH private key) | `ssh` |
 
 ## 3. Connect it
 
@@ -112,6 +113,23 @@ allbox never picks it unless you name it.
    [providers.blacksmith]
    options = { repo = "owner/name", workflow = "blacksmith-testbox.yml", ref = "main" }
    ```
+
+### ssh
+
+Your own Linux host as a provider: allbox runs one Docker container per box on it. Nothing is billed by allbox.
+
+1. On the host: sshd with key login for a user, Docker, and that user in the `docker` group (`docker info` works).
+2. Give allbox the SSH private key (not encrypted): `export ALLBOX_SSH_KEY="$(cat ~/.ssh/allbox_host)"`, or
+   `options.key_file` in the config.
+3. Tell allbox where the host is, in the config file (step 5):
+
+   ```toml
+   [providers.ssh]
+   options = { host = "203.0.113.10", user = "boxes", image = "ubuntu:24.04", known_hosts = "203.0.113.10 ssh-ed25519 AAAA..." }
+   ```
+
+   `known_hosts` pins the host's key (get it with `ssh-keyscan -t ed25519 HOST`). More options:
+   [providers/ssh.md](providers/ssh.md).
 
 ## 4. Check it works
 

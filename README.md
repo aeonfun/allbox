@@ -24,7 +24,8 @@
 **Run code in any cloud sandbox with the same commands, from your terminal, Python or an AI agent - OpenRouter for sandbox.** Connect the providers you already pay for, then create, use
 and delete boxes with the same commands everywhere:
 
-**e2b · daytona · depot · luxor · nirvana · azure · dedalus · blacksmith** (CI Testboxes), plus `local` for tests.
+**e2b · daytona · depot · luxor · nirvana · azure · dedalus · blacksmith** (CI Testboxes) · **ssh** (your own host,
+Docker per box), plus `local` for tests.
 
 ```sh
 allbox create --cpu 2 --mem 4 --ttl 30 --network none --name demo   # allbox picks the provider that fits
@@ -74,6 +75,7 @@ No account yet? `allbox create -p local --ttl 10 --name t1` runs a box as a plai
 | [azure](https://azure.microsoft.com) | very big boxes (64 vCPU / 512 GB), long runs |
 | [dedalus](https://dedaluslabs.ai) | a disk that survives sleep |
 | [blacksmith](https://www.blacksmith.sh) | a warm GitHub Actions runner (CI only) |
+| ssh | your own Linux host over SSH, one Docker container per box |
 
 Connect several and allbox routes each box to the first one that fits. `allbox route --cpu 16 --mem 64` shows
 the pick and why every other provider was left out. Details: [docs/connect.md#6](docs/connect.md#6-several-providers-how-allbox-picks-one).

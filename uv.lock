@@ -282,7 +282,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.17.6" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.1" },
 ]
-provides-extras = ["e2b", "daytona", "luxor", "depot", "nirvana", "dedalus", "azure", "blacksmith", "mcp", "all", "dev"]
+provides-extras = ["e2b", "daytona", "luxor", "depot", "nirvana", "dedalus", "azure", "blacksmith", "ssh", "mcp", "all", "dev"]
 
 [[package]]
 name = "annotated-types"

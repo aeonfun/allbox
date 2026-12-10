@@ -1,0 +1,7 @@
+#!/bin/sh
+# A fake `ssh` for offline tests: logs its argv to $FAKE_SSH_LOG and runs the last argument (the remote
+# shell line) here with sh, as sshd would on the host. FAKE_SSH_FAIL=TEXT: print TEXT, exit 255.
+[ -n "$FAKE_SSH_LOG" ] && printf '%s\n' "$*" >> "$FAKE_SSH_LOG"
+if [ -n "$FAKE_SSH_FAIL" ]; then echo "$FAKE_SSH_FAIL" >&2; exit 255; fi
+for a; do last=$a; done
+exec /bin/sh -c "$last"
