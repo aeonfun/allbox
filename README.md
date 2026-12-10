@@ -1,115 +1,97 @@
 # allbox
 
-One easy, safe CLI (`allbox`) and Python library for cloud sandboxes: **e2b, daytona, depot, luxor, nirvana,
-dedalus, azure, blacksmith** (Testboxes), plus `local` (subprocess or Docker) for tests.
+**One CLI and Python library for cloud sandboxes.** Connect the providers you already pay for, then create, use
+and delete boxes with the same commands everywhere:
 
-Same commands on every provider, and the same safety rules:
-
-- **Owner ledger + owner label** on every box. Commands only act on boxes this install created; a foreign box
-  is refused (exit 2), and a list with one foreign box is refused whole.
-- **TTL auto-delete** on every box (default 60 min), by the provider itself or a detached reaper, with
-  `allbox reap` as the backstop; a failed delete is retried and flagged in `allbox ls`. No-end boxes need `--keep`.
-- **Cost cap** per create: list price x TTL over the cap (default $5) is refused (exit 4) unless you raise it
-  with `--max-usd`; a total cap per box (default 4 x its create cap) bounds repeated `extend`.
-- **Network modes** `none | package | open`, only where the provider really enforces them.
-- **Keys never printed**: read from env vars (or `pass:` / `cmd:` sources), scrubbed from every error.
-- **Plug-ins in any language**: providers speak JSON over stdin/stdout; drop `allbox-provider-<name>` on PATH.
-
-Status: core, CLI, MCP server, agent skills and every built-in provider (e2b, daytona, depot, luxor, nirvana,
-dedalus, azure, blacksmith, local) work, each with offline tests; `allbox providers` lists them. See [docs/SPEC.md](docs/SPEC.md) and [FEATURES.json](FEATURES.json).
-
-## Install
+**e2b · daytona · depot · luxor · nirvana · azure · dedalus · blacksmith** (CI Testboxes), plus `local` for tests.
 
 ```sh
-pip install allbox            # core + local
-pip install 'allbox[e2b]'     # plus a provider SDK (e2b, daytona, luxor, or all)
-```
-
-From a checkout: `pip install -e '.[dev]'`.
-
-## Quickstart
-
-```sh
-export E2B_API_KEY=...                       # or DAYTONA_API_KEY, DEPOT_TOKEN, LUXOR_API_KEY, ...
-allbox doctor                                   # keys, CLIs and SDKs per provider
-allbox route --cpu 4 --mem 8 --network none     # which provider fits, and why the others do not
-
-allbox create --cpu 2 --mem 4 --ttl 30 --network none --name demo   # routed; or -p e2b
+allbox create --cpu 2 --mem 4 --ttl 30 --network none --name demo   # allbox picks the provider that fits
 allbox put demo ./src /work/src
-allbox exec demo -- "cd /work/src && make test"  # streams output, exits with the command's code
-allbox get demo /work/src/out ./out
-allbox ls                                        # your boxes; expired ones flagged
-allbox cost
-allbox rm demo                                   # or: allbox rm --mine
+allbox exec demo -- "cd /work/src && make test"
+allbox rm demo
 ```
 
-Offline, no keys, for trying it out:
+## Get started in 3 steps
+
+**1. Install** (Python 3.10+, 3.11+ for e2b; not on PyPI yet), from a checkout of this repo:
 
 ```sh
-allbox create -p local --ttl 10 --name t1
-allbox exec t1 -- 'echo hi from $PWD'
+pip install './allbox[all]'      # or: uv tool install './allbox[all]'
+```
+
+**2. Connect a provider:** give allbox your account's key. e2b is the easiest first one:
+
+```sh
+export E2B_API_KEY=e2b_...       # from https://e2b.dev, dashboard, Keys
+```
+
+Every provider's key, where to get it, and how to keep keys in `pass`, 1Password or a file:
+**[docs/connect.md](docs/connect.md)**.
+
+**3. Check and go:**
+
+```sh
+allbox doctor                                        # ok / NO per provider, and what is missing
+allbox create -p e2b --ttl 30 --name t1 --dry-run    # plan and price, creates nothing
+allbox create -p e2b --ttl 30 --name t1
+allbox exec t1 -- 'uname -a'
 allbox rm t1
 ```
 
-Every command takes `--json` for scripts and agents.
+No account yet? `allbox create -p local --ttl 10 --name t1` runs a box as a plain folder on your machine.
 
-## MCP server
+## Which provider?
 
-`allbox mcp` serves the same operations as MCP tools over stdio, for agents that speak MCP:
+| provider | best for |
+|---|---|
+| e2b | small throwaway boxes, fast starts |
+| daytona | Docker in Docker, any image, GPUs |
+| depot | native arm64, fast Docker builds |
+| luxor | 8 to 32 vCPU, many boxes at once |
+| nirvana | cheapest big CPU boxes, SSH |
+| azure | very big boxes (64 vCPU / 512 GB), long runs |
+| dedalus | a disk that survives sleep |
+| blacksmith | a warm GitHub Actions runner (CI only) |
 
-```sh
-pip install 'allbox[mcp]'
-claude mcp add allbox -- allbox mcp        # Claude Code
-```
+Connect several and allbox routes each box to the first one that fits. `allbox route --cpu 16 --mem 64` shows
+the pick and why every other provider was left out. Details: [docs/connect.md#6](docs/connect.md#6-several-providers-how-allbox-picks-one).
 
-Other clients (JSON config):
+## Safe by default
 
-```json
-{ "mcpServers": { "allbox": { "command": "allbox", "args": ["mcp"] } } }
-```
+- **Every box ends:** a TTL on every box (default 60 min), deleted by the provider or a background reaper, with
+  `allbox reap` as a backstop. `--keep` is the only way to a box with no end.
+- **Only your boxes:** allbox labels and records every box it makes, and refuses to touch any other.
+- **Cost cap:** a create whose list price x TTL is over the cap (default $5) is refused unless you raise it.
+- **Real network modes:** `none`, `package` (registries only) or `open`, and only where the provider enforces them.
+- **Keys never printed:** read from env vars, `pass`, a command or a file; scrubbed from every error.
 
-Tools: `providers`, `route`, `create`, `exec`, `put`, `get`, `ls`, `rm`, `extend`, `cost`, `reap`, `doctor`.
-They go through the same `Client` as the CLI, so the guards are the same: only boxes this install created,
-a TTL on every box (`create` requires `ttl_min > 0`; no-end boxes are CLI only), and the cost cap. On top:
-`put`/`get` local paths stay inside one folder (config `mcp.root`, default `~/.local/share/allbox/work`; `get`
-never overwrites unless `overwrite=true`), the `local` provider is refused unless config `mcp.allow_local = true`,
-and a cap above the configured one needs config `mcp.allow_cap_override = true` plus a `max_usd_reason`, stored
-on the box's ledger row. Errors come back as tool errors with the CLI's JSON `{"error","kind","exit"}`; `exec`
-output keeps the last 20,000 characters per stream (`max_output_chars`).
+## Use it from
 
-## Agent skills
+- **The shell:** every command takes `--json` for scripts. `allbox --help` lists them all.
+- **Python:** `from allbox.core import Client`, same commands as methods. Example in
+  [docs/connect.md#8](docs/connect.md#8-from-python).
+- **AI agents:** `allbox mcp` is an MCP server (`claude mcp add allbox -- allbox mcp`), and
+  `allbox skills install` adds agent skills for every provider. See [docs/connect.md#9](docs/connect.md#9-from-an-ai-agent-mcp-and-skills).
 
-[skills/](skills/) holds Agent Skills (`SKILL.md` folders) for Claude Code and similar agents: a router skill
-(`allbox`: when to use a sandbox, which provider, commands, safety rules) and one per provider (setup, limits,
-prices with a date, gotchas).
+## Docs
 
-```sh
-allbox skills install                   # into ~/.claude/skills
-allbox skills install --dir PATH        # any agent's skills dir; --force replaces existing copies
-```
+- [docs/connect.md](docs/connect.md): connect providers, config file, routing, Python, agents, troubleshooting
+- [docs/providers/](docs/providers/): one page per provider (options, limits, prices, gotchas)
+- [docs/SPEC.md](docs/SPEC.md): full reference (commands, guards, plug-in contract)
 
-## Config (optional)
+## Add your own provider
 
-`~/.config/allbox/config.toml`:
-
-```toml
-max_usd = 5.0
-default_ttl_min = 60
-
-[providers.e2b]
-key = "pass:path/to/entry"     # or env:NAME, cmd:SHELL COMMAND, file:PATH
-max = { cpu = 8, mem_gib = 8 } # your plan's limits
-```
-
-## Writing a provider
-
-Implement the ops in [docs/SPEC.md](docs/SPEC.md#provider-plug-in-contract) either as a Python class in
-`allbox/providers/<name>.py` or as an executable `allbox-provider-<name>` in any language:
+Implement the ops in [docs/SPEC.md](docs/SPEC.md#provider-plug-in-contract) as a Python class in
+`allbox/providers/<name>.py`, or as an executable `allbox-provider-<name>` on PATH in any language (JSON over
+stdin and stdout):
 
 ```sh
 echo '{"cpu":1,"mem_gib":1,"network":"open","life_s":600,"labels":{}}' | allbox-provider-myco create
 # {"id": "box-123", "cpu": 1, "mem_gib": 1, "disk_gib": 10}
 ```
+
+Development: `pip install -e '.[dev]'`, then `pytest`. Status of every feature: [FEATURES.json](FEATURES.json).
 
 ## License
 
