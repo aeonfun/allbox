@@ -444,3 +444,39 @@ def test_create_error_without_ref_still_kills_box(fake):
     c = creates(state)[0]
     assert c["idempotency_key"] == c["metadata"]["allbox-ref"] and len(c["idempotency_key"]) == 12
     assert any(x[0] == "kill" and x[1] == "sb1" for x in state["calls"]) and not state["boxes"]
+
+
+def test_put_retry_writes_a_fresh_name(fake, tmp_path, monkeypatch):
+    """Live: after a write times out, envd answers every later write to that path with "500: error opening
+    file: ... permission denied", so a retry must use a new name and the unpack drops the half-written one."""
+    sdk, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 0.5})["id"]
+    monkeypatch.setattr(type(p), "sleep", staticmethod(lambda s: None))
+    timed_out: set = set()
+    orig = sdk.Sandbox.connect.__func__
+
+    def connect(cls, sid, **kw):
+        sb = orig(cls, sid, **kw)
+        real = sb.files.write
+
+        def write(path, data, **kw):
+            if path in timed_out:
+                raise Exception(f"500: error opening file: open {path}: permission denied")
+            if not timed_out:
+                timed_out.add(path)
+                state["calls"].append(("write", path, kw))
+                raise Exception("Request failed: error sending request: operation timed out")
+            return real(path, data, **kw)
+
+        sb.files.write = write
+        return sb
+
+    monkeypatch.setattr(sdk.Sandbox, "connect", classmethod(connect))
+    f = tmp_path / "a.txt"
+    f.write_text("hello")
+    assert p.call("put", {"id": sid, "local": str(f), "remote": "/work/a.txt"}) == {}
+    w = [c[1] for c in state["calls"] if c[0] == "write"]
+    assert len(w) == 2 and w[0] != w[1] and all(x.startswith("/tmp/allbox-") for x in w)
+    unpack = [c[1] for c in state["calls"] if c[0] == "run"][-1]
+    assert w[1] in unpack and unpack.endswith(f"rm -f {w[0]} || true")

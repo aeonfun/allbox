@@ -44,7 +44,8 @@ Network: `none` = `allow_internet_access=False`; `package` = `network.allow_out`
   guest most likely ran out of memory. Retrying the same box rarely helps; remove it and use a bigger size.
 - Never run `e2b sandbox kill --all` on a shared team: it kills every box, not only yours.
 - Big uploads can outlast the SDK request timeout: allbox gives each upload 120 s plus 2 s per MiB (max 15 min)
-  and retries on timeouts.
+  and retries on timeouts. Each retry writes a new `/tmp/allbox-*.tgz` name: after a write times out, envd
+  answers every later write to that path with `500: error opening file: ... permission denied`.
 - Region is per project, not per box.
 
 ## Notes (2026-12-09)
