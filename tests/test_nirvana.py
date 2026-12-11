@@ -376,3 +376,9 @@ def test_reaper_option_spawns_detached_reaper_and_reap_deletes(prov, monkeypatch
     assert out["id"] in prov.cloud.vms
     assert prov.call("_reap", {"id": out["id"], "at": 0}) == {}
     assert out["id"] not in prov.cloud.vms
+
+
+def test_caps_allow_highcpu_48():
+    # n1-highcpu-48 (48 vCPU / 96 GB) is on sale in us-sva-2 since 2026-12-11
+    c = N.NirvanaProvider.CAPS
+    assert (c.max_cpu, c.max_mem_gib) == (48, 128)
