@@ -30,6 +30,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import shlex
 import socket
 import sys
 import time
@@ -275,11 +276,23 @@ class E2BProvider(Provider):
     def op_put(self, req: dict) -> dict:
         sb = self.connect(str(req["id"]))
         data, is_dir = io.pack_req(req, self.config)
-        tgz = io.tmp_name()
         timeout = upload_timeout(self.config, len(data))  # big tarballs outlast the SDK default
-        io.retry(lambda: sb.files.write(tgz, data, user=self.user, request_timeout=timeout))
+        # A fresh name each try: after a write times out, envd refuses every later write to that same path
+        # ("500: error opening file: ... permission denied", seen live and in nimrod cases), so a retry on
+        # the old name could never pass. The half-written files of earlier tries go with the unpack.
+        tried: list[str] = []
+
+        def write() -> None:
+            tried.append(io.tmp_name())
+            sb.files.write(tried[-1], data, user=self.user, request_timeout=timeout)
+
+        io.retry(write, sleep=self.sleep)
+        tgz, stale = tried[-1], tried[:-1]
         name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
-        code, _, err = self.run(sb, io.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name), 600)
+        cmd = io.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name)
+        if stale:
+            cmd += "; rm -f " + " ".join(shlex.quote(s) for s in stale) + " || true"
+        code, _, err = self.run(sb, cmd, 600)
         if code:
             raise ProviderError(f"unpack into {req['remote']} failed: {str(err)[-300:]}", "transfer")
         return {}
