@@ -20,6 +20,7 @@ How it works:
 - Sizes are instance types (`n1-highcpu-N` 2 GB per vCPU, `n1-standard-N` 4 GB, `n1-highmem-N` 8 GB).
   create picks the cheapest type on sale with at least the asked vCPU and memory and reports the real size.
   Types marked `available: false` are skipped. Boot disk: 64 to 512 GB.
+  Biggest on sale in us-sva-2 (2026-12-11): `n1-highcpu-48` (48 vCPU / 96 GB), so the cap is 48 vCPU.
 - Owner labels ride as VM tags (`allbox` marker, `al:KEY:VALUE`, or `alx:<hex>` for values with other
   characters). Only VMs named `allbox-*` with the marker tag are ever acted on.
 - First create makes the VPC `allbox-vpc` and reuses it after. Each VM gets one firewall rule

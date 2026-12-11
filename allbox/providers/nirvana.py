@@ -103,7 +103,7 @@ class NirvanaProvider(Provider):
         docker=True,
         labels=True,
         native_ttl=False,
-        max_cpu=32,
+        max_cpu=48,  # n1-highcpu-48 on sale again in us-sva-2 (2026-12-11); 64s are not
         max_mem_gib=128,
         max_disk_gib=512,
         max_life_s=None,
