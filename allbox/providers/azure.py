@@ -15,7 +15,9 @@ Needs `az`, `ssh`, `ssh-keygen`.
 - Inbound: SSH (22) only from this machine's public IPv4; when that IP moves, exec/put/get move the rule.
 - Size: the cheapest entry of the size table (options.sizes replaces it) that fits cpu, memory and arch.
   Regions (options.regions) are tried in order; a region that refuses the size (capacity, SKU, quota) is
-  cleaned up and the next one tried. If that cleanup fails, create stops with an error carrying the
+  cleaned up and the next one tried. A generic "resource deployment operation failed" is decided from the
+  deployment's failed operations (QuotaExceeded, SkuNotAvailable...), read before the group is deleted; when
+  they cannot be read, it counts as refused. If that cleanup fails, create stops with an error carrying the
   group name (box_id), so the ledger keeps it and `allbox rm` / reap delete it.
 - Life: deletion at TTL is the allbox reaper. A TTL up to 24 h also sets an Azure auto-shutdown
   (deallocate, a daily UTC time) at the TTL, which stops compute billing even when this machine is off.
@@ -101,6 +103,10 @@ REGION_REFUSED = re.compile(
     r"exceeding approved|results in exceeding|not available in location|capacity|LocationNotAvailable|"
     r"NotAvailableForSubscription"
 )
+# az vm create's generic ARM failure: the real cause (QuotaExceeded, SkuNotAvailable, ...) is in the
+# deployment's operations, read before the group is deleted (deploy_details). When they cannot be read, this
+# text alone counts as region-refused, so the next region is tried.
+DEPLOY_FAILED = re.compile(r"(?i)DeploymentFailed|resource deployment operation failed")
 
 
 def az_kind(text: str) -> str:
@@ -181,7 +187,29 @@ def run_az(argv: list[str], timeout: float, env: dict | None = None) -> tuple[in
 
 
 class AzError(ProviderError):
-    pass
+    # inner: the failed deployment operations' codes and messages (None when not a deployment failure, or
+    # when they could not be read)
+    inner: str | None = None
+
+
+def region_refused(e: AzError) -> bool:
+    """A refusal to try the next region for: the words of REGION_REFUSED (inner details included), or a
+    generic deployment failure whose inner details could not be read."""
+    text = str(e)
+    if REGION_REFUSED.search(text):
+        return True
+    return e.inner is None and bool(DEPLOY_FAILED.search(text))
+
+
+def _op_errors(err, out: list[str]) -> None:
+    """code: message of an ARM error and its nested details, depth first."""
+    if not isinstance(err, dict):
+        return
+    code, msg = str(err.get("code") or ""), str(err.get("message") or "")
+    if code or msg:
+        out.append(f"{code}: {msg[:400]}" if code else msg[:400])
+    for d in err.get("details") or []:
+        _op_errors(d, out)
 
 
 class AzureProvider(Provider):
@@ -375,7 +403,7 @@ class AzureProvider(Provider):
             try:
                 rg = self._create_in(region, size, disk, image, ip, life_s, mode, labels)
             except AzError as e:
-                if REGION_REFUSED.search(str(e)):
+                if region_refused(e):
                     refused.append(f"{region}: {str(e)[:900]}")
                     continue
                 raise
@@ -483,10 +511,59 @@ class AzureProvider(Provider):
             deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
             R.wait_ssh(self.ssh(rg), deadline, ready, sleep=self.sleep)
         except BaseException as e:
+            if isinstance(e, AzError) and DEPLOY_FAILED.search(str(e)):
+                e = self.with_deploy_details(rg, e)  # read before the group (and its deployments) is deleted
             # retried; if the group still is not deleted, the error carries its name so the ledger keeps it
             R.cleanup_failed_create(lambda: self.op_destroy({"id": rg}), rg, e, sleep=self.sleep)
-            raise
+            raise e from None
         return rg
+
+    def deploy_details(self, rg: str) -> str | None:
+        """The failed operations of the group's failed deployments ('QuotaExceeded: ...'), None when none can
+        be read. Best effort: any az or parse failure is None."""
+        try:
+            names = self.az(
+                "deployment",
+                "group",
+                "list",
+                "-g",
+                rg,
+                "--query",
+                "[?properties.provisioningState=='Failed'].name",
+                timeout=120,
+                check=False,
+            )
+            errs: list[str] = []
+            for name in names if isinstance(names, list) else []:
+                ops = self.az(
+                    "deployment", "operation", "group", "list", "-g", rg, "-n", str(name), timeout=120, check=False
+                )
+                for op in ops if isinstance(ops, list) else []:
+                    props = (op or {}).get("properties") or {}
+                    if props.get("provisioningState") != "Failed":
+                        continue
+                    sm = props.get("statusMessage")
+                    if isinstance(sm, str):
+                        try:
+                            sm = json.loads(sm)
+                        except ValueError:
+                            sm = {"message": sm}
+                    if isinstance(sm, dict):
+                        _op_errors(sm.get("error") if isinstance(sm.get("error"), dict) else sm, errs)
+        except (ValueError, TypeError, AttributeError):
+            return None
+        seen = [x for i, x in enumerate(errs) if x and x not in errs[:i]]
+        return keys.scrub(" | ".join(seen))[:900] if seen else None
+
+    def with_deploy_details(self, rg: str, e: AzError) -> AzError:
+        """e with the deployment's inner errors added (message, kind and inner); e itself when unreadable."""
+        inner = self.deploy_details(rg)
+        if not inner:
+            return e
+        kind = az_kind(inner)
+        out = AzError(f"{e} [inner: {inner}]", kind if kind != "other" else e.kind)
+        out.inner = inner
+        return out
 
     def grant_cleaner(self, rg: str) -> None:
         """options.cleaner: the install record (JSON with principal_id, role_id, subscription) of an

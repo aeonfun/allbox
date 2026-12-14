@@ -45,6 +45,11 @@ How it works:
 - A failed create deletes its group, tried 3 times. If that still fails, the error carries the group name
   (`box_id`), so the ledger keeps it and `allbox rm` / `allbox reap` delete it. The same goes for the
   group of a region that refused the size: create then stops instead of trying the next region.
+- When `az vm create` fails with only the generic "At least one resource deployment operation failed",
+  create reads the failed deployment operations in the group (their `statusMessage` error codes, such as
+  `QuotaExceeded` or `SkuNotAvailable`) before deleting it, and decides from those whether the region
+  refused; the codes are added to the error. If they cannot be read, the generic text counts as a region
+  refusal, so the next region is tried.
 - exec env (`--env`) goes over ssh's stdin as `export` lines and is read by the remote shell: it is never
   in the remote command line or the guest's process list. get streams the archive to a local file, so
   any size works.
