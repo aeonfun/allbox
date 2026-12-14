@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/readme-hero.jpg" alt="allbox: a glossy orange box inside a white ring, over a dusk sky and a sea of clouds" width="100%" />
+  <img src="docs/assets/readme-hero.jpg" alt="allbox - run code in any cloud sandbox. Shown as the allbox mark, a dashed cube with an orange chevron, inside a white ring over a dusk sky and a sea of clouds." width="100%" />
 </p>
 
 <h1 align="center">allbox</h1>
