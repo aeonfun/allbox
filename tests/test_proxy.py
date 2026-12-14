@@ -114,8 +114,12 @@ def test_injects_key_and_hides_it(stack):
     assert seen["path"] == "/v1/messages?beta=1" and seen["body"] == b'{"m":1}'
     assert KEY.encode() not in body and b"<secret>" in body  # an upstream echo is masked
     assert KEY not in json.dumps(hd)
+    want = "box=b:0123456789abcdef host=api.anthropic.com method=POST path=/v1/messages status=200"
+    deadline = time.monotonic() + 5  # the proxy logs after the last byte goes out: wait for the line
+    while want not in stack["log"].getvalue() and time.monotonic() < deadline:
+        time.sleep(0.02)
     log = stack["log"].getvalue()
-    assert "box=b:0123456789abcdef host=api.anthropic.com method=POST path=/v1/messages status=200" in log
+    assert want in log
     assert KEY not in log and t not in log and "beta" not in log
 
 
