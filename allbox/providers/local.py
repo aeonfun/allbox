@@ -30,6 +30,9 @@ subprocess only (tests of a host that drives boxes, e.g. a host's own loop tests
   plain box.
 - Paths: /work maps to the box's work dir; a path in the box's home (as $HOME prints it) is taken as is.
   get with "file": true copies one regular file (symlinks followed).
+- pause / resume: record the state in meta.json (processes are not frozen); exec on a paused box fails kind
+  "other" until resume. url: http://127.0.0.1:PORT (a subprocess box shares the host's ports); option
+  url_token (tests) adds ?token=VALUE, a URL that needs its token.
 - Test hooks: fail_network (the network op fails), fail_destroy (destroy fails).
 """
 
@@ -88,13 +91,14 @@ class LocalProvider(Provider):
         docker = self.backend == "docker"
         ops = ["create", "exec", "put", "get", "destroy", "list", "extend"]
         if not docker:
-            ops += ["snapshot", "drop_snapshot", "network"]
+            ops += ["snapshot", "drop_snapshot", "network", "pause", "resume", "url"]
         return Capabilities(
             name=self.name,
             network=["none", "open"] if docker else ["open"],
             arch=["arm64" if os.uname().machine in ("arm64", "aarch64") else "x64"],
             ops=ops,
             snapshots=not docker,
+            pause=not docker,
             set_network=not docker,
             docker=False,
             images=docker,
@@ -274,6 +278,26 @@ class LocalProvider(Provider):
         (d / "meta.json").write_text(json.dumps(meta))
         return {}
 
+    def _set_paused(self, sid: str, paused: bool) -> None:
+        d = self._subprocess_only(sid, "pause" if paused else "resume")
+        meta = self.meta(sid)
+        meta["paused"] = paused
+        (d / "meta.json").write_text(json.dumps(meta))
+
+    def op_pause(self, req: dict) -> dict:
+        self._set_paused(str(req["id"]), True)
+        return {}
+
+    def op_resume(self, req: dict) -> dict:
+        self._set_paused(str(req["id"]), False)
+        return {}
+
+    def op_url(self, req: dict) -> dict:
+        self._subprocess_only(str(req["id"]), "url")
+        port = int(req["port"])
+        tok = self.config.get("url_token")
+        return {"url": f"http://127.0.0.1:{port}/" + (f"?token={tok}" if tok else "")}
+
     def op_snapshot(self, req: dict) -> dict:
         if req.get("snapshot"):  # the wait for a save started with "start"
             name = str(req["snapshot"])
@@ -317,6 +341,8 @@ class LocalProvider(Provider):
         d = self.boxdir(sid)
         timeout = req.get("timeout_s") or None
         envs = {str(k): str(v) for k, v in (req.get("env") or {}).items()}
+        if self.meta(sid).get("paused"):
+            raise ProviderError(f"box {sid} is paused: resume it first", "other")
         if self.meta(sid).get("backend") == "docker":
             argv = ["docker", "exec", "-w", req.get("cwd") or "/work"]
             for k, v in envs.items():

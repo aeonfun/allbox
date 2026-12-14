@@ -92,6 +92,8 @@ def public_row(row: dict) -> dict:
             "unknown",
             "reap_error",
             "reap_failed_at",
+            "paused",
+            "from",
         )
     }
     out = {k: v for k, v in out.items() if v not in (None, "", {})}
@@ -212,7 +214,14 @@ class Client:
         hosts: list[str] | None = None,
         dry_run: bool = False,
         spawn_reaper: bool = True,
+        from_snapshot: str = "",
     ) -> dict:
+        if from_snapshot:  # a snapshot of ours goes to the provider that made it; any other needs -p
+            from . import ops
+
+            provider = ops.snapshot_provider(self, from_snapshot, provider)
+            ops.need_op(self, provider, "snapshot", "start a box from a snapshot")
+            from_snapshot = ops.snapshot_id(self, from_snapshot)
         if keep and ttl_min not in (None, 0):
             raise Refused("--keep means no auto-delete: drop --ttl (or pass --ttl 0) to keep a box")
         if keep:
@@ -271,6 +280,8 @@ class Client:
             "labels": all_labels,
             "hosts": list(hosts or []),
         }
+        if from_snapshot:
+            req["from"] = from_snapshot
         plan = {
             "provider": provider,
             "request": {**req, "labels": {**all_labels, guard.REF_LABEL: "<random>"}},
@@ -307,6 +318,7 @@ class Client:
                 "max_usd": cap,
                 "max_total_usd": config.max_total_usd(self.cfg, cap),
                 "pending": True,
+                **({"from": from_snapshot} if from_snapshot else {}),
             }
         )
         try:
@@ -621,6 +633,43 @@ class Client:
             "total_usd": round(sum(i["usd"] for i in items), 4),
             "note": "list-price estimate from the ledger, not a bill",
         }
+
+    # ------------------------------------------------------------ optional ops (ops.py)
+
+    def snapshot(self, target: str, wait: bool = True) -> dict:
+        from . import ops
+
+        return ops.snapshot(self, target, wait=wait)
+
+    def snapshots(self, provider: str | None = None) -> dict:
+        from . import ops
+
+        return ops.snapshots(self, provider)
+
+    def snapshot_rm(self, provider: str, snapshot: str, dry_run: bool = False) -> dict:
+        from . import ops
+
+        return ops.snapshot_rm(self, provider, snapshot, dry_run=dry_run)
+
+    def pause(self, target: str) -> dict:
+        from . import ops
+
+        return ops.pause(self, target)
+
+    def resume(self, target: str) -> dict:
+        from . import ops
+
+        return ops.resume(self, target)
+
+    def url(self, target: str, port: int, show_token: bool = False) -> dict:
+        from . import ops
+
+        return ops.url(self, target, port, show_token=show_token)
+
+    def net(self, target: str, mode: str, hosts: list[str] | None = None) -> dict:
+        from . import ops
+
+        return ops.net(self, target, mode, hosts=hosts)
 
     # ------------------------------------------------------------ reaper
 

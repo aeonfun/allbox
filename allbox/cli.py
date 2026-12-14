@@ -52,6 +52,8 @@ def _state(b: dict) -> str:
         return "EXPIRED, DELETE FAILED"
     if b.get("orphan"):
         return "ORPHAN (create failed)"
+    if b.get("paused") and not b["expired"]:
+        return "paused"
     return "EXPIRED" if b["expired"] else "live"
 
 
@@ -96,6 +98,9 @@ def build() -> Parser:
     c.add_argument("--label", action="append", default=[], metavar="K=V")
     c.add_argument("--host", action="append", default=[], help="extra allowed host for --network package")
     c.add_argument("--dry-run", action="store_true", help="print the plan and price, create nothing")
+    c.add_argument(
+        "--from", dest="from_snapshot", default="", metavar="SNAPSHOT", help="start from a snapshot (yours, or with -p)"
+    )
 
     e = add("exec", "run a command in a box; streams output, exits with its code")
     e.add_argument("target")
@@ -149,6 +154,27 @@ def build() -> Parser:
     rp.add_argument("--dry-run", action="store_true")
     add("doctor", "check keys, CLIs and SDKs per provider")
     add("mcp", "serve the MCP tools on stdio (needs the mcp extra)")
+    sn = add("snapshot", "save a snapshot of your box (recorded in the snapshot ledger)")
+    sn.add_argument("target")
+    sn.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True, help="wait until saved (default)")
+    sl = add("snapshots", "your snapshots (ledger + what the provider lists)")
+    sl.add_argument("--provider", "-p")
+    sr = add("snapshot-rm", "drop a snapshot this install made (never a foreign one)")
+    sr.add_argument("snapshot")
+    sr.add_argument("--provider", "-p", required=True)
+    sr.add_argument("--dry-run", action="store_true")
+    pa = add("pause", "pause your box (TTL keeps counting; the reaper still ends it)")
+    pa.add_argument("target")
+    rs = add("resume", "resume your paused box (ends at its TTL as before)")
+    rs.add_argument("target")
+    ur = add("url", "public URL of a port in your box (tokens hidden unless --show-token)")
+    ur.add_argument("target")
+    ur.add_argument("port", type=int)
+    ur.add_argument("--show-token", action="store_true", help="print a URL that needs its token, token included")
+    nt = add("net", "change your running box's network mode (read back by the provider)")
+    nt.add_argument("target")
+    nt.add_argument("mode", choices=["none", "package", "open"])
+    nt.add_argument("--host", action="append", default=[], help="extra allowed host for package")
     sk = add("skills", "agent skills (SKILL.md) shipped with allbox")
     sk.add_argument("action", choices=["install", "list"])
     sk.add_argument("--dir", default="", help="target skills dir (default ~/.claude/skills)")
@@ -208,6 +234,7 @@ def run(argv: list[str], client: Client | None = None) -> int:
             labels=kv(args.label, "--label"),
             hosts=args.host,
             dry_run=args.dry_run,
+            from_snapshot=args.from_snapshot,
         )
         if out.get("dry_run"):
             emit(args, out, json.dumps(out, indent=2))
@@ -377,7 +404,53 @@ def run(argv: list[str], client: Client | None = None) -> int:
             )
         emit(args, {"providers": out}, "\n".join(lines))
         return 0
+    rc = _ops(args, client)
+    if rc is not None:
+        return rc
     raise Usage(f"unknown command {cmd}")
+
+
+def _ops(args, client: Client) -> int | None:
+    """snapshot, snapshots, snapshot-rm, pause, resume, url, net (ops.py); None = not one of them."""
+    cmd = args.cmd
+    if cmd == "snapshot":
+        out = client.snapshot(args.target, wait=args.wait)
+        emit(args, out, f"{out['provider']} {out['snapshot']} {'ready' if out['ready'] else 'saving'}")
+        return 0
+    if cmd == "snapshots":
+        out = client.snapshots(args.provider)
+        rows = [["PROVIDER", "SNAPSHOT", "BOX", "CREATED", "STATE"]]
+        for x in out["snapshots"]:
+            rows.append(
+                [
+                    x.get("provider", ""),
+                    x.get("snapshot") or "(pending)",
+                    x.get("box_name") or x.get("box") or "",
+                    x.get("created") or "",
+                    x.get("state", "") + ("" if x.get("mine") else " (not in ledger, read-only)"),
+                ]
+            )
+        text = _table(rows) if out["snapshots"] else "no snapshots"
+        text += "".join(f"\nerror {e['provider']}: {e['error']}" for e in out.get("errors", []))
+        emit(args, out, text)
+        return 1 if out.get("errors") else 0
+    if cmd == "snapshot-rm":
+        out = client.snapshot_rm(args.provider, args.snapshot, dry_run=args.dry_run)
+        emit(args, out, f"{out['provider']} {out['snapshot']} {out.get('state') or out.get('would')}")
+        return 0
+    if cmd in ("pause", "resume"):
+        out = getattr(client, cmd)(args.target)
+        emit(args, out, f"{out['id']} {out['state']} (expires {out.get('expires') or 'never'})")
+        return 0
+    if cmd == "url":
+        out = client.url(args.target, args.port, show_token=args.show_token)
+        emit(args, out, out["url"] + (f"\n{out['hint']}" if out.get("hint") else ""))
+        return 0
+    if cmd == "net":
+        out = client.net(args.target, args.mode, hosts=args.host)
+        emit(args, out, f"{out['id']} network {out['network']}")
+        return 0
+    return None
 
 
 def _quote(s: str) -> str:
