@@ -53,7 +53,10 @@ allbox reap                                                    # delete your box
 
 Create flags: `-p NAME`, `--cpu N`, `--mem GIB`, `--disk GIB`, `--network none|package|open`, `--host H`
 (extra allowed host for `package`), `--arch x64|arm64`, `--image REF`, `--ttl MIN`, `--max-usd USD`,
-`--name`, `--label K=V`, `--dry-run`. Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
+`--name`, `--label K=V`, `--dry-run`, `--fallback P2,P3` (providers to try after `-p NAME`), `--no-fallback`.
+A routed create that fails before any box exists (quota, key, size, rate, a clear outage) tries the next
+provider `allbox route` lists under `create tries`; an unknown outcome (timeout) never does: check `allbox ls`.
+Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
 
 Work in `/work` (made by create, owned by the user exec runs as). A box is named by its name, id or ledger key.
 
@@ -75,8 +78,9 @@ Work in `/work` (made by create, owned by the user exec runs as). A box is named
 
 Add `--json` to any command for one JSON object on stdout.
 
-- `create`: `{"key","provider","id","name","created","expires","network","cpu","mem_gib","disk_gib","rate_usd_h","max_usd","expired","run_h","usd"}`
-- `create --dry-run`: `{"dry_run":true,"provider","request","ttl_min","rate_usd_h","est_usd","max_usd","route"?}`
+- `create`: `{"key","provider","id","name","created","expires","network","cpu","mem_gib","disk_gib","rate_usd_h","max_usd","expired","run_h","usd","attempts"}`
+  (`attempts`: one `{"provider","try","ok"}` or `{"provider","try","kind","error"}` per try; a failed create's error has it too)
+- `create --dry-run`: `{"dry_run":true,"provider","request","ttl_min","rate_usd_h","est_usd","max_usd","route"?,"fallback"}`
 - `exec`: `{"exit","stdout","stderr"}`; exit 124 = timed out
 - `ls`: `{"boxes":[...],"expired":N,"foreign"?:[{"provider","id","mine":false,"read_only":true}]}`
 - `rm`: `{"removed":[{"key","provider","id","state":"deleted|gone","usd"}],"dry_run"}`

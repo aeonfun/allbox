@@ -106,23 +106,33 @@ class ProviderError(Exception):
 
     box_id: set by a create that made a box but could not finish or clean it up (an orphan the host
     keeps in its ledger and deletes later).
+    no_box: set by a create that knows it left no box (it cleaned up every try), so an outage kind may
+    still fall back to the next provider (allbox/fallback.py).
     """
 
-    def __init__(self, message: str, kind: str = "other", box_id: str | None = None):
+    def __init__(self, message: str, kind: str = "other", box_id: str | None = None, no_box: bool = False):
         super().__init__(message)
         self.kind = kind if kind in ERROR_KINDS else "other"
         self.box_id = str(box_id) if box_id else None
+        self.no_box = bool(no_box) and not self.box_id
 
     def to_json(self) -> dict:
         out = {"error": str(self), "kind": self.kind}
         if self.box_id:
             out["box_id"] = self.box_id
+        if self.no_box:
+            out["no_box"] = True
         return out
 
     @classmethod
     def from_json(cls, d: dict) -> ProviderError:
         """The error line of a plug-in ({"error", "kind", "box_id"?}) as a ProviderError."""
-        return cls(str(d.get("error") or "error"), str(d.get("kind") or "other"), box_id=d.get("box_id"))
+        return cls(
+            str(d.get("error") or "error"),
+            str(d.get("kind") or "other"),
+            box_id=d.get("box_id"),
+            no_box=bool(d.get("no_box")),
+        )
 
 
 @dataclass

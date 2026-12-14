@@ -50,8 +50,11 @@ class ToolFailed(_ToolError):
     """A guard or provider said no. The message is the JSON error, like `allbox --json`."""
 
 
-def _fail(msg: str, kind: str, code: int) -> ToolFailed:
-    return ToolFailed(json.dumps({"error": keys.scrub(msg), "kind": kind, "exit": code}))
+def _fail(msg: str, kind: str, code: int, attempts: list | None = None) -> ToolFailed:
+    out = {"error": keys.scrub(msg), "kind": kind, "exit": code}
+    if attempts:  # a create with fallback: every provider tried (messages already scrubbed)
+        out["attempts"] = attempts
+    return ToolFailed(json.dumps(out))
 
 
 def _guarded(fn):
@@ -59,9 +62,9 @@ def _guarded(fn):
     try:
         return fn()
     except Refused as e:
-        raise _fail(str(e), e.kind, e.exit_code) from None
+        raise _fail(str(e), e.kind, e.exit_code, getattr(e, "attempts", None)) from None
     except ProviderError as e:
-        raise _fail(str(e), e.kind, 1) from None
+        raise _fail(str(e), e.kind, 1, getattr(e, "attempts", None)) from None
     except (KeyError, ValueError, TypeError) as e:
         raise _fail(f"{type(e).__name__}: {e}", "bad_request", 1) from None
     except ToolFailed:
@@ -157,13 +160,14 @@ class Tools:
         max_usd: float | None = None,
         max_usd_reason: str = "",
         dry_run: bool = False,
+        fallback: list[str] | None = None,
     ) -> dict:
         if not ttl_min or float(ttl_min) <= 0:
             raise _fail("ttl_min must be over 0: every box gets an end (no-end boxes are CLI only)", "refused", 2)
         if network not in ("none", "package", "open"):
             raise _fail(f"network {network!r}: none, package or open", "bad_request", 64)
         cap = self._cap(max_usd, max_usd_reason)
-        if provider == "local" and not self.mcp_cfg.get("allow_local"):
+        if (provider == "local" or "local" in (fallback or [])) and not self.mcp_cfg.get("allow_local"):
             raise _fail(
                 "provider local runs commands on this machine with no isolation: refused over MCP "
                 "(the user can set config mcp.allow_local = true)",
@@ -187,6 +191,7 @@ class Tools:
                 labels=labels,
                 hosts=hosts,
                 dry_run=dry_run,
+                fallback=fallback,
             )
             if cap is not None and max_usd_reason and not dry_run and out.get("key"):
                 self.client.ledger.append({"key": out["key"], "cap_reason": max_usd_reason.strip()[:300]})
@@ -317,7 +322,7 @@ def build_server(client: Client | None = None):
 
     @srv.tool(
         description="Create a box you own. ttl_min is required (auto-delete after it; keep it short). "
-        "No provider = routed. network: none | package | open (refused where not enforced). "
+        "No provider = routed (no box made: next one). network: none | package | open (refused where not enforced). "
         "Over the cost cap = refused; raise it only with max_usd + max_usd_reason. dry_run shows plan and price.",
         annotations=ann(),
     )
@@ -336,6 +341,7 @@ def build_server(client: Client | None = None):
         max_usd: float | None = None,
         max_usd_reason: str = "",
         dry_run: bool = False,
+        fallback: list[str] | None = None,
     ) -> dict:
         return t.create(
             ttl_min=ttl_min,
@@ -352,6 +358,7 @@ def build_server(client: Client | None = None):
             max_usd=max_usd,
             max_usd_reason=max_usd_reason,
             dry_run=dry_run,
+            fallback=fallback,
         )
 
     @srv.tool(

@@ -101,7 +101,7 @@ SIZES = [
 REGION_REFUSED = re.compile(
     r"(?i)SkuNotAvailable|AllocationFailed|OverconstrainedAllocation|ZonalAllocation|QuotaExceeded|"
     r"exceeding approved|results in exceeding|not available in location|capacity|LocationNotAvailable|"
-    r"NotAvailableForSubscription"
+    r"NotAvailableForSubscription|\bquota\b|cores? limit"
 )
 # az vm create's generic ARM failure: the real cause (QuotaExceeded, SkuNotAvailable, ...) is in the
 # deployment's operations, read before the group is deleted (deploy_details). When they cannot be read, this
@@ -196,7 +196,7 @@ def region_refused(e: AzError) -> bool:
     """A refusal to try the next region for: the words of REGION_REFUSED (inner details included), or a
     generic deployment failure whose inner details could not be read."""
     text = str(e)
-    if REGION_REFUSED.search(text):
+    if REGION_REFUSED.search(text) or e.kind == "quota":
         return True
     return e.inner is None and bool(DEPLOY_FAILED.search(text))
 
@@ -417,7 +417,8 @@ class AzureProvider(Provider):
             }
         kinds = [az_kind(r) for r in refused]
         kind = "quota" if "quota" in kinds else "size" if kinds and all(k == "size" for k in kinds) else "outage"
-        raise ProviderError(f"no region could make a {size['name']}: " + "; ".join(refused)[-1500:], kind)
+        # every refused region's group was deleted (else cleanup raised with its id): no box is left
+        raise ProviderError(f"no region could make a {size['name']}: " + "; ".join(refused)[-1500:], kind, no_box=True)
 
     def _create_in(self, region, size, disk, image, ip, life_s, mode, labels) -> str:
         rg = PREFIX + secrets.token_hex(5)
