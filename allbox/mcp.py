@@ -157,6 +157,7 @@ class Tools:
         max_usd: float | None = None,
         max_usd_reason: str = "",
         dry_run: bool = False,
+        from_snapshot: str = "",
     ) -> dict:
         if not ttl_min or float(ttl_min) <= 0:
             raise _fail("ttl_min must be over 0: every box gets an end (no-end boxes are CLI only)", "refused", 2)
@@ -187,6 +188,7 @@ class Tools:
                 labels=labels,
                 hosts=hosts,
                 dry_run=dry_run,
+                from_snapshot=from_snapshot,
             )
             if cap is not None and max_usd_reason and not dry_run and out.get("key"):
                 self.client.ledger.append({"key": out["key"], "cap_reason": max_usd_reason.strip()[:300]})
@@ -243,6 +245,27 @@ class Tools:
 
     def doctor(self) -> dict:
         return _guarded(lambda: {"providers": self.client.doctor()})
+
+    def snapshot(self, box: str, wait: bool = True) -> dict:
+        return _guarded(lambda: self.client.snapshot(box, wait=wait))
+
+    def snapshots(self, provider: str = "") -> dict:
+        return _guarded(lambda: self.client.snapshots(provider or None))
+
+    def snapshot_rm(self, provider: str, snapshot: str, dry_run: bool = False) -> dict:
+        return _guarded(lambda: self.client.snapshot_rm(provider, snapshot, dry_run=dry_run))
+
+    def pause(self, box: str) -> dict:
+        return _guarded(lambda: self.client.pause(box))
+
+    def resume(self, box: str) -> dict:
+        return _guarded(lambda: self.client.resume(box))
+
+    def url(self, box: str, port: int, show_token: bool = False) -> dict:
+        return _guarded(lambda: self.client.url(box, port, show_token=show_token))
+
+    def net(self, box: str, network: str, hosts: list[str] | None = None) -> dict:
+        return _guarded(lambda: self.client.net(box, network, hosts=hosts))
 
 
 def _sdk():
@@ -336,6 +359,7 @@ def build_server(client: Client | None = None):
         max_usd: float | None = None,
         max_usd_reason: str = "",
         dry_run: bool = False,
+        from_snapshot: str = "",
     ) -> dict:
         return t.create(
             ttl_min=ttl_min,
@@ -352,6 +376,7 @@ def build_server(client: Client | None = None):
             max_usd=max_usd,
             max_usd_reason=max_usd_reason,
             dry_run=dry_run,
+            from_snapshot=from_snapshot,
         )
 
     @srv.tool(
@@ -423,6 +448,53 @@ def build_server(client: Client | None = None):
     @srv.tool(description="Check keys, CLIs and SDKs per provider, with install hints.", annotations=ro)
     def doctor() -> dict:
         return t.doctor()
+
+    @srv.tool(
+        description="Save a snapshot of your box (recorded as yours). wait=false answers at once while it saves. "
+        "Start a box from it with create from_snapshot. Snapshots have no TTL: drop them with snapshot_rm.",
+        annotations=ann(),
+    )
+    def snapshot(box: str, wait: bool = True) -> dict:
+        return t.snapshot(box, wait=wait)
+
+    @srv.tool(description="Your snapshots with their state, per provider.", annotations=ro)
+    def snapshots(provider: str = "") -> dict:
+        return t.snapshots(provider)
+
+    @srv.tool(
+        description="Drop a snapshot this install made (never a foreign one). dry_run shows what would go.",
+        annotations=ann(destructive=True, idempotent=True),
+    )
+    def snapshot_rm(provider: str, snapshot: str, dry_run: bool = False) -> dict:
+        return t.snapshot_rm(provider, snapshot, dry_run=dry_run)
+
+    @srv.tool(
+        description="Pause your box (exec fails until resume). The TTL keeps counting and the box is still "
+        "deleted at it.",
+        annotations=ann(idempotent=True),
+    )
+    def pause(box: str) -> dict:
+        return t.pause(box)
+
+    @srv.tool(description="Resume your paused box; it still ends at its TTL.", annotations=ann(idempotent=True))
+    def resume(box: str) -> dict:
+        return t.resume(box)
+
+    @srv.tool(
+        description="Public URL for a port in your box. A URL that needs a token comes back without it "
+        "(token_needed=true) unless show_token=true; anyone with that URL gets in.",
+        annotations=ann(),
+    )
+    def url(box: str, port: int, show_token: bool = False) -> dict:
+        return t.url(box, port, show_token=show_token)
+
+    @srv.tool(
+        description="Change your running box's network: none | package (registries + hosts) | open. Refused "
+        "where the provider cannot enforce it; the provider reads the new mode back.",
+        annotations=ann(idempotent=True),
+    )
+    def net(box: str, network: str, hosts: list[str] | None = None) -> dict:
+        return t.net(box, network, hosts=hosts)
 
     return srv
 
