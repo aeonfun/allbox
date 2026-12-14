@@ -61,7 +61,8 @@ Create flags: `-p NAME`, `--cpu N`, `--mem GIB`, `--disk GIB`, `--network none|p
 `--name`, `--label K=V`, `--dry-run`, `--from SNAPSHOT`, `--fallback P2,P3` (providers to try after `-p NAME`),
 `--no-fallback`. A routed create that fails before any box exists (quota, key, size, rate, a clear outage) tries
 the next provider `allbox route` lists under `create tries`; an unknown outcome (timeout) never does: check
-`allbox ls`. Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
+`allbox ls`. `--from SNAPSHOT` never falls back (the snapshot lives on one provider); for a provider-specific
+`--image` template name the provider with `-p`. Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
 
 Optional ops (only where the provider has them; else `provider X cannot <op>`, kind `unsupported`):
 
@@ -88,7 +89,7 @@ anything longer than a few minutes or a server, instead of a long `exec`. Jobs e
 
 **Keyed APIs from a box (egress proxy):** never copy an API key into a box. If the user runs `allbox proxy serve`
 (config `proxy.url` + `proxy.secret`), create with `--cred api.anthropic.com` (comma list, repeatable): every
-`allbox exec` then has `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `OPENROUTER_BASE_URL` and the matching key var
+`allbox exec` and `allbox start` job then has `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `OPENROUTER_BASE_URL` and the matching key var
 set to a box token, plus `ALLBOX_PROXY_URL` and `ALLBOX_PROXY_TOKEN` for other hosts
 (`$ALLBOX_PROXY_URL/h/<host>/<path>`, header `x-allbox-token`). The token works only for those hosts and ends
 with the box's TTL. Not with `--network none` or `--keep`. Setup: docs/connect.md step 11.
@@ -130,8 +131,10 @@ Exit codes: 0 ok, 1 provider or other error, 2 refused by a guard, 4 over the co
 ## MCP server
 
 `allbox mcp` serves the same operations as MCP tools over stdio (`pip install 'allbox[mcp]'`). Claude Code:
-`claude mcp add allbox -- allbox mcp`. Tools: providers, route, create, exec, put, get, ls, rm, extend, cost,
-reap, doctor, start_job, job_status, job_logs, wait_job, kill_job, write_job_stdin, sync (no watch). `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus `max_usd_reason`.
+`claude mcp add allbox -- allbox mcp`. Tools: providers, route, create, exec, put, get, sync (no watch), ls, rm,
+extend, cost, reap, doctor, snapshot, snapshots, snapshot_rm, pause, resume, url, net, start_job, job_status,
+job_logs, wait_job, kill_job, write_job_stdin. `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus
+`max_usd_reason`; `creds` only for hosts in config `mcp.proxy_hosts`.
 
 ## Setup
 

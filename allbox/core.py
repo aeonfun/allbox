@@ -226,8 +226,12 @@ class Client:
         proxy: str = "",
         creds: list[str] | None = None,
     ) -> dict:
-        if from_snapshot:  # a snapshot of ours goes to the provider that made it; any other needs -p
+        if from_snapshot and _attempt is None:  # a snapshot of ours goes to the provider that made it; else -p
             from . import ops
+
+            if fallback:
+                raise Refused("--from pins the provider that holds the snapshot: drop --fallback")
+            no_fallback = True  # the snapshot lives on one provider: never try another
 
             provider = ops.snapshot_provider(self, from_snapshot, provider)
             ops.need_op(self, provider, "snapshot", "start a box from a snapshot")
@@ -260,6 +264,7 @@ class Client:
                 "spawn_reaper": spawn_reaper,
                 "proxy": proxy,
                 "creds": creds,
+                "from_snapshot": from_snapshot,
             }
             req = Requirements(
                 cpu=cpu,

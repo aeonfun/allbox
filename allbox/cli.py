@@ -166,7 +166,6 @@ def build() -> Parser:
     rp = add("reap", "delete your boxes past their TTL (never foreign ones)")
     rp.add_argument("--dry-run", action="store_true")
     add("doctor", "check keys, CLIs and SDKs per provider")
-    add("mcp", "serve the MCP tools on stdio (needs the mcp extra)")
     sn = add("snapshot", "save a snapshot of your box (recorded in the snapshot ledger)")
     sn.add_argument("target")
     sn.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True, help="wait until saved (default)")
@@ -188,10 +187,6 @@ def build() -> Parser:
     nt.add_argument("target")
     nt.add_argument("mode", choices=["none", "package", "open"])
     nt.add_argument("--host", action="append", default=[], help="extra allowed host for package")
-    sk = add("skills", "agent skills (SKILL.md) shipped with allbox")
-    sk.add_argument("action", choices=["install", "list"])
-    sk.add_argument("--dir", default="", help="target skills dir (default ~/.claude/skills)")
-    sk.add_argument("--force", action="store_true", help="replace skills already there")
     jobs_cli.add_parsers(add)
 
     sy = add("sync", "one-way sync of changed files: local <-> BOX:/abs/path, or box to box")
@@ -209,6 +204,12 @@ def build() -> Parser:
     px.add_argument("--rules", default="", metavar="FILE", help="rules TOML (config proxy.rules)")
     px.add_argument("--tls-cert", default="", metavar="PEM", help="serve https with this cert chain")
     px.add_argument("--tls-key", default="", metavar="PEM")
+
+    add("mcp", "serve the MCP tools on stdio (needs the mcp extra)")
+    sk = add("skills", "agent skills (SKILL.md) shipped with allbox")
+    sk.add_argument("action", choices=["install", "list"])
+    sk.add_argument("--dir", default="", help="target skills dir (default ~/.claude/skills)")
+    sk.add_argument("--force", action="store_true", help="replace skills already there")
     return p
 
 

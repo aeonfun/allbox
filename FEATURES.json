@@ -1049,7 +1049,8 @@
    "*"
   ],
   "source": "this repo (docs/SPEC.md Create fallback)",
-  "status": "done"
+  "status": "done",
+  "note": "never with --from (pinned to the snapshot provider; --from + --fallback refused); --image keeps fallback (routed image creates only reach any-registry-image providers); a --cred token is minted only for the attempt that made the box"
  },
  {
   "id": "azure.region_quota",
@@ -1110,7 +1111,8 @@
    "local"
   ],
   "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
-  "status": "done"
+  "status": "done",
+  "note": "never falls back to another provider (tests/test_integrate.py)"
  },
  {
   "id": "ops.pause_resume",

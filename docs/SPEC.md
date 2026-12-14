@@ -341,19 +341,35 @@ A create that fails **before any box exists** is tried again or moved to the nex
   row (closed when no box was made). The answer has `attempts`, one per try:
   `{"provider","try","ok":true}` or `{"provider","try","kind","error"}` (messages scrubbed); an error after
   fallback carries the same list (`--json`: `{"error","kind","exit","attempts"}`; text: one line per try).
+- `create --from SNAPSHOT` never falls back: the snapshot lives on one provider, so the create is pinned to it
+  (as if `--no-fallback`), and `--from` with `--fallback` is refused (exit 2).
+- `--image REF` does not pin the create: a routed create with an image only goes to providers that take any
+  OCI registry image (`capabilities.images`), so the same ref means the same image on each one tried; a provider
+  that can not pull it fails with kind `image` before making a box, so the next one is tried. For a provider-specific
+  template (an e2b template id, a Daytona snapshot name) name the provider with `-p` (no fallback by default) or
+  add `--no-fallback`.
+- `--proxy/--cred` is checked once before the first attempt (a refusal costs no attempt). The box token is
+  minted only after a create answers with a box id, for that attempt's ledger key and box id; a failed attempt
+  never gets a token.
 
 ## CLI
 
 All commands take `--json` (before or after the command). Exit codes: 0 ok, 1 provider or other error,
 2 refused by a guard, 4 over the cost cap, 64 usage error; `exec` exits with the command's own code.
-In `--json` mode errors are `{"error","kind","exit"}` on stdout.
+In `--json` mode errors are `{"error","kind","exit"}` on stdout. Exit codes of the commands that run something:
+`exec` and `wait` exit with the command's or job's code (`wait`: 124 on timeout, 128+N when killed by signal N);
+`snapshots` exits 1 when a provider's listing failed (the rest is still printed). The two streaming modes print
+one JSON object per line with `--json`: `logs --follow` one per chunk (Ctrl-C stops reading, exit 130, the job
+runs on) and `sync --watch` one per pass (Ctrl-C ends after the pass, exit 0; a second Ctrl-C exits 130).
 
 | command | does |
 |---|---|
-| `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run --fallback P2,P3 --no-fallback]` | create (routes when no `-p`; falls back when no box was made, see "Create fallback") |
+| `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run --fallback P2,P3 --no-fallback --from SNAPSHOT --proxy URL --cred HOST]` | create (routes when no `-p`; falls back when no box was made, see "Create fallback") |
+| `allbox create --from SNAPSHOT [-p NAME] ...` | start from a snapshot: one of yours goes to the provider that made it; any other needs `-p` |
 | `allbox create ... --proxy URL --cred HOST[,HOST]` | the box calls those hosts through the egress proxy, key kept outside |
 | `allbox exec BOX [--cwd --env K=V --timeout S] -- CMD...` | run, streaming stdout/stderr, exit with its code (`--json`: collect) |
 | `allbox put BOX LOCAL REMOTE [--skip PATH]` / `allbox get BOX REMOTE LOCAL` | copy in / out |
+| `allbox sync SRC DST [--delete] [--dry-run] [--watch] [--skip PATH] [--no-gitignore]` | one-way sync of changed files (see Sync) |
 | `allbox ls [--all] [-p NAME]` | own boxes, expired flagged; `--all` adds foreign ones read-only |
 | `allbox rm BOX... \| --mine [-p NAME] [--dry-run]` | delete own boxes only; `rm KEY --forget` drops an `unknown` pending row |
 | `allbox extend BOX MIN \| --keep [--max-usd]` | new TTL from now |
@@ -362,7 +378,6 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox providers` | capabilities, key present, implemented or stub, source |
 | `allbox reap [--dry-run]` | delete own expired boxes |
 | `allbox doctor` | keys, CLIs and SDKs per provider, with install hints |
-| `allbox create --from SNAPSHOT [-p NAME] ...` | start from a snapshot: one of yours goes to the provider that made it; any other needs `-p` |
 | `allbox snapshot BOX [--wait/--no-wait]` | save a snapshot of your box (recorded in the snapshot ledger) |
 | `allbox snapshots [-p NAME]` | your snapshots and their state |
 | `allbox snapshot-rm -p NAME SNAPSHOT [--dry-run]` | drop a snapshot this install made, never a foreign one |
@@ -375,8 +390,9 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox wait BOX JOB [--timeout S]` | wait for the job; exits with its code (124 on timeout, 128+N when killed by signal N) |
 | `allbox kill BOX JOB [--signal TERM]` | signal the job's whole process group |
 | `allbox write BOX JOB DATA\|-` / `allbox close-stdin BOX JOB` | write to (or close) the job's stdin |
-| `allbox sync SRC DST [--delete] [--dry-run] [--watch] [--skip PATH] [--no-gitignore]` | one-way sync of changed files (see Sync) |
 | `allbox proxy serve [--listen HOST:PORT] [--rules FILE] [--tls-cert PEM --tls-key PEM]` | run the egress proxy |
+| `allbox mcp` | serve the MCP tools on stdio (see MCP server) |
+| `allbox skills install\|list [--dir D --force]` | install or list the agent skills shipped with allbox |
 
 ### Optional ops on own boxes
 
@@ -470,8 +486,11 @@ State dir: `$ALLBOX_STATE_DIR`, else `$XDG_STATE_HOME/allbox`, else `~/.local/st
 
 ## MCP server
 
-`allbox mcp` serves the `Client` ops as MCP tools over stdio (extra `mcp`, SDK 1.7 or later). Same guards as
-the CLI, plus rules for an agent caller:
+`allbox mcp` serves the `Client` ops as MCP tools over stdio (extra `mcp`, SDK 1.7 or later). Tools, in order:
+`providers`, `route`, `create`, `exec`, `put`, `get`, `sync`, `ls`, `rm`, `extend`, `cost`, `reap`, `doctor`,
+`snapshot`, `snapshots`, `snapshot_rm`, `pause`, `resume`, `url`, `net`, `start_job`, `job_status`, `job_logs`,
+`wait_job`, `kill_job`, `write_job_stdin` (no `proxy serve`, `mcp` or `skills`). Same guards as the CLI, plus
+rules for an agent caller:
 
 - No `keep`, no `--all` delete: `ttl_min` is required and over 0, `extend` minutes over 0.
 - `put` / `get` local paths are relative to (or must resolve inside) one root folder: config `mcp.root`, default
@@ -480,6 +499,7 @@ the CLI, plus rules for an agent caller:
   writes through a symlink inside the target.
 - `create` with `provider = "local"` (no isolation), or `local` in its `fallback` list, is refused unless config
   `mcp.allow_local = true`. Its answer (and error) lists every attempt (`attempts`, see "Create fallback").
+  `creds` hosts must be in config `mcp.proxy_hosts` (see "Egress proxy").
 - Optional ops as tools: `snapshot`, `snapshots` (read-only), `snapshot_rm` (destructive), `pause`, `resume`,
   `url` (`show_token` false by default), `net`, and `create` with `from_snapshot`. Same rules as the CLI.
 - Background jobs: `start_job`, `job_status` (job empty = all), `job_logs` (byte `offset` paging; `state` not
@@ -487,7 +507,6 @@ the CLI, plus rules for an agent caller:
   `write_job_stdin` (`close=true` closes it).
 - A cost cap above the configured one needs config `mcp.allow_cap_override = true` **and** a written
   `max_usd_reason` (stored on the row); `mcp.max_usd_limit` bounds it when set. A lower cap never needs either.
-
 - `sync` takes the same root rule for its local side; a local destination that exists needs `overwrite=true`.
   No watch over MCP.
 
