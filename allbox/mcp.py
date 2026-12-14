@@ -221,6 +221,33 @@ class Tools:
         dst = self._local_path(local, writing=True, overwrite=overwrite)
         return _guarded(lambda: self.client.get(box, remote, dst))
 
+    def sync(
+        self,
+        src: str,
+        dst: str,
+        delete: bool = False,
+        dry_run: bool = False,
+        skip: list[str] | None = None,
+        gitignore: bool = True,
+        overwrite: bool = False,
+    ) -> dict:
+        """One sync pass (no watch over MCP). Local endpoints stay inside the MCP root; a local destination that
+        exists needs overwrite=true, like get."""
+        from . import sync as _sync
+
+        def side(raw: str, writing: bool) -> str:
+            box, sep, path = str(raw or "").partition(":")
+            if sep and box and "/" not in box:
+                return raw
+            return self._local_path(raw, writing=writing, overwrite=overwrite)
+
+        def go():
+            a, b = side(src, False), side(dst, True)
+            _sync.parse_endpoint(a), _sync.parse_endpoint(b)
+            return self.client.sync(a, b, delete=delete, dry_run=dry_run, skip=skip, gitignore=gitignore)
+
+        return _guarded(go)
+
     def ls(self, all: bool = False, provider: str = "") -> dict:  # noqa: A002 - mirrors `ls --all`
         return _guarded(lambda: self.client.ls(all_boxes=all, provider=provider or None))
 
@@ -384,6 +411,23 @@ def build_server(client: Client | None = None):
     )
     def get(box: str, remote: str, local: str, overwrite: bool = False) -> dict:
         return t.get(box, remote, local, overwrite=overwrite)
+
+    @srv.tool(
+        description="One-way sync of changed files only (sha256 + mode). src, dst: a local folder under the MCP "
+        "root or BOX:/abs/path, one a box. Honors .gitignore; delete drops destination-only files; dry_run = plan; "
+        "an existing local dst needs overwrite=true.",
+        annotations=ann(destructive=True),
+    )
+    def sync(
+        src: str,
+        dst: str,
+        delete: bool = False,
+        dry_run: bool = False,
+        skip: list[str] | None = None,
+        gitignore: bool = True,
+        overwrite: bool = False,
+    ) -> dict:
+        return t.sync(src, dst, delete=delete, dry_run=dry_run, skip=skip, gitignore=gitignore, overwrite=overwrite)
 
     @srv.tool(
         description="Your boxes with expiry, spend so far and an expired flag. all=true also lists other boxes "

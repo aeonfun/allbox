@@ -153,6 +153,14 @@ def build() -> Parser:
     sk.add_argument("action", choices=["install", "list"])
     sk.add_argument("--dir", default="", help="target skills dir (default ~/.claude/skills)")
     sk.add_argument("--force", action="store_true", help="replace skills already there")
+    sy = add("sync", "one-way sync of changed files: local <-> BOX:/abs/path, or box to box")
+    sy.add_argument("src", help="local folder or BOX:/abs/path")
+    sy.add_argument("dst", help="local folder or BOX:/abs/path")
+    sy.add_argument("--delete", action="store_true", help="remove destination files not in the source (never ignored)")
+    sy.add_argument("--dry-run", action="store_true", help="print the plan, move nothing")
+    sy.add_argument("--watch", action="store_true", help="sync again on change (polls every 2 s); Ctrl-C stops")
+    sy.add_argument("--skip", action="append", default=[], metavar="PATH", help="relative path to leave out")
+    sy.add_argument("--no-gitignore", action="store_true", help="also send files .gitignore leaves out")
     return p
 
 
@@ -377,7 +385,55 @@ def run(argv: list[str], client: Client | None = None) -> int:
             )
         emit(args, {"providers": out}, "\n".join(lines))
         return 0
+    if cmd == "sync":
+        return _sync(args, client)
     raise Usage(f"unknown command {cmd}")
+
+
+def _sync_text(out: dict) -> str:
+    c = out["counts"]
+    if out["dry_run"]:
+        lines = [f"{k} {p}" for k in ("replace", "delete", "add", "update") for p in out[k]]
+        lines.append(
+            f"plan {out['src']} -> {out['dst']}: {c['add']} add, {c['update']} update, {c['delete']} delete, "
+            f"{c['replace']} replace, {c['unchanged']} unchanged (dry run, nothing moved)"
+        )
+        return "\n".join(lines)
+    return (
+        f"synced {out['src']} -> {out['dst']}: {c['add']} added, {c['update']} updated, {c['delete']} deleted, "
+        f"{c['unchanged']} unchanged; {out['moved']} file(s) moved ({out['bytes']} bytes) in {out['seconds']}s"
+    )
+
+
+def _sync(args, client: Client) -> int:
+    from . import sync
+
+    if args.watch and args.dry_run:
+        raise Usage("--watch and --dry-run do not go together")
+    if not args.watch:
+        out = client.sync(
+            args.src,
+            args.dst,
+            delete=args.delete,
+            dry_run=args.dry_run,
+            skip=args.skip,
+            gitignore=not args.no_gitignore,
+        )
+        emit(args, out, _sync_text(out))
+        return 0
+    s = sync.Syncer(client, args.src, args.dst, delete=args.delete, skip=args.skip, gitignore=not args.no_gitignore)
+    if not args.json:
+        sys.stderr.write(f"watching {s.src} -> {s.dst} every {sync.POLL_S:g} s (Ctrl-C stops after the pass)\n")
+
+    def on_pass(out: dict) -> None:
+        emit(args, out, _sync_text(out))
+        sys.stdout.flush()
+
+    def on_error(e: BaseException) -> None:
+        sys.stderr.write(f"{CLI}: sync pass failed, retrying: {keys.scrub(str(e))}\n")
+
+    sync.watch(s, on_pass, on_error)
+    return 0
 
 
 def _quote(s: str) -> str:
