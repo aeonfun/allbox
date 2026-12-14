@@ -44,6 +44,11 @@ allbox create -p daytona --cpu 2 --mem 4 --ttl 30 --dry-run   # plan and price o
 allbox put job1 ./src /work/src --skip .git
 allbox exec job1 -- 'cd /work/src && make test'               # streams, exits with the command's code
 allbox get job1 /work/src/out ./out
+allbox start job1 --name build -- 'make -j4 all'                # detached background job; prints its job id
+allbox logs job1 build --follow                                # stream its output until it ends (Ctrl-C stops reading only)
+allbox wait job1 build --timeout 600                           # exits with the job's code (124 on timeout)
+allbox sync ./src job1:/work/src                               # only changed files (sha256 + mode); .gitignore honored
+allbox sync job1:/work/src/out ./out --delete --dry-run        # plan first; --watch re-syncs on change
 allbox extend job1 30                                          # new TTL: 30 min from now
 allbox ls                                                      # your boxes; expired ones flagged
 allbox cost                                                    # spend so far and to TTL (list-price estimate)
@@ -53,12 +58,41 @@ allbox reap                                                    # delete your box
 
 Create flags: `-p NAME`, `--cpu N`, `--mem GIB`, `--disk GIB`, `--network none|package|open`, `--host H`
 (extra allowed host for `package`), `--arch x64|arm64`, `--image REF`, `--ttl MIN`, `--max-usd USD`,
-`--name`, `--label K=V`, `--dry-run`, `--fallback P2,P3` (providers to try after `-p NAME`), `--no-fallback`.
-A routed create that fails before any box exists (quota, key, size, rate, a clear outage) tries the next
-provider `allbox route` lists under `create tries`; an unknown outcome (timeout) never does: check `allbox ls`.
-Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
+`--name`, `--label K=V`, `--dry-run`, `--from SNAPSHOT`, `--fallback P2,P3` (providers to try after `-p NAME`),
+`--no-fallback`. A routed create that fails before any box exists (quota, key, size, rate, a clear outage) tries
+the next provider `allbox route` lists under `create tries`; an unknown outcome (timeout) never does: check
+`allbox ls`. `--from SNAPSHOT` never falls back (the snapshot lives on one provider); for a provider-specific
+`--image` template name the provider with `-p`. Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
+
+Optional ops (only where the provider has them; else `provider X cannot <op>`, kind `unsupported`):
+
+```bash
+allbox snapshot job1                     # save it (--no-wait: answer at once while it saves)
+allbox snapshots                         # your snapshots and their state
+allbox create --from SNAP --ttl 30       # a box from your snapshot (on the provider that made it)
+allbox snapshot-rm -p e2b SNAP           # drop it when done: snapshots have no TTL
+allbox pause job1; allbox resume job1    # the TTL keeps counting while paused
+allbox url job1 8000                     # public URL of a port; --show-token only if it needs a token
+allbox net job1 none                     # change the network of a running box (enforced modes only)
+```
+
+Drop the snapshots you made when done, and never paste a `--show-token` URL anywhere public (anyone with it
+gets in).
 
 Work in `/work` (made by create, owned by the user exec runs as). A box is named by its name, id or ledger key.
+
+Background jobs (any provider, built on exec): `allbox start BOX [--cwd --env K=V --name N] -- CMD` returns a job
+id; `allbox jobs BOX` lists them (running / exited / killed / lost, exit code, start time); `logs BOX JOB
+[--follow --tail N --stderr]`; `wait BOX JOB [--timeout S]`; `kill BOX JOB [--signal TERM|KILL]` (the whole
+process group); `write BOX JOB DATA|-` and `close-stdin BOX JOB` for its stdin. JOB = id or name. Use a job for
+anything longer than a few minutes or a server, instead of a long `exec`. Jobs end with the box.
+
+**Keyed APIs from a box (egress proxy):** never copy an API key into a box. If the user runs `allbox proxy serve`
+(config `proxy.url` + `proxy.secret`), create with `--cred api.anthropic.com` (comma list, repeatable): every
+`allbox exec` and `allbox start` job then has `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `OPENROUTER_BASE_URL` and the matching key var
+set to a box token, plus `ALLBOX_PROXY_URL` and `ALLBOX_PROXY_TOKEN` for other hosts
+(`$ALLBOX_PROXY_URL/h/<host>/<path>`, header `x-allbox-token`). The token works only for those hosts and ends
+with the box's TTL. Not with `--network none` or `--keep`. Setup: docs/connect.md step 11.
 
 ## Safety rules (always)
 
@@ -82,6 +116,8 @@ Add `--json` to any command for one JSON object on stdout.
   (`attempts`: one `{"provider","try","ok"}` or `{"provider","try","kind","error"}` per try; a failed create's error has it too)
 - `create --dry-run`: `{"dry_run":true,"provider","request","ttl_min","rate_usd_h","est_usd","max_usd","route"?,"fallback"}`
 - `exec`: `{"exit","stdout","stderr"}`; exit 124 = timed out
+- `start` / `jobs` / `wait` / `kill`: job rows `{"job","name","state","exit","pid","started","ended","signal","cmd"}`
+  (`wait` adds `timed_out`, `kill` adds `sent`); `logs`: `{"data","offset","size","state","exit"}`
 - `ls`: `{"boxes":[...],"expired":N,"foreign"?:[{"provider","id","mine":false,"read_only":true}]}`
 - `rm`: `{"removed":[{"key","provider","id","state":"deleted|gone","usd"}],"dry_run"}`
 - `route`: `{"pick","ranked":[{"name","rate_usd_h","est_usd"}],"excluded":[{"name","why":[...]}]}`
@@ -95,8 +131,10 @@ Exit codes: 0 ok, 1 provider or other error, 2 refused by a guard, 4 over the co
 ## MCP server
 
 `allbox mcp` serves the same operations as MCP tools over stdio (`pip install 'allbox[mcp]'`). Claude Code:
-`claude mcp add allbox -- allbox mcp`. Tools: providers, route, create, exec, put, get, ls, rm, extend, cost,
-reap, doctor. `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus `max_usd_reason`.
+`claude mcp add allbox -- allbox mcp`. Tools: providers, route, create, exec, put, get, sync (no watch), ls, rm,
+extend, cost, reap, doctor, snapshot, snapshots, snapshot_rm, pause, resume, url, net, start_job, job_status,
+job_logs, wait_job, kill_job, write_job_stdin. `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus
+`max_usd_reason`; `creds` only for hosts in config `mcp.proxy_hosts`.
 
 ## Setup
 

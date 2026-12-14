@@ -28,10 +28,12 @@ from .guard import Refused
 from .router import Requirements
 
 MAX_OUTPUT_CHARS = 20_000  # default tail kept per stream in exec answers
+MAX_WAIT_S = 600  # longest wait_job call
 
 INSTRUCTIONS = f"""{NAME}: create, use and delete cloud sandboxes (e2b, daytona, depot, luxor, nirvana, dedalus,
 azure, blacksmith, local) with one set of safety rules.
 Flow: route (optional) -> create (always a short ttl_min) -> put / exec / get -> rm when done.
+Long or interactive commands: start_job, then job_logs (offset paging) / wait_job / kill_job / write_job_stdin.
 Only boxes this install created can be used or removed. The cost cap (default $5 per box over its TTL) is
 raised only when the user's config allows it (max_usd plus max_usd_reason). put/get local paths are relative
 to (or inside) the MCP root folder. Prices are list-price estimates, never a bill."""
@@ -161,12 +163,25 @@ class Tools:
         max_usd_reason: str = "",
         dry_run: bool = False,
         fallback: list[str] | None = None,
+        from_snapshot: str = "",
+        creds: list[str] | None = None,
     ) -> dict:
         if not ttl_min or float(ttl_min) <= 0:
             raise _fail("ttl_min must be over 0: every box gets an end (no-end boxes are CLI only)", "refused", 2)
         if network not in ("none", "package", "open"):
             raise _fail(f"network {network!r}: none, package or open", "bad_request", 64)
         cap = self._cap(max_usd, max_usd_reason)
+        if creds:  # a box with API access through the egress proxy: only hosts the user listed for MCP
+            from .proxy import parse_hosts
+
+            allowed = set(parse_hosts(list(self.mcp_cfg.get("proxy_hosts") or [])))
+            extra = [h for h in parse_hosts(list(creds)) if h not in allowed]
+            if extra:
+                raise _fail(
+                    f"creds {', '.join(extra)} not allowed over MCP (the user lists them in config mcp.proxy_hosts)",
+                    "refused",
+                    2,
+                )
         if (provider == "local" or "local" in (fallback or [])) and not self.mcp_cfg.get("allow_local"):
             raise _fail(
                 "provider local runs commands on this machine with no isolation: refused over MCP "
@@ -192,6 +207,8 @@ class Tools:
                 hosts=hosts,
                 dry_run=dry_run,
                 fallback=fallback,
+                from_snapshot=from_snapshot,
+                creds=list(creds or []),
             )
             if cap is not None and max_usd_reason and not dry_run and out.get("key"):
                 self.client.ledger.append({"key": out["key"], "cap_reason": max_usd_reason.strip()[:300]})
@@ -226,6 +243,33 @@ class Tools:
         dst = self._local_path(local, writing=True, overwrite=overwrite)
         return _guarded(lambda: self.client.get(box, remote, dst))
 
+    def sync(
+        self,
+        src: str,
+        dst: str,
+        delete: bool = False,
+        dry_run: bool = False,
+        skip: list[str] | None = None,
+        gitignore: bool = True,
+        overwrite: bool = False,
+    ) -> dict:
+        """One sync pass (no watch over MCP). Local endpoints stay inside the MCP root; a local destination that
+        exists needs overwrite=true, like get."""
+        from . import sync as _sync
+
+        def side(raw: str, writing: bool) -> str:
+            box, sep, path = str(raw or "").partition(":")
+            if sep and box and "/" not in box:
+                return raw
+            return self._local_path(raw, writing=writing, overwrite=overwrite)
+
+        def go():
+            a, b = side(src, False), side(dst, True)
+            _sync.parse_endpoint(a), _sync.parse_endpoint(b)
+            return self.client.sync(a, b, delete=delete, dry_run=dry_run, skip=skip, gitignore=gitignore)
+
+        return _guarded(go)
+
     def ls(self, all: bool = False, provider: str = "") -> dict:  # noqa: A002 - mirrors `ls --all`
         return _guarded(lambda: self.client.ls(all_boxes=all, provider=provider or None))
 
@@ -248,6 +292,67 @@ class Tools:
 
     def doctor(self) -> dict:
         return _guarded(lambda: {"providers": self.client.doctor()})
+
+    def snapshot(self, box: str, wait: bool = True) -> dict:
+        return _guarded(lambda: self.client.snapshot(box, wait=wait))
+
+    def snapshots(self, provider: str = "") -> dict:
+        return _guarded(lambda: self.client.snapshots(provider or None))
+
+    def snapshot_rm(self, provider: str, snapshot: str, dry_run: bool = False) -> dict:
+        return _guarded(lambda: self.client.snapshot_rm(provider, snapshot, dry_run=dry_run))
+
+    def pause(self, box: str) -> dict:
+        return _guarded(lambda: self.client.pause(box))
+
+    def resume(self, box: str) -> dict:
+        return _guarded(lambda: self.client.resume(box))
+
+    def url(self, box: str, port: int, show_token: bool = False) -> dict:
+        return _guarded(lambda: self.client.url(box, port, show_token=show_token))
+
+    def net(self, box: str, network: str, hosts: list[str] | None = None) -> dict:
+        return _guarded(lambda: self.client.net(box, network, hosts=hosts))
+
+    # background jobs (allbox/jobs.py)
+
+    def start_job(
+        self, box: str, command: str, cwd: str = "", env: dict[str, str] | None = None, name: str = ""
+    ) -> dict:
+        return _guarded(lambda: self.client.start_job(box, command, cwd=cwd, env=env, name=name))
+
+    def job_status(self, box: str, job: str = "") -> dict:
+        if not job:
+            return _guarded(lambda: self.client.jobs(box))
+        return _guarded(lambda: self.client.job_status(box, job))
+
+    def job_logs(
+        self, box: str, job: str, offset: int = 0, tail_lines: int = 0, stderr: bool = False,
+        max_bytes: int = MAX_OUTPUT_CHARS,
+    ) -> dict:  # fmt: skip
+        return _guarded(
+            lambda: self.client.job_logs(
+                box, job, offset=int(offset), tail=int(tail_lines), stderr=stderr, max_bytes=int(max_bytes)
+            )
+        )
+
+    def wait_job(self, box: str, job: str, timeout_s: float = 60) -> dict:
+        t = float(timeout_s)
+        if t <= 0 or t > MAX_WAIT_S:
+            raise _fail(f"timeout_s must be over 0 and at most {MAX_WAIT_S}", "bad_request", 64)
+        return _guarded(lambda: self.client.wait_job(box, job, timeout_s=t))
+
+    def kill_job(self, box: str, job: str, signal: str = "TERM") -> dict:
+        return _guarded(lambda: self.client.kill_job(box, job, signal=signal))
+
+    def write_job_stdin(self, box: str, job: str, data: str = "", close: bool = False) -> dict:
+        def go():
+            out = self.client.write_job_stdin(box, job, data) if data else {"job": job, "bytes": 0}
+            if close:
+                out = {**out, **self.client.close_job_stdin(box, job)}
+            return out
+
+        return _guarded(go)
 
 
 def _sdk():
@@ -321,9 +426,10 @@ def build_server(client: Client | None = None):
         )
 
     @srv.tool(
-        description="Create a box you own. ttl_min is required (auto-delete after it; keep it short). "
-        "No provider = routed (no box made: next one). network: none | package | open (refused where not enforced). "
-        "Over the cost cap = refused; raise it only with max_usd + max_usd_reason. dry_run shows plan and price.",
+        description="Create a box you own. ttl_min is required (auto-delete after it). "
+        "No provider = routed (no box made: next one). network: none | package | open (if enforced). "
+        "Over the cost cap = refused; raise it with max_usd + max_usd_reason. dry_run = plan and price. "
+        "creds: API hosts via the egress proxy.",
         annotations=ann(),
     )
     def create(
@@ -342,6 +448,8 @@ def build_server(client: Client | None = None):
         max_usd_reason: str = "",
         dry_run: bool = False,
         fallback: list[str] | None = None,
+        from_snapshot: str = "",
+        creds: list[str] | None = None,
     ) -> dict:
         return t.create(
             ttl_min=ttl_min,
@@ -359,6 +467,8 @@ def build_server(client: Client | None = None):
             max_usd_reason=max_usd_reason,
             dry_run=dry_run,
             fallback=fallback,
+            from_snapshot=from_snapshot,
+            creds=creds,
         )
 
     @srv.tool(
@@ -391,6 +501,23 @@ def build_server(client: Client | None = None):
     )
     def get(box: str, remote: str, local: str, overwrite: bool = False) -> dict:
         return t.get(box, remote, local, overwrite=overwrite)
+
+    @srv.tool(
+        description="One-way sync of changed files only (sha256 + mode). src, dst: a local folder under the MCP "
+        "root or BOX:/abs/path, one a box. Honors .gitignore; delete drops destination-only files; dry_run = plan; "
+        "an existing local dst needs overwrite=true.",
+        annotations=ann(destructive=True),
+    )
+    def sync(
+        src: str,
+        dst: str,
+        delete: bool = False,
+        dry_run: bool = False,
+        skip: list[str] | None = None,
+        gitignore: bool = True,
+        overwrite: bool = False,
+    ) -> dict:
+        return t.sync(src, dst, delete=delete, dry_run=dry_run, skip=skip, gitignore=gitignore, overwrite=overwrite)
 
     @srv.tool(
         description="Your boxes with expiry, spend so far and an expired flag. all=true also lists other boxes "
@@ -430,6 +557,103 @@ def build_server(client: Client | None = None):
     @srv.tool(description="Check keys, CLIs and SDKs per provider, with install hints.", annotations=ro)
     def doctor() -> dict:
         return t.doctor()
+
+    @srv.tool(
+        description="Save a snapshot of your box (recorded as yours). wait=false answers at once while it saves. "
+        "Start a box from it with create from_snapshot. Snapshots have no TTL: drop them with snapshot_rm.",
+        annotations=ann(),
+    )
+    def snapshot(box: str, wait: bool = True) -> dict:
+        return t.snapshot(box, wait=wait)
+
+    @srv.tool(description="Your snapshots with their state, per provider.", annotations=ro)
+    def snapshots(provider: str = "") -> dict:
+        return t.snapshots(provider)
+
+    @srv.tool(
+        description="Drop a snapshot this install made (never a foreign one). dry_run shows what would go.",
+        annotations=ann(destructive=True, idempotent=True),
+    )
+    def snapshot_rm(provider: str, snapshot: str, dry_run: bool = False) -> dict:
+        return t.snapshot_rm(provider, snapshot, dry_run=dry_run)
+
+    @srv.tool(
+        description="Pause your box (exec fails until resume). The TTL keeps counting and the box is still "
+        "deleted at it.",
+        annotations=ann(idempotent=True),
+    )
+    def pause(box: str) -> dict:
+        return t.pause(box)
+
+    @srv.tool(description="Resume your paused box; it still ends at its TTL.", annotations=ann(idempotent=True))
+    def resume(box: str) -> dict:
+        return t.resume(box)
+
+    @srv.tool(
+        description="Public URL for a port in your box. A URL that needs a token comes back without it "
+        "(token_needed=true) unless show_token=true; anyone with that URL gets in.",
+        annotations=ann(),
+    )
+    def url(box: str, port: int, show_token: bool = False) -> dict:
+        return t.url(box, port, show_token=show_token)
+
+    @srv.tool(
+        description="Change your running box's network: none | package (registries + hosts) | open. Refused "
+        "where the provider cannot enforce it; the provider reads the new mode back.",
+        annotations=ann(idempotent=True),
+    )
+    def net(box: str, network: str, hosts: list[str] | None = None) -> dict:
+        return t.net(box, network, hosts=hosts)
+
+    @srv.tool(
+        description="Start a detached background job in your box (survives this call; own process group). "
+        "Returns its job id and state. Then job_logs / wait_job / kill_job / write_job_stdin.",
+        annotations=ann(),
+    )
+    def start_job(box: str, command: str, cwd: str = "", env: dict[str, str] | None = None, name: str = "") -> dict:
+        return t.start_job(box, command, cwd=cwd, env=env, name=name)
+
+    @srv.tool(
+        description="State of one job (job = id or name): running, exited (with exit), killed or lost. "
+        "job empty = every job in the box.",
+        annotations=ro,
+    )
+    def job_status(box: str, job: str = "") -> dict:
+        return t.job_status(box, job)
+
+    @srv.tool(
+        description="Read a job's stdout (or stderr=true) from byte offset; returns data and the next offset. "
+        "Call again with that offset to follow. state != running and offset == size = complete. "
+        "tail_lines = only the last N lines.",
+        annotations=ro,
+    )
+    def job_logs(
+        box: str, job: str, offset: int = 0, tail_lines: int = 0, stderr: bool = False,
+        max_bytes: int = MAX_OUTPUT_CHARS,
+    ) -> dict:  # fmt: skip
+        return t.job_logs(box, job, offset=offset, tail_lines=tail_lines, stderr=stderr, max_bytes=max_bytes)
+
+    @srv.tool(
+        description=f"Wait up to timeout_s (max {MAX_WAIT_S}) for a job to end. Returns its state and exit; "
+        "timed_out=true means it still runs.",
+        annotations=ro,
+    )
+    def wait_job(box: str, job: str, timeout_s: float = 60) -> dict:
+        return t.wait_job(box, job, timeout_s=timeout_s)
+
+    @srv.tool(
+        description="Signal a job's whole process group (default TERM; KILL when it ignores TERM).",
+        annotations=ann(destructive=True, idempotent=True),
+    )
+    def kill_job(box: str, job: str, signal: str = "TERM") -> dict:
+        return t.kill_job(box, job, signal=signal)
+
+    @srv.tool(
+        description="Write text to a job's stdin; close=true then closes it (the job reads EOF).",
+        annotations=ann(),
+    )
+    def write_job_stdin(box: str, job: str, data: str = "", close: bool = False) -> dict:
+        return t.write_job_stdin(box, job, data=data, close=close)
 
     return srv
 

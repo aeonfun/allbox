@@ -16,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from . import CLI, ENV, config, guard, keys
 from . import fallback as _fallback
+from . import proxy as egress
 from .contract import OutputFn, ProviderError, classify
 from .guard import CostRefused, Refused
 from .ledger import Ledger, iso, new_key, now, parse_ts
@@ -93,6 +94,9 @@ def public_row(row: dict) -> dict:
             "unknown",
             "reap_error",
             "reap_failed_at",
+            "paused",
+            "from",
+            "proxy",
         )
     }
     out = {k: v for k, v in out.items() if v not in (None, "", {})}
@@ -218,7 +222,20 @@ class Client:
         fallback: list[str] | None = None,
         no_fallback: bool = False,
         _attempt: dict | None = None,
+        from_snapshot: str = "",
+        proxy: str = "",
+        creds: list[str] | None = None,
     ) -> dict:
+        if from_snapshot and _attempt is None:  # a snapshot of ours goes to the provider that made it; else -p
+            from . import ops
+
+            if fallback:
+                raise Refused("--from pins the provider that holds the snapshot: drop --fallback")
+            no_fallback = True  # the snapshot lives on one provider: never try another
+
+            provider = ops.snapshot_provider(self, from_snapshot, provider)
+            ops.need_op(self, provider, "snapshot", "start a box from a snapshot")
+            from_snapshot = ops.snapshot_id(self, from_snapshot)
         if keep and ttl_min not in (None, 0):
             raise Refused("--keep means no auto-delete: drop --ttl (or pass --ttl 0) to keep a box")
         if keep:
@@ -228,6 +245,7 @@ class Client:
         cap = config.max_usd(self.cfg) if max_usd is None else float(max_usd)
         user_labels = {str(k): str(v) for k, v in (labels or {}).items()}
         guard.check_labels(user_labels)
+        px = egress.prepare(self.cfg, proxy, creds, network, keep)  # egress proxy ask: refused before any box
         if _attempt is None:  # the outer call: one create per attempt, with fallback (allbox/fallback.py)
             kw = {
                 "cpu": cpu,
@@ -244,6 +262,9 @@ class Client:
                 "hosts": hosts,
                 "dry_run": dry_run,
                 "spawn_reaper": spawn_reaper,
+                "proxy": proxy,
+                "creds": creds,
+                "from_snapshot": from_snapshot,
             }
             req = Requirements(
                 cpu=cpu,
@@ -256,6 +277,8 @@ class Client:
                 max_usd=cap,
             )
             return _fallback.run(self, provider, fallback, no_fallback, req, kw)
+        if px and px["allow_host"]:
+            hosts = [*(hosts or []), px["allow_host"]]
         routed = None
         if not provider:
             routed = self.route(
@@ -305,6 +328,8 @@ class Client:
             "labels": all_labels,
             "hosts": list(hosts or []),
         }
+        if from_snapshot:
+            req["from"] = from_snapshot
         plan = {
             "provider": provider,
             "request": {**req, "labels": {**all_labels, guard.REF_LABEL: "<random>"}},
@@ -316,6 +341,8 @@ class Client:
         }
         if routed:
             plan["route"] = routed
+        if px:
+            plan["proxy"] = {"url": px["url"], "hosts": px["hosts"], "env": egress.env_names(px["hosts"])}
         if dry_run:
             return {"dry_run": True, **plan}
         p = self.registry.provider(provider)
@@ -341,6 +368,7 @@ class Client:
                 "max_usd": cap,
                 "max_total_usd": config.max_total_usd(self.cfg, cap),
                 "pending": True,
+                **({"from": from_snapshot} if from_snapshot else {}),
             }
         )
         _attempt["called"] = True
@@ -369,6 +397,11 @@ class Client:
         for k in ("url", "ssh", "host"):
             if out.get(k):
                 upd[k] = _clean_access(k, str(out[k]))
+        if px:  # the box token: its hosts only, ends with the TTL
+            upd["proxy"] = {"url": px["url"], "hosts": px["hosts"]}
+            upd["proxy_token"] = egress.mint(
+                px["secret"], key, upd["id"], px["hosts"], parse_ts(expires).timestamp()
+            )  # fmt: skip
         self.ledger.append(upd)
         if upd.get("rate_usd_h", rate_h) > rate_h:
             # the provider gave a bigger (dearer) box than asked: the cap must still hold
@@ -429,7 +462,10 @@ class Client:
             "id": r["id"],
             "cmd": cmd,
             "cwd": cwd or "",
-            "env": {str(k): str(v) for k, v in (env or {}).items()},
+            "env": {
+                **(egress.box_env(r["proxy"]["url"], r["proxy_token"], r["proxy"]["hosts"]) if r.get("proxy") else {}),
+                **{str(k): str(v) for k, v in (env or {}).items()},
+            },
             "timeout_s": timeout_s,
         }
         out = p.call("exec", req, on_output=on_output)
@@ -448,6 +484,21 @@ class Client:
         req = {"id": r["id"], "remote": remote, "local": os.path.abspath(local)}
         self.registry.provider(r["provider"]).call("get", req)
         return {"ok": True, "id": r["id"], "remote": remote, "local": req["local"]}
+
+    def sync(
+        self,
+        src: str,
+        dst: str,
+        delete: bool = False,
+        dry_run: bool = False,
+        skip: list[str] | None = None,
+        gitignore: bool = True,
+    ) -> dict:
+        """One-way sync of changed files between a local folder and a box folder (or two boxes): exec + put + get.
+        An endpoint is a local path or BOX:/abs/path. See allbox/sync.py."""
+        from . import sync as _sync
+
+        return _sync.sync(self, src, dst, delete=delete, dry_run=dry_run, skip=skip, gitignore=gitignore)
 
     # ------------------------------------------------------------ list, remove, extend, cost
 
@@ -593,6 +644,11 @@ class Client:
         r = self.resolve(target)
         caps = self.registry.capabilities(r["provider"])
         cap = config.max_usd(self.cfg) if max_usd is None else float(max_usd)
+        if keep and r.get("proxy"):
+            raise Refused("this box has a proxy token, which ends with the box: --keep is refused")
+        px_secret = (
+            egress.secret_from(str((self.cfg.get("proxy") or {}).get("secret") or "")) if r.get("proxy") else b""
+        )
         life_s = guard.check_ttl(caps, 0 if keep else float(minutes), keep)
         # the new window counts from now; the box's age counts against a provider's max life
         if life_s is not None and caps.max_life_s is not None:
@@ -621,7 +677,12 @@ class Client:
         elif caps.native_ttl:
             raise ProviderError(f"{caps.name} sets the box's life at create and cannot extend it", "unsupported")
         expires = None if life_s is None else iso(now() + timedelta(seconds=life_s))
-        self.ledger.append({"key": r["key"], "expires": expires, "max_usd": cap, "max_total_usd": total_cap})
+        upd = {"key": r["key"], "expires": expires, "max_usd": cap, "max_total_usd": total_cap}
+        if px_secret and expires:  # a new box token for the new window
+            upd["proxy_token"] = egress.mint(
+                px_secret, r["key"], r["id"], r["proxy"]["hosts"], parse_ts(expires).timestamp()
+            )  # fmt: skip
+        self.ledger.append(upd)
         if expires and not caps.native_ttl:
             self.spawn_reaper(r["key"], r["provider"])
         row = self.ledger.get(r["key"]) or r
@@ -656,6 +717,43 @@ class Client:
             "total_usd": round(sum(i["usd"] for i in items), 4),
             "note": "list-price estimate from the ledger, not a bill",
         }
+
+    # ------------------------------------------------------------ optional ops (ops.py)
+
+    def snapshot(self, target: str, wait: bool = True) -> dict:
+        from . import ops
+
+        return ops.snapshot(self, target, wait=wait)
+
+    def snapshots(self, provider: str | None = None) -> dict:
+        from . import ops
+
+        return ops.snapshots(self, provider)
+
+    def snapshot_rm(self, provider: str, snapshot: str, dry_run: bool = False) -> dict:
+        from . import ops
+
+        return ops.snapshot_rm(self, provider, snapshot, dry_run=dry_run)
+
+    def pause(self, target: str) -> dict:
+        from . import ops
+
+        return ops.pause(self, target)
+
+    def resume(self, target: str) -> dict:
+        from . import ops
+
+        return ops.resume(self, target)
+
+    def url(self, target: str, port: int, show_token: bool = False) -> dict:
+        from . import ops
+
+        return ops.url(self, target, port, show_token=show_token)
+
+    def net(self, target: str, mode: str, hosts: list[str] | None = None) -> dict:
+        from . import ops
+
+        return ops.net(self, target, mode, hosts=hosts)
 
     # ------------------------------------------------------------ reaper
 
@@ -711,6 +809,50 @@ class Client:
         log.close()
         self.ledger.append({"key": key, "reaper_pid": p.pid})
         return p.pid
+
+    # ------------------------------------------------------------ background jobs (allbox/jobs.py, over exec)
+
+    def start_job(self, target: str, cmd: str, cwd: str = "", env: dict | None = None, name: str = "") -> dict:
+        from . import jobs
+
+        return jobs.start(self, target, cmd, cwd=cwd, env=env, name=name)
+
+    def jobs(self, target: str) -> dict:
+        from . import jobs
+
+        return {"jobs": jobs.jobs(self, target)}
+
+    def job_status(self, target: str, job: str) -> dict:
+        from . import jobs
+
+        return jobs.status(self, target, job)
+
+    def job_logs(
+        self, target: str, job: str, offset: int = 0, tail: int = 0, stderr: bool = False, max_bytes: int = 0
+    ) -> dict:
+        from . import jobs
+
+        return jobs.logs(self, target, job, offset=offset, tail=tail, stderr=stderr, max_bytes=max_bytes or jobs.CHUNK)
+
+    def wait_job(self, target: str, job: str, timeout_s: float = 0) -> dict:
+        from . import jobs
+
+        return jobs.wait(self, target, job, timeout_s=timeout_s)
+
+    def kill_job(self, target: str, job: str, signal: str = "TERM") -> dict:
+        from . import jobs
+
+        return jobs.kill(self, target, job, signal=signal)
+
+    def write_job_stdin(self, target: str, job: str, data: str) -> dict:
+        from . import jobs
+
+        return jobs.write(self, target, job, data)
+
+    def close_job_stdin(self, target: str, job: str) -> dict:
+        from . import jobs
+
+        return jobs.close_stdin(self, target, job)
 
 
 def _dist() -> str:

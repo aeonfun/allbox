@@ -30,12 +30,14 @@ Files:
 | `plugin.py` | the JSON protocol, both sides: `serve()` for plug-ins, `ExternalProvider` for the host |
 | `registry.py` | built-in table, PATH scan, config overrides, key lookup |
 | `core.py` | `Client`: create, exec, put, get, ls, rm, extend, cost, route, providers, reap, doctor |
+| `jobs.py`, `jobs_cli.py` | background jobs over the `exec` op (start, jobs, logs, wait, kill, stdin) and their CLI |
 | `guard.py` | labels, ownership checks, TTL and size rules, cost cap |
 | `ledger.py` | the owner ledger |
 | `reaper.py` | the detached TTL reaper process |
 | `router.py` | requirement matching and the routing order |
 | `keys.py` | key sources and scrubbing |
 | `config.py` | XDG paths, config file, owner id |
+| `proxy.py` | the egress proxy: box tokens, `allbox proxy serve` (see "Egress proxy") |
 | `cli.py` | the `allbox` command |
 | `providers/*.py` | one file per provider |
 
@@ -339,18 +341,35 @@ A create that fails **before any box exists** is tried again or moved to the nex
   row (closed when no box was made). The answer has `attempts`, one per try:
   `{"provider","try","ok":true}` or `{"provider","try","kind","error"}` (messages scrubbed); an error after
   fallback carries the same list (`--json`: `{"error","kind","exit","attempts"}`; text: one line per try).
+- `create --from SNAPSHOT` never falls back: the snapshot lives on one provider, so the create is pinned to it
+  (as if `--no-fallback`), and `--from` with `--fallback` is refused (exit 2).
+- `--image REF` does not pin the create: a routed create with an image only goes to providers that take any
+  OCI registry image (`capabilities.images`), so the same ref means the same image on each one tried; a provider
+  that can not pull it fails with kind `image` before making a box, so the next one is tried. For a provider-specific
+  template (an e2b template id, a Daytona snapshot name) name the provider with `-p` (no fallback by default) or
+  add `--no-fallback`.
+- `--proxy/--cred` is checked once before the first attempt (a refusal costs no attempt). The box token is
+  minted only after a create answers with a box id, for that attempt's ledger key and box id; a failed attempt
+  never gets a token.
 
 ## CLI
 
 All commands take `--json` (before or after the command). Exit codes: 0 ok, 1 provider or other error,
 2 refused by a guard, 4 over the cost cap, 64 usage error; `exec` exits with the command's own code.
-In `--json` mode errors are `{"error","kind","exit"}` on stdout.
+In `--json` mode errors are `{"error","kind","exit"}` on stdout. Exit codes of the commands that run something:
+`exec` and `wait` exit with the command's or job's code (`wait`: 124 on timeout, 128+N when killed by signal N);
+`snapshots` exits 1 when a provider's listing failed (the rest is still printed). The two streaming modes print
+one JSON object per line with `--json`: `logs --follow` one per chunk (Ctrl-C stops reading, exit 130, the job
+runs on) and `sync --watch` one per pass (Ctrl-C ends after the pass, exit 0; a second Ctrl-C exits 130).
 
 | command | does |
 |---|---|
-| `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run --fallback P2,P3 --no-fallback]` | create (routes when no `-p`; falls back when no box was made, see "Create fallback") |
+| `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run --fallback P2,P3 --no-fallback --from SNAPSHOT --proxy URL --cred HOST]` | create (routes when no `-p`; falls back when no box was made, see "Create fallback") |
+| `allbox create --from SNAPSHOT [-p NAME] ...` | start from a snapshot: one of yours goes to the provider that made it; any other needs `-p` |
+| `allbox create ... --proxy URL --cred HOST[,HOST]` | the box calls those hosts through the egress proxy, key kept outside |
 | `allbox exec BOX [--cwd --env K=V --timeout S] -- CMD...` | run, streaming stdout/stderr, exit with its code (`--json`: collect) |
 | `allbox put BOX LOCAL REMOTE [--skip PATH]` / `allbox get BOX REMOTE LOCAL` | copy in / out |
+| `allbox sync SRC DST [--delete] [--dry-run] [--watch] [--skip PATH] [--no-gitignore]` | one-way sync of changed files (see Sync) |
 | `allbox ls [--all] [-p NAME]` | own boxes, expired flagged; `--all` adds foreign ones read-only |
 | `allbox rm BOX... \| --mine [-p NAME] [--dry-run]` | delete own boxes only; `rm KEY --forget` drops an `unknown` pending row |
 | `allbox extend BOX MIN \| --keep [--max-usd]` | new TTL from now |
@@ -359,6 +378,68 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox providers` | capabilities, key present, implemented or stub, source |
 | `allbox reap [--dry-run]` | delete own expired boxes |
 | `allbox doctor` | keys, CLIs and SDKs per provider, with install hints |
+| `allbox snapshot BOX [--wait/--no-wait]` | save a snapshot of your box (recorded in the snapshot ledger) |
+| `allbox snapshots [-p NAME]` | your snapshots and their state |
+| `allbox snapshot-rm -p NAME SNAPSHOT [--dry-run]` | drop a snapshot this install made, never a foreign one |
+| `allbox pause BOX` / `allbox resume BOX` | pause / resume your box (TTL keeps counting, see below) |
+| `allbox url BOX PORT [--show-token]` | public URL of a port in your box, tokens hidden unless `--show-token` |
+| `allbox net BOX none\|package\|open [--host H]` | change a running box's network mode |
+| `allbox start BOX [--cwd --env K=V --name N] -- CMD...` | start a detached background job; prints its job id |
+| `allbox jobs BOX` | the box's jobs: state (running, exited, killed, lost), exit code, start time |
+| `allbox logs BOX JOB [--follow --tail N --stderr --interval S]` | a job's output; `--follow` polls until it ends (Ctrl-C stops reading, not the job) |
+| `allbox wait BOX JOB [--timeout S]` | wait for the job; exits with its code (124 on timeout, 128+N when killed by signal N) |
+| `allbox kill BOX JOB [--signal TERM]` | signal the job's whole process group |
+| `allbox write BOX JOB DATA\|-` / `allbox close-stdin BOX JOB` | write to (or close) the job's stdin |
+| `allbox proxy serve [--listen HOST:PORT] [--rules FILE] [--tls-cert PEM --tls-key PEM]` | run the egress proxy |
+| `allbox mcp` | serve the MCP tools on stdio (see MCP server) |
+| `allbox skills install\|list [--dir D --force]` | install or list the agent skills shipped with allbox |
+
+### Optional ops on own boxes
+
+`snapshot`, `snapshots`, `snapshot-rm`, `pause`, `resume`, `url`, `net` and `create --from` (code: `ops.py`) keep the
+rules of every other command: the box must be yours (ledger row of this owner id; live labels checked where the
+provider keeps labels, a mismatch refused with exit 2). A provider that does not answer the op fails before any
+call with `provider X cannot <op>`, kind `unsupported` (exit 1). Which providers answer which op: `allbox providers
+--json` (`capabilities.ops`).
+
+- **Snapshots.** `snapshot` writes a row to `STATE/snapshots.jsonl` (same format as the box ledger, keys
+  `s:<16 hex>`, fields `provider`, `owner`, `box`, `snapshot`, `tail`, `ready`, `pending`, `deleted`) **before**
+  the provider call, and sends `labels {"install": owner id, "folder": "allbox"}` plus the row's `tail`. A save
+  whose answer was lost stays `pending` and `snapshots` finds it later by its tail. `--wait` (default) is the
+  one-call shape; `--no-wait` the start shape (`ready: false` while it saves). `snapshots` lists the ledger rows
+  with the state the provider lists (`active`, `saving`, `not listed`), plus snapshots listed under this install's
+  label that are not in the ledger, read-only. `snapshot-rm` needs `-p` and drops only a snapshot of the ledger
+  under this owner id; where the provider keeps labels, one it lists under another install's label is refused
+  and not touched. Snapshots have no TTL and may cost storage: drop them when done.
+- **create --from.** Without `-p` the snapshot must be in the ledger (its provider is used); with `-p` a
+  snapshot made elsewhere is allowed. A snapshot key (`s:...`) works too. Size, TTL and cost cap rules are those
+  of a plain create; a box bigger than asked is checked again at its real size. The row keeps `from`.
+- **Pause and the TTL.** The TTL keeps counting while a box is paused (wall clock): a paused box is deleted at
+  its TTL as if it ran. On a provider with a native TTL whose clock may stop while paused (e2b), `pause` starts
+  the detached reaper so the box can not outlive its TTL. `resume` sends `life_s` = the time the ledger has left,
+  so the provider ends it then; a box past its TTL is not resumed (`allbox reap` deletes it). The row has
+  `paused` (when) and `ls` shows `paused`. Cost keeps counting at the running list price while paused: an upper
+  bound, providers bill a paused box less (often storage only).
+- **url.** Prints the provider's URL with `_clean_access` rules: query strings and user parts (tokens) are
+  dropped, and account keys are never shown. When that changes the URL, the provider's URL needs its token to
+  work: the answer has `token_needed: true` and a hint, and `--show-token` (MCP `show_token`) prints it whole.
+  Anyone with that URL gets in. Daytona's signed preview URLs carry their access in the URL itself (not a query) and
+  end after `options.url_ttl_s`; an e2b URL is public while the box runs. The URL is never written to the ledger.
+- **net.** The mode must be one the provider enforces (`capabilities.network`), else kind `unsupported`; the
+  provider answers only once it reads the new mode back. `--host` only with `package`. The row's `network` and
+  `hosts` follow.
+
+### Background jobs
+
+Built only on `exec`, so every provider has them with no new op. `start` writes a job folder in the box,
+`${HOME:-/tmp}/.allbox-jobs/<id>/`: `cmd`, `out`, `err`, `pid` (the process group leader), `exit` (written when
+it ends), `start`, `end`, `name`, `killed` (signal sent) and `in`, a FIFO for stdin held open by a `sleep` until
+`close-stdin`. The command runs as `sh cmd` under a wrapper started with `setsid` (else `set -m`), so it has its
+own session and process group, outlives the exec call and `kill` reaches everything it started. The wrapper traps
+TERM, INT and HUP so it can write the exit code after a group kill; a KILL leaves state `killed` with no code.
+Plain POSIX sh only (dash, busybox): every value is quoted with shlex. `cwd` and `env` go through the exec request,
+never into a file. Note: a non-interactive sh starts background commands with INT ignored, so use TERM or KILL.
+Jobs live and die with the box; the same ownership guard applies (a foreign box is refused).
 
 ## Config
 
@@ -380,6 +461,13 @@ root = "~/agent-files"             # MCP put/get local paths must sit under it
 allow_local = false                # let MCP create boxes on the local provider (no isolation)
 allow_cap_override = false         # let MCP raise the cost cap (with max_usd_reason)
 max_usd_limit = 50.0               # optional ceiling for such an override
+proxy_hosts = ["api.anthropic.com"]  # hosts MCP create may ask as creds (default none)
+
+[proxy]                            # egress proxy (see "Egress proxy")
+url = "https://proxy.example.com:8790"
+secret = "pass:allbox/proxy-secret"  # env:, pass:, cmd:, file:; else $ALLBOX_PROXY_SECRET
+rules = "~/.config/allbox/proxy.toml"  # for `allbox proxy serve`
+listen = "0.0.0.0:8790"
 
 [providers.e2b]
 key = "env:E2B_API_KEY"            # env:, pass:, cmd:, file:
@@ -398,8 +486,11 @@ State dir: `$ALLBOX_STATE_DIR`, else `$XDG_STATE_HOME/allbox`, else `~/.local/st
 
 ## MCP server
 
-`allbox mcp` serves the `Client` ops as MCP tools over stdio (extra `mcp`, SDK 1.7 or later). Same guards as
-the CLI, plus rules for an agent caller:
+`allbox mcp` serves the `Client` ops as MCP tools over stdio (extra `mcp`, SDK 1.7 or later). Tools, in order:
+`providers`, `route`, `create`, `exec`, `put`, `get`, `sync`, `ls`, `rm`, `extend`, `cost`, `reap`, `doctor`,
+`snapshot`, `snapshots`, `snapshot_rm`, `pause`, `resume`, `url`, `net`, `start_job`, `job_status`, `job_logs`,
+`wait_job`, `kill_job`, `write_job_stdin` (no `proxy serve`, `mcp` or `skills`). Same guards as the CLI, plus
+rules for an agent caller:
 
 - No `keep`, no `--all` delete: `ttl_min` is required and over 0, `extend` minutes over 0.
 - `put` / `get` local paths are relative to (or must resolve inside) one root folder: config `mcp.root`, default
@@ -408,8 +499,48 @@ the CLI, plus rules for an agent caller:
   writes through a symlink inside the target.
 - `create` with `provider = "local"` (no isolation), or `local` in its `fallback` list, is refused unless config
   `mcp.allow_local = true`. Its answer (and error) lists every attempt (`attempts`, see "Create fallback").
+  `creds` hosts must be in config `mcp.proxy_hosts` (see "Egress proxy").
+- Optional ops as tools: `snapshot`, `snapshots` (read-only), `snapshot_rm` (destructive), `pause`, `resume`,
+  `url` (`show_token` false by default), `net`, and `create` with `from_snapshot`. Same rules as the CLI.
+- Background jobs: `start_job`, `job_status` (job empty = all), `job_logs` (byte `offset` paging; `state` not
+  running and `offset == size` = complete), `wait_job` (`timeout_s` over 0, at most 600), `kill_job`,
+  `write_job_stdin` (`close=true` closes it).
 - A cost cap above the configured one needs config `mcp.allow_cap_override = true` **and** a written
   `max_usd_reason` (stored on the row); `mcp.max_usd_limit` bounds it when set. A lower cap never needs either.
+- `sync` takes the same root rule for its local side; a local destination that exists needs `overwrite=true`.
+  No watch over MCP.
+
+## Sync
+
+`allbox sync SRC DST` (and `Client.sync`, MCP `sync`) copies only what changed, one way, on every provider. It
+uses the ops every provider has (exec, put, get), no new provider op. Code: `allbox/sync.py`.
+
+- **Endpoints:** a local folder or `BOX:/abs/path` (box = name, id or key). Local to box, box to local, and box to
+  box (through a local temp folder). Two local folders are refused (use rsync).
+- **Change detection:** per file its kind (file or symlink), permission bits and sha256 (a symlink's target in
+  place of the hash). A box side is listed by one exec: python3 when present, else POSIX sh with `sha256sum`,
+  `shasum -a 256` or `openssl dgst -sha256`; none of them = a clear error. A listing over ~900 KB comes back by
+  `get` instead of exec stdout (capped at 1 MiB).
+- **Move:** the changed files go as one tar through the existing `put` into a staging folder in the box's
+  `$HOME` (`.allbox-sync-*`), then one exec puts them in place, sets modes, does deletes and removes the staging
+  folder. From a box: one put (the path list), one exec (tar of those paths), one `get`, one cleanup exec.
+- **What is sent:** a local source honors `.gitignore` (nested files and the repo's own, also from a subfolder of
+  a repo) via `git ls-files --others --cached --exclude-standard` inside a git repo (submodules walked), else a
+  small matcher (`*`, `?`, `**`, `[]`, `!`, trailing `/`, anchored `/`). `--no-gitignore` sends everything.
+  `.git` and `--skip` paths are always left out, on both sides. A box source sends everything but `.git`.
+  Executable bits and symlinks are kept; empty folders are not synced.
+- **--delete** removes destination-only files, never a skipped one or one a local side's `.gitignore` ignores;
+  folders it empties go too. Without it nothing is deleted, except a file that must make way for a folder (or
+  the other way), reported as `replace`.
+- **Refused (exit 2):** a filesystem root on either side, `--delete` into your home folder, overlapping folders
+  on the same box, a source symlink that is absolute or leads out of the source (skip it with `--skip`), a box
+  path that is not absolute, paths with a tab or newline.
+- **--dry-run** prints the plan: add / update / delete / replace paths and counts, nothing moved.
+  **--watch** runs a pass, then polls every 2 s: a local source is re-listed (hashes cached by size and mtime)
+  and a pass runs only when it changed; a box source gets a pass each poll. One pass at a time; the first Ctrl-C
+  stops after the running pass, a second stops at once. Transfer and outage errors are reported and retried.
+- **Result** (`--json`): `src`, `dst`, `dry_run`, `add`, `update`, `delete`, `replace`, `counts`
+  (`add`, `update`, `delete`, `replace`, `unchanged`), `moved` (files sent), `bytes`, `seconds`.
 
 ## Adding a provider
 
@@ -417,3 +548,58 @@ the CLI, plus rules for an agent caller:
    true to what you enforce, implement the required ops, raise `ProviderError(msg, kind)`.
 2. Or ship an executable `allbox-provider-<name>` in any language speaking the protocol above.
 3. Add offline tests with a fake SDK or HTTP layer, and tick its rows in `FEATURES.json`.
+
+## Egress proxy
+
+Goal: code in a box calls an API that needs a key, and the key never enters the box. `allbox proxy serve`
+(`proxy.py`, stdlib only) runs outside the box on a host the box can reach. It is a plain reverse proxy, no
+TLS interception and no CA in the box.
+
+```
+ box: POST $ALLBOX_PROXY_URL/h/api.anthropic.com/v1/messages   (header carries the box token)
+   -> proxy: check token signature + expiry, host in the token, host has a rule
+   -> drop the token headers, set the rule's header to the real key
+   -> https://api.anthropic.com/v1/messages, answer streamed back (chunked, keys masked)
+```
+
+**Box token**: `abx1.<payload>.<sig>`. Payload = base64url JSON `{"v":1,"b":ledger key,"i":box id,"h":[hosts],
+"e":unix expiry}`; sig = HMAC-SHA256 over `abx1.<payload>` with the proxy secret (16 chars or more). The proxy
+keeps no state: any allbox host holding the same secret can mint tokens, the proxy checks them alone.
+
+- `create --cred HOST[,HOST]` (repeatable) needs `--proxy URL` or config `proxy.url`, and the secret (config
+  `proxy.secret`, else `$ALLBOX_PROXY_SECRET`). All checks run before any box is made: `--network none` refused
+  (the box can not reach the proxy), `--keep` refused (the token must end), plain host names only.
+- With `--network package` the proxy's host name joins the request's `hosts`.
+- The token's expiry is the box's `expires`. `extend` mints a new one for the new window (`--keep` refused);
+  `rm` and the reaper need nothing: the token dies with its TTL.
+- The ledger row keeps `proxy` (`url`, `hosts`, shown by `ls`) and `proxy_token` (never shown in output).
+  `exec` merges the box env (below) under the request's own env, on every provider.
+- The proxy takes the token from `x-allbox-token`, `Authorization: Bearer`, the rule's header, or `x-api-key`,
+  so SDKs work with the token in their usual key var. It strips all of these and hop-by-hop headers before
+  forwarding, and sets `Host` to the upstream.
+- Answers: 401 no, bad, forged or expired token; 403 host not in the token, or no rule for it; 404 path not
+  `/h/<host>/...`; 413 body over 64 MiB; 502 upstream unreachable; else the upstream's status, headers and body.
+- Every resolved key is masked out of the answer (headers and the streamed body, holding back only a tail
+  that could start a key), and out of the log. Log line per request: time, box key, host, method, path
+  without query, status, bytes, ms. Never a key or token.
+- `--tls-cert/--tls-key` serve https; on a non-loopback address without TLS the proxy warns at start.
+
+Box env set on every `exec`:
+
+| env | when |
+|---|---|
+| `ALLBOX_PROXY_URL`, `ALLBOX_PROXY_TOKEN` | always |
+| `ANTHROPIC_BASE_URL` (`URL/h/api.anthropic.com`), `ANTHROPIC_API_KEY` (= token) | `api.anthropic.com` |
+| `OPENAI_BASE_URL` (`URL/h/api.openai.com/v1`), `OPENAI_API_KEY` (= token) | `api.openai.com` |
+| `OPENROUTER_BASE_URL` (`URL/h/openrouter.ai/api/v1`), `OPENROUTER_API_KEY` (= token) | `openrouter.ai` |
+
+Rules file (TOML): top-level `secret` (a key source, else config `proxy.secret`, else env) and
+`[hosts."NAME"]` with `key` (key source, resolved once at start), `header` (default `authorization`),
+`format` (default `Bearer {key}` for authorization, else `{key}`), `upstream` (default `https://NAME`).
+Only hosts with a rule are ever forwarded to, so a box can not use the proxy to reach anything else.
+
+MCP: `create` takes `creds`; each host must be in config `mcp.proxy_hosts` (default none), so an agent can not
+grant a box a key the user did not list.
+
+Not in v1: a CONNECT allowlist mode (`HTTPS_PROXY`) for providers without network modes, revoking a token
+before its TTL, per-box rate limits, and the box env outside `allbox exec` (SSH sessions, a shell profile).

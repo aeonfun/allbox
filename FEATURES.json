@@ -460,17 +460,21 @@
  },
  {
   "id": "exec.bg_logs",
-  "feature": "exec --bg detached job + logs <job> [--follow]",
+  "feature": "background job (allbox start) + logs <job> [--follow], over exec on every provider",
   "providers": [
-   "e2b",
+   "azure",
+   "blacksmith",
    "daytona",
+   "dedalus",
    "depot",
+   "e2b",
+   "local",
    "luxor",
    "nirvana",
-   "dedalus"
+   "ssh"
   ],
-  "source": "reference implementation",
-  "status": "todo"
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
  },
  {
   "id": "exec.sudo",
@@ -1045,7 +1049,8 @@
    "*"
   ],
   "source": "this repo (docs/SPEC.md Create fallback)",
-  "status": "done"
+  "status": "done",
+  "note": "never with --from (pinned to the snapshot provider; --from + --fallback refused); --image keeps fallback (routed image creates only reach any-registry-image providers); a --cred token is minted only for the attempt that made the box"
  },
  {
   "id": "azure.region_quota",
@@ -1055,5 +1060,248 @@
   ],
   "source": "feedback #591",
   "status": "done"
+ },
+ {
+  "id": "ops.snapshot",
+  "feature": "allbox snapshot BOX [--wait/--no-wait] + MCP snapshot: own boxes only, row in STATE/snapshots.jsonl before the call (tail finds a lost answer)",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done"
+ },
+ {
+  "id": "ops.snapshots",
+  "feature": "allbox snapshots [-p] + MCP snapshots: ledger rows with the provider's listed state; listed-but-not-in-ledger shown read-only",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "depot cannot list snapshots: the ledger's word is shown"
+ },
+ {
+  "id": "ops.snapshot_rm",
+  "feature": "allbox snapshot-rm -p NAME SNAPSHOT + MCP snapshot_rm: only own ledger rows; refused when the provider lists it under another install label",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "depot has no drop_snapshot: unsupported"
+ },
+ {
+  "id": "ops.create_from",
+  "feature": "allbox create --from SNAPSHOT (+ MCP from_snapshot): own snapshot routes to its provider, any other needs -p",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "never falls back to another provider (tests/test_integrate.py)"
+ },
+ {
+  "id": "ops.pause_resume",
+  "feature": "allbox pause/resume BOX + MCP: TTL keeps counting (wall clock), native-TTL providers get the reaper at pause, resume sends the life left, past TTL not resumed",
+  "providers": [
+   "e2b",
+   "luxor",
+   "dedalus",
+   "daytona",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "cost keeps counting at the running list price while paused (upper bound)"
+ },
+ {
+  "id": "ops.url",
+  "feature": "allbox url BOX PORT [--show-token] + MCP url: tokens stripped per _clean_access, token_needed flag, account keys never shown, never written to the ledger",
+  "providers": [
+   "e2b",
+   "luxor",
+   "daytona",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done"
+ },
+ {
+  "id": "ops.net",
+  "feature": "allbox net BOX none|package|open [--host] + MCP net: enforced modes only, ledger network/hosts follow",
+  "providers": [
+   "daytona",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "local declares open only, so only `net BOX open` passes there"
+ },
+ {
+  "id": "exec.bg_stdin",
+  "feature": "background job stdin: write DATA|- and close-stdin (FIFO held open)",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith",
+   "local",
+   "ssh"
+  ],
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
+ },
+ {
+  "id": "exec.bg_wait_kill",
+  "feature": "wait for a job (exit code, 124 on timeout) and kill its whole process group",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith",
+   "local",
+   "ssh"
+  ],
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
+ },
+ {
+  "id": "exec.bg_mcp",
+  "feature": "MCP tools start_job, job_status, job_logs, wait_job, kill_job, write_job_stdin",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith",
+   "local",
+   "ssh"
+  ],
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
+ },
+ {
+  "id": "sync.cli",
+  "feature": "allbox sync SRC DST: one-way sync of changed files (sha256 + mode), local <-> BOX:/abs/path and box to box via a local temp folder, built on exec + put + get",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.gitignore",
+  "feature": "local sources honor .gitignore (git ls-files inside a repo, submodules walked; else a small matcher); .git and --skip always left out; --no-gitignore",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.delete_dry_run",
+  "feature": "--delete drops destination-only files (never ignored or skipped ones), --dry-run prints the plan",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.safety",
+  "feature": "refuses filesystem roots, overlapping folders on one box, symlinks leading out of the source, bad listing paths; executable bits and in-tree symlinks kept",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.watch",
+  "feature": "--watch polls every 2 s, one pass at a time, Ctrl-C stops after the running pass (CLI only)",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.mcp",
+  "feature": "Client.sync and MCP tool sync (local side inside the MCP root, overwrite for an existing local destination, no watch)",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.serve",
+  "feature": "egress proxy server: `allbox proxy serve`, reverse proxy /h/<host>/<path>, rules file (host -> header, key source, format, upstream), stdlib only, optional TLS",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.token",
+  "feature": "box token: HMAC-signed (proxy secret from a key source), box key + id + hosts + expiry = box TTL, stateless check, re-minted on extend",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.inject",
+  "feature": "real key injected from keys.py sources (env, pass, cmd, file); token headers stripped; keys masked from answers (headers + streamed body) and logs; log = box, host, method, path, status",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.create",
+  "feature": "create --proxy URL --cred HOST[,HOST]: checks before any box (network none, keep, secret), package adds the proxy host, box env (ANTHROPIC/OPENAI/OPENROUTER base URL + key var, ALLBOX_PROXY_URL/TOKEN) on every exec; MCP creds gated by mcp.proxy_hosts",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.connect",
+  "feature": "CONNECT allowlist mode (HTTPS_PROXY) for providers without network modes, early token revoke, box env outside allbox exec",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "todo"
  }
 ]

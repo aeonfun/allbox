@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from . import CLI, NAME, __version__, fallback, keys
+from . import CLI, NAME, __version__, fallback, jobs_cli, keys
 from .contract import ProviderError
 from .core import Client
 from .guard import Refused
@@ -52,6 +52,8 @@ def _state(b: dict) -> str:
         return "EXPIRED, DELETE FAILED"
     if b.get("orphan"):
         return "ORPHAN (create failed)"
+    if b.get("paused") and not b["expired"]:
+        return "paused"
     return "EXPIRED" if b["expired"] else "live"
 
 
@@ -103,6 +105,15 @@ def build() -> Parser:
         help="providers to try in this order when the first fails before making a box (with -p)",
     )
     c.add_argument("--no-fallback", action="store_true", help="never try another provider (retries still apply)")
+    c.add_argument(
+        "--from", dest="from_snapshot", default="", metavar="SNAPSHOT", help="start from a snapshot (yours, or with -p)"
+    )
+    c.add_argument(
+        "--proxy", default="", metavar="URL", help="egress proxy URL (`allbox proxy serve`; config proxy.url)"
+    )
+    c.add_argument(
+        "--cred", action="append", default=[], metavar="HOST[,HOST]", help="API host the box may call via the proxy"
+    )
 
     e = add("exec", "run a command in a box; streams output, exits with its code")
     e.add_argument("target")
@@ -155,6 +166,45 @@ def build() -> Parser:
     rp = add("reap", "delete your boxes past their TTL (never foreign ones)")
     rp.add_argument("--dry-run", action="store_true")
     add("doctor", "check keys, CLIs and SDKs per provider")
+    sn = add("snapshot", "save a snapshot of your box (recorded in the snapshot ledger)")
+    sn.add_argument("target")
+    sn.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True, help="wait until saved (default)")
+    sl = add("snapshots", "your snapshots (ledger + what the provider lists)")
+    sl.add_argument("--provider", "-p")
+    sr = add("snapshot-rm", "drop a snapshot this install made (never a foreign one)")
+    sr.add_argument("snapshot")
+    sr.add_argument("--provider", "-p", required=True)
+    sr.add_argument("--dry-run", action="store_true")
+    pa = add("pause", "pause your box (TTL keeps counting; the reaper still ends it)")
+    pa.add_argument("target")
+    rs = add("resume", "resume your paused box (ends at its TTL as before)")
+    rs.add_argument("target")
+    ur = add("url", "public URL of a port in your box (tokens hidden unless --show-token)")
+    ur.add_argument("target")
+    ur.add_argument("port", type=int)
+    ur.add_argument("--show-token", action="store_true", help="print a URL that needs its token, token included")
+    nt = add("net", "change your running box's network mode (read back by the provider)")
+    nt.add_argument("target")
+    nt.add_argument("mode", choices=["none", "package", "open"])
+    nt.add_argument("--host", action="append", default=[], help="extra allowed host for package")
+    jobs_cli.add_parsers(add)
+
+    sy = add("sync", "one-way sync of changed files: local <-> BOX:/abs/path, or box to box")
+    sy.add_argument("src", help="local folder or BOX:/abs/path")
+    sy.add_argument("dst", help="local folder or BOX:/abs/path")
+    sy.add_argument("--delete", action="store_true", help="remove destination files not in the source (never ignored)")
+    sy.add_argument("--dry-run", action="store_true", help="print the plan, move nothing")
+    sy.add_argument("--watch", action="store_true", help="sync again on change (polls every 2 s); Ctrl-C stops")
+    sy.add_argument("--skip", action="append", default=[], metavar="PATH", help="relative path to leave out")
+    sy.add_argument("--no-gitignore", action="store_true", help="also send files .gitignore leaves out")
+
+    px = add("proxy", "egress proxy: boxes call keyed APIs, the key stays on this host")
+    px.add_argument("action", choices=["serve"])
+    px.add_argument("--listen", default="", metavar="HOST:PORT", help="default 127.0.0.1:8790 (config proxy.listen)")
+    px.add_argument("--rules", default="", metavar="FILE", help="rules TOML (config proxy.rules)")
+    px.add_argument("--tls-cert", default="", metavar="PEM", help="serve https with this cert chain")
+    px.add_argument("--tls-key", default="", metavar="PEM")
+
     add("mcp", "serve the MCP tools on stdio (needs the mcp extra)")
     sk = add("skills", "agent skills (SKILL.md) shipped with allbox")
     sk.add_argument("action", choices=["install", "list"])
@@ -171,8 +221,8 @@ def run(argv: list[str], client: Client | None = None) -> int:
         argv, tail = argv[:i], argv[i + 1 :]
     args = p.parse_args(argv)
     if tail is not None:
-        if args.cmd != "exec":
-            raise Usage("-- is only for `exec`")
+        if args.cmd not in ("exec", "start"):
+            raise Usage("-- is only for `exec` and `start`")
         args.command = list(args.command) + tail
     if not args.cmd:
         p.print_help()
@@ -197,6 +247,11 @@ def run(argv: list[str], client: Client | None = None) -> int:
         emit(args, out, "\n".join(lines + [f"into {out['dir']}"]))
         return 0
 
+    if cmd == "proxy":
+        from . import config, proxy
+
+        return proxy.serve(config.load(), args.listen, args.rules, args.tls_cert, args.tls_key)
+
     client = client or Client()
 
     if cmd == "create":
@@ -217,6 +272,9 @@ def run(argv: list[str], client: Client | None = None) -> int:
             dry_run=args.dry_run,
             fallback=[x.strip() for x in args.fallback.split(",") if x.strip()],
             no_fallback=args.no_fallback,
+            from_snapshot=args.from_snapshot,
+            proxy=args.proxy,
+            creds=args.cred,
         )
         if out.get("dry_run"):
             emit(args, out, json.dumps(out, indent=2))
@@ -398,7 +456,104 @@ def run(argv: list[str], client: Client | None = None) -> int:
             )
         emit(args, {"providers": out}, "\n".join(lines))
         return 0
+    rc = _ops(args, client)
+    if rc is not None:
+        return rc
+
+    if cmd in jobs_cli.COMMANDS:
+        return jobs_cli.run(args, client, emit, Usage, kv, _quote)
+    if cmd == "sync":
+        return _sync(args, client)
     raise Usage(f"unknown command {cmd}")
+
+
+def _ops(args, client: Client) -> int | None:
+    """snapshot, snapshots, snapshot-rm, pause, resume, url, net (ops.py); None = not one of them."""
+    cmd = args.cmd
+    if cmd == "snapshot":
+        out = client.snapshot(args.target, wait=args.wait)
+        emit(args, out, f"{out['provider']} {out['snapshot']} {'ready' if out['ready'] else 'saving'}")
+        return 0
+    if cmd == "snapshots":
+        out = client.snapshots(args.provider)
+        rows = [["PROVIDER", "SNAPSHOT", "BOX", "CREATED", "STATE"]]
+        for x in out["snapshots"]:
+            rows.append(
+                [
+                    x.get("provider", ""),
+                    x.get("snapshot") or "(pending)",
+                    x.get("box_name") or x.get("box") or "",
+                    x.get("created") or "",
+                    x.get("state", "") + ("" if x.get("mine") else " (not in ledger, read-only)"),
+                ]
+            )
+        text = _table(rows) if out["snapshots"] else "no snapshots"
+        text += "".join(f"\nerror {e['provider']}: {e['error']}" for e in out.get("errors", []))
+        emit(args, out, text)
+        return 1 if out.get("errors") else 0
+    if cmd == "snapshot-rm":
+        out = client.snapshot_rm(args.provider, args.snapshot, dry_run=args.dry_run)
+        emit(args, out, f"{out['provider']} {out['snapshot']} {out.get('state') or out.get('would')}")
+        return 0
+    if cmd in ("pause", "resume"):
+        out = getattr(client, cmd)(args.target)
+        emit(args, out, f"{out['id']} {out['state']} (expires {out.get('expires') or 'never'})")
+        return 0
+    if cmd == "url":
+        out = client.url(args.target, args.port, show_token=args.show_token)
+        emit(args, out, out["url"] + (f"\n{out['hint']}" if out.get("hint") else ""))
+        return 0
+    if cmd == "net":
+        out = client.net(args.target, args.mode, hosts=args.host)
+        emit(args, out, f"{out['id']} network {out['network']}")
+        return 0
+    return None
+
+
+def _sync_text(out: dict) -> str:
+    c = out["counts"]
+    if out["dry_run"]:
+        lines = [f"{k} {p}" for k in ("replace", "delete", "add", "update") for p in out[k]]
+        lines.append(
+            f"plan {out['src']} -> {out['dst']}: {c['add']} add, {c['update']} update, {c['delete']} delete, "
+            f"{c['replace']} replace, {c['unchanged']} unchanged (dry run, nothing moved)"
+        )
+        return "\n".join(lines)
+    return (
+        f"synced {out['src']} -> {out['dst']}: {c['add']} added, {c['update']} updated, {c['delete']} deleted, "
+        f"{c['unchanged']} unchanged; {out['moved']} file(s) moved ({out['bytes']} bytes) in {out['seconds']}s"
+    )
+
+
+def _sync(args, client: Client) -> int:
+    from . import sync
+
+    if args.watch and args.dry_run:
+        raise Usage("--watch and --dry-run do not go together")
+    if not args.watch:
+        out = client.sync(
+            args.src,
+            args.dst,
+            delete=args.delete,
+            dry_run=args.dry_run,
+            skip=args.skip,
+            gitignore=not args.no_gitignore,
+        )
+        emit(args, out, _sync_text(out))
+        return 0
+    s = sync.Syncer(client, args.src, args.dst, delete=args.delete, skip=args.skip, gitignore=not args.no_gitignore)
+    if not args.json:
+        sys.stderr.write(f"watching {s.src} -> {s.dst} every {sync.POLL_S:g} s (Ctrl-C stops after the pass)\n")
+
+    def on_pass(out: dict) -> None:
+        emit(args, out, _sync_text(out))
+        sys.stdout.flush()
+
+    def on_error(e: BaseException) -> None:
+        sys.stderr.write(f"{CLI}: sync pass failed, retrying: {keys.scrub(str(e))}\n")
+
+    sync.watch(s, on_pass, on_error)
+    return 0
 
 
 def _quote(s: str) -> str:
