@@ -48,6 +48,7 @@ class FakeAz:
         self.fail_delete = 0
         self.stderr_extra = ""
         self.envs: list = []
+        self.deploy_fail: dict[str, list | None] = {}  # region -> failed operations' statusMessage (None: unreadable)
 
     def add_group(self, name, tags=None, state="Succeeded"):
         self.groups[name] = {"name": name, "tags": tags or {}, "properties": {"provisioningState": state}}
@@ -96,6 +97,17 @@ class FakeAz:
         if head.startswith("group list"):
             k, _, v = _opt(args, "--tag").partition("=")
             return ok([g for g in self.groups.values() if g["tags"].get(k) == v])
+        if head == "deployment group list":
+            ops = self.groups[_opt(args, "-g")].get("deploy_ops")
+            if ops is None:
+                return 1, "", "ERROR: (AuthorizationFailed) no read on deployments"
+            return ok(["vm_deploy_x"])
+        if head == "deployment operation group":
+            ops = self.groups[_opt(args, "-g")]["deploy_ops"]
+            return ok(
+                [{"properties": {"provisioningState": "Succeeded", "statusMessage": None}}]
+                + [{"properties": {"provisioningState": "Failed", "statusMessage": m}} for m in ops]
+            )
         if head == "network nsg create":
             self.rules[_opt(args, "-n")] = []
             return ok(tsv="")
@@ -107,6 +119,16 @@ class FakeAz:
             return ok(tsv="")
         if head.startswith("vm create"):
             region = _opt(args, "-l")
+            if region in self.deploy_fail:
+                rg = _opt(args, "-g")
+                self.groups[rg]["deploy_ops"] = self.deploy_fail[region]
+                return (
+                    1,
+                    "",
+                    'ERROR: {"status":"Failed","error":{"code":"DeploymentFailed","message":'
+                    '"At least one resource deployment operation failed. Please list deployment operations for '
+                    'details."}}',
+                )
             if region in self.refuse_regions:
                 return 1, "", "ERROR: (SkuNotAvailable) The requested size is not available in location " + region
             rg = _opt(args, "-g")
@@ -480,3 +502,71 @@ def test_ready_cmd_matches_whole_hostname(prov, az):
     prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
     ready = next(c[-1] for c in A.AzureProvider.ssh_runner.calls if "cloud-init" in c[-1])
     assert "awk -v h=" in ready and "grep -qw" not in ready
+
+
+QUOTA_OP = {
+    "status": "Failed",
+    "error": {
+        "code": "QuotaExceeded",
+        "message": "Operation could not be completed as it results in exceeding approved standardDASv7Family "
+        "Cores quota. Current Limit: 200, Current Usage: 200",
+    },
+}
+
+
+def test_deployment_failed_reads_inner_quota_and_tries_next_region(az):
+    az.deploy_fail = {"eastus": [QUOTA_OP]}
+    p = A.AzureProvider(config={"regions": ["eastus", "eastus2"]})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert az.groups[out["id"]]["location"] == "eastus2"
+    (failed,) = [g for g in az.groups.values() if g["location"] == "eastus"]
+    assert failed["properties"]["provisioningState"] == "Deleting"  # the eastus attempt was cleaned up
+    # the inner details were read before the group was deleted
+    order = [" ".join(c[:3]) for c in az.calls]
+    assert order.index("deployment operation group") < order.index("group delete -n")
+
+
+def test_deployment_failed_inner_string_status_message_and_nested_details(az):
+    nested = {"error": {"code": "DeploymentFailed", "details": [{"code": "SkuNotAvailable", "message": "no D2als"}]}}
+    az.deploy_fail = {"eastus": [json.dumps(nested)]}
+    p = A.AzureProvider(config={"regions": ["eastus", "centralus"]})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert az.groups[out["id"]]["location"] == "centralus"
+
+
+def test_deployment_failed_all_regions_reports_inner_quota(az):
+    az.deploy_fail = {"eastus": [QUOTA_OP], "eastus2": [QUOTA_OP]}
+    p = A.AzureProvider(config={"regions": ["eastus", "eastus2"]})
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.kind == "quota" and "QuotaExceeded" in str(ei.value)
+    assert all(g["properties"]["provisioningState"] == "Deleting" for g in az.groups.values())
+
+
+def test_deployment_failed_inner_not_regional_raises_at_once(az):
+    bad = {"error": {"code": "InvalidParameter", "message": "The value of parameter imageReference is invalid"}}
+    az.deploy_fail = {"eastus": [bad]}
+    p = A.AzureProvider(config={"regions": ["eastus", "eastus2"]})
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert "InvalidParameter" in str(ei.value) and ei.value.kind == "size"
+    (g,) = az.groups.values()  # eastus2 never tried, the eastus group cleaned up
+    assert g["location"] == "eastus" and g["properties"]["provisioningState"] == "Deleting"
+
+
+def test_deployment_failed_unreadable_details_falls_back_to_next_region(az):
+    az.deploy_fail = {"eastus": None}
+    p = A.AzureProvider(config={"regions": ["eastus", "eastus2"]})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert az.groups[out["id"]]["location"] == "eastus2"
+    assert len(az.cmds("group", "delete")) == 1
+
+
+def test_deployment_failed_cleanup_failing_stops_with_group(az):
+    az.deploy_fail = {"eastus": [QUOTA_OP]}
+    az.fail_delete = 99
+    p = A.AzureProvider(config={"regions": ["eastus", "eastus2"]})
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    (rg,) = az.groups
+    assert ei.value.box_id == rg and "QuotaExceeded" in str(ei.value)
