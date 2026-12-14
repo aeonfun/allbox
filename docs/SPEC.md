@@ -30,6 +30,7 @@ Files:
 | `plugin.py` | the JSON protocol, both sides: `serve()` for plug-ins, `ExternalProvider` for the host |
 | `registry.py` | built-in table, PATH scan, config overrides, key lookup |
 | `core.py` | `Client`: create, exec, put, get, ls, rm, extend, cost, route, providers, reap, doctor |
+| `jobs.py`, `jobs_cli.py` | background jobs over the `exec` op (start, jobs, logs, wait, kill, stdin) and their CLI |
 | `guard.py` | labels, ownership checks, TTL and size rules, cost cap |
 | `ledger.py` | the owner ledger |
 | `reaper.py` | the detached TTL reaper process |
@@ -332,6 +333,24 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox providers` | capabilities, key present, implemented or stub, source |
 | `allbox reap [--dry-run]` | delete own expired boxes |
 | `allbox doctor` | keys, CLIs and SDKs per provider, with install hints |
+| `allbox start BOX [--cwd --env K=V --name N] -- CMD...` | start a detached background job; prints its job id |
+| `allbox jobs BOX` | the box's jobs: state (running, exited, killed, lost), exit code, start time |
+| `allbox logs BOX JOB [--follow --tail N --stderr --interval S]` | a job's output; `--follow` polls until it ends (Ctrl-C stops reading, not the job) |
+| `allbox wait BOX JOB [--timeout S]` | wait for the job; exits with its code (124 on timeout, 128+N when killed by signal N) |
+| `allbox kill BOX JOB [--signal TERM]` | signal the job's whole process group |
+| `allbox write BOX JOB DATA\|-` / `allbox close-stdin BOX JOB` | write to (or close) the job's stdin |
+
+### Background jobs
+
+Built only on `exec`, so every provider has them with no new op. `start` writes a job folder in the box,
+`${HOME:-/tmp}/.allbox-jobs/<id>/`: `cmd`, `out`, `err`, `pid` (the process group leader), `exit` (written when
+it ends), `start`, `end`, `name`, `killed` (signal sent) and `in`, a FIFO for stdin held open by a `sleep` until
+`close-stdin`. The command runs as `sh cmd` under a wrapper started with `setsid` (else `set -m`), so it has its
+own session and process group, outlives the exec call and `kill` reaches everything it started. The wrapper traps
+TERM, INT and HUP so it can write the exit code after a group kill; a KILL leaves state `killed` with no code.
+Plain POSIX sh only (dash, busybox): every value is quoted with shlex. `cwd` and `env` go through the exec request,
+never into a file. Note: a non-interactive sh starts background commands with INT ignored, so use TERM or KILL.
+Jobs live and die with the box; the same ownership guard applies (a foreign box is refused).
 
 ## Config
 
@@ -375,6 +394,9 @@ the CLI, plus rules for an agent caller:
   that leads out is refused (exit 2). `get` refuses an existing local path unless `overwrite=true`, and never
   writes through a symlink inside the target.
 - `create` with `provider = "local"` (no isolation) is refused unless config `mcp.allow_local = true`.
+- Background jobs: `start_job`, `job_status` (job empty = all), `job_logs` (byte `offset` paging; `state` not
+  running and `offset == size` = complete), `wait_job` (`timeout_s` over 0, at most 600), `kill_job`,
+  `write_job_stdin` (`close=true` closes it).
 - A cost cap above the configured one needs config `mcp.allow_cap_override = true` **and** a written
   `max_usd_reason` (stored on the row); `mcp.max_usd_limit` bounds it when set. A lower cap never needs either.
 

@@ -677,6 +677,50 @@ class Client:
         self.ledger.append({"key": key, "reaper_pid": p.pid})
         return p.pid
 
+    # ------------------------------------------------------------ background jobs (allbox/jobs.py, over exec)
+
+    def start_job(self, target: str, cmd: str, cwd: str = "", env: dict | None = None, name: str = "") -> dict:
+        from . import jobs
+
+        return jobs.start(self, target, cmd, cwd=cwd, env=env, name=name)
+
+    def jobs(self, target: str) -> dict:
+        from . import jobs
+
+        return {"jobs": jobs.jobs(self, target)}
+
+    def job_status(self, target: str, job: str) -> dict:
+        from . import jobs
+
+        return jobs.status(self, target, job)
+
+    def job_logs(
+        self, target: str, job: str, offset: int = 0, tail: int = 0, stderr: bool = False, max_bytes: int = 0
+    ) -> dict:
+        from . import jobs
+
+        return jobs.logs(self, target, job, offset=offset, tail=tail, stderr=stderr, max_bytes=max_bytes or jobs.CHUNK)
+
+    def wait_job(self, target: str, job: str, timeout_s: float = 0) -> dict:
+        from . import jobs
+
+        return jobs.wait(self, target, job, timeout_s=timeout_s)
+
+    def kill_job(self, target: str, job: str, signal: str = "TERM") -> dict:
+        from . import jobs
+
+        return jobs.kill(self, target, job, signal=signal)
+
+    def write_job_stdin(self, target: str, job: str, data: str) -> dict:
+        from . import jobs
+
+        return jobs.write(self, target, job, data)
+
+    def close_job_stdin(self, target: str, job: str) -> dict:
+        from . import jobs
+
+        return jobs.close_stdin(self, target, job)
+
 
 def _dist() -> str:
     from . import NAME
