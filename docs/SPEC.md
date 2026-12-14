@@ -313,6 +313,33 @@ The rest are ranked by the shared routing order (`router.ROUTE_ORDER`):
 
 External plug-ins rank after the built-ins, by name. `local` is only used when named or allowed.
 
+The route answer has `fallback`: `{"order", "max_providers", "retries", "backoff_s"}`, the providers a routed
+create tries in turn (the first `max_providers` ranked ones). `allbox route` prints it as `create tries: ...`.
+
+### Create fallback
+
+A create that fails **before any box exists** is tried again or moved to the next provider
+(`allbox/fallback.py`); one that may have made a box never is.
+
+- Which create falls back: a routed one (no `-p`) walks `fallback.order`. A named one (`-p NAME`) does not,
+  unless `--fallback P2,P3` gives the order to try after it (MCP: `fallback` list). `--no-fallback` keeps a
+  routed create on its pick.
+- Moves on (no box made): `auth`, `credit`, `quota`, `size`, `image`, `bad_request`, `unsupported`, `rate`, and a
+  **clear outage**: connection refused, a DNS failure, HTTP 503, "no capacity", or a provider error with
+  `no_box` (it cleaned up every try, like azure after every region refused). Image names and request shapes
+  are provider specific, so `image` and `bad_request` move on too. A guard refusal for that provider (off,
+  size, TTL, cost cap) moves on before any call.
+- Stops at once (outcome unknown): a timeout, a reset connection, a 500/502/504, `transfer`, `other`, or an
+  error with `box_id`. The row stays pending (or orphan) exactly as without fallback, so `ls` / reap find it.
+  A provider that made a box and then failed deletes it first (`create.cleanup_failed`); only when that
+  delete fails does the error carry `box_id`.
+- Within one provider, `rate` and a clear outage are tried again up to `retries` times, waiting `backoff_s`,
+  then 2x, 4x ... before moving on.
+- Every attempt is a full create: guards and the cost cap are checked per provider, each has its own ledger
+  row (closed when no box was made). The answer has `attempts`, one per try:
+  `{"provider","try","ok":true}` or `{"provider","try","kind","error"}` (messages scrubbed); an error after
+  fallback carries the same list (`--json`: `{"error","kind","exit","attempts"}`; text: one line per try).
+
 ## CLI
 
 All commands take `--json` (before or after the command). Exit codes: 0 ok, 1 provider or other error,
@@ -321,7 +348,7 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 
 | command | does |
 |---|---|
-| `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run]` | create (routes when no `-p`) |
+| `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run --fallback P2,P3 --no-fallback]` | create (routes when no `-p`; falls back when no box was made, see "Create fallback") |
 | `allbox exec BOX [--cwd --env K=V --timeout S] -- CMD...` | run, streaming stdout/stderr, exit with its code (`--json`: collect) |
 | `allbox put BOX LOCAL REMOTE [--skip PATH]` / `allbox get BOX REMOTE LOCAL` | copy in / out |
 | `allbox ls [--all] [-p NAME]` | own boxes, expired flagged; `--all` adds foreign ones read-only |
@@ -342,6 +369,11 @@ max_usd = 5.0
 max_total_usd = 20.0               # per box across extends (default 4 x its create cap)
 default_ttl_min = 60
 reaper_deadline_h = 24             # the reaper retries a failed delete this long past the TTL
+
+[fallback]                         # create fallback (see "Create fallback")
+max_providers = 3                  # providers a routed create tries, the pick included
+retries = 2                        # extra tries on one provider after a rate limit or clear outage
+backoff_s = 2.0                    # first wait between those tries, doubled each time
 
 [mcp]
 root = "~/agent-files"             # MCP put/get local paths must sit under it
@@ -374,7 +406,8 @@ the CLI, plus rules for an agent caller:
   `$XDG_DATA_HOME/allbox/work` (else `~/.local/share/allbox/work`, made 0700). Symlinks are resolved and a path
   that leads out is refused (exit 2). `get` refuses an existing local path unless `overwrite=true`, and never
   writes through a symlink inside the target.
-- `create` with `provider = "local"` (no isolation) is refused unless config `mcp.allow_local = true`.
+- `create` with `provider = "local"` (no isolation), or `local` in its `fallback` list, is refused unless config
+  `mcp.allow_local = true`. Its answer (and error) lists every attempt (`attempts`, see "Create fallback").
 - A cost cap above the configured one needs config `mcp.allow_cap_override = true` **and** a written
   `max_usd_reason` (stored on the row); `mcp.max_usd_limit` bounds it when set. A lower cap never needs either.
 

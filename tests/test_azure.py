@@ -570,3 +570,25 @@ def test_deployment_failed_cleanup_failing_stops_with_group(az):
         p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
     (rg,) = az.groups
     assert ei.value.box_id == rg and "QuotaExceeded" in str(ei.value)
+
+
+def test_deployment_failed_inner_cores_quota_wording_tries_next_region(az):
+    # feedback #591: a cores quota worded without "QuotaExceeded" still counts as region refused
+    op = {
+        "error": {
+            "code": "OperationNotAllowed",
+            "message": "Operation could not be completed: cores limit 200 of 200 reached for Total Regional quota",
+        }
+    }
+    az.deploy_fail = {"eastus": [op]}
+    p = A.AzureProvider(config={"regions": ["eastus", "eastus2", "centralus"]})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert az.groups[out["id"]]["location"] == "eastus2"
+
+
+def test_every_region_refused_says_no_box_left(az):
+    az.refuse_regions = {"eastus", "westus2"}
+    p = A.AzureProvider(config={"regions": ["eastus", "westus2"]})
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.no_box and not ei.value.box_id  # so a routed create may try the next provider

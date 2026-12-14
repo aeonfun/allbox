@@ -212,9 +212,16 @@ pick: azure
   out daytona: no key set (DAYTONA_API_KEY); 64 GiB RAM over its max 32
   out nirvana: no key set (NIRVANA_API_KEY); cannot enforce network 'none' (has open)
   ...
+create tries: azure (up to 3 providers, 2 retries each on rate or outage)
 ```
 
 The answer names the pick and, for every other provider, the reason it was dropped.
+
+If the pick fails before it makes a box (quota full, key refused, size not offered, rate limit, provider
+down), `create` tries the next provider on the `create tries` line and prints each try. If the outcome is
+unknown (a timeout: a box might exist), it stops and keeps the row so `allbox ls` finds the box. With
+`-p NAME` there is no fallback unless you give one: `--fallback daytona,luxor`. `--no-fallback` turns it off.
+Tune it in config under `[fallback]` (`max_providers`, `retries`, `backoff_s`).
 
 ## 7. Work in a box
 

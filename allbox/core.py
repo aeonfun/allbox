@@ -15,6 +15,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit, urlunsplit
 
 from . import CLI, ENV, config, guard, keys
+from . import fallback as _fallback
 from .contract import OutputFn, ProviderError, classify
 from .guard import CostRefused, Refused
 from .ledger import Ledger, iso, new_key, now, parse_ts
@@ -151,7 +152,9 @@ class Client:
     def route(self, req: Requirements) -> dict:
         if req.max_usd is None:
             req.max_usd = config.max_usd(self.cfg)
-        return route(self.candidates(), req)
+        out = route(self.candidates(), req)
+        out["fallback"] = {"order": _fallback.order(out, self.cfg), **_fallback.settings(self.cfg)}
+        return out
 
     def doctor(self) -> list[dict]:
         out = []
@@ -212,6 +215,9 @@ class Client:
         hosts: list[str] | None = None,
         dry_run: bool = False,
         spawn_reaper: bool = True,
+        fallback: list[str] | None = None,
+        no_fallback: bool = False,
+        _attempt: dict | None = None,
     ) -> dict:
         if keep and ttl_min not in (None, 0):
             raise Refused("--keep means no auto-delete: drop --ttl (or pass --ttl 0) to keep a box")
@@ -222,6 +228,34 @@ class Client:
         cap = config.max_usd(self.cfg) if max_usd is None else float(max_usd)
         user_labels = {str(k): str(v) for k, v in (labels or {}).items()}
         guard.check_labels(user_labels)
+        if _attempt is None:  # the outer call: one create per attempt, with fallback (allbox/fallback.py)
+            kw = {
+                "cpu": cpu,
+                "mem_gib": mem_gib,
+                "disk_gib": disk_gib,
+                "network": network,
+                "image": image,
+                "arch": arch,
+                "ttl_min": ttl_min,
+                "keep": keep,
+                "max_usd": max_usd,
+                "name": name,
+                "labels": labels,
+                "hosts": hosts,
+                "dry_run": dry_run,
+                "spawn_reaper": spawn_reaper,
+            }
+            req = Requirements(
+                cpu=cpu,
+                mem_gib=mem_gib,
+                disk_gib=disk_gib,
+                network=network,
+                arch=arch,
+                ttl_min=ttl,
+                image=bool(image),
+                max_usd=cap,
+            )
+            return _fallback.run(self, provider, fallback, no_fallback, req, kw)
         routed = None
         if not provider:
             routed = self.route(
@@ -309,6 +343,7 @@ class Client:
                 "pending": True,
             }
         )
+        _attempt["called"] = True
         try:
             out = p.call("create", req)
         except Exception as e:
@@ -372,7 +407,7 @@ class Client:
             )
             return
         kind = e.kind if isinstance(e, ProviderError) else classify(e)
-        if kind in PRE_CREATE_KINDS:
+        if kind in PRE_CREATE_KINDS or _fallback.clear_outage(e):
             self.ledger.mark_deleted(key, note="create failed: " + note)
         else:  # outage, transfer, other: a box may exist; the pending row lets ls find it by its ref label
             self.ledger.append({"key": key, "note": "create error (box may exist): " + note})

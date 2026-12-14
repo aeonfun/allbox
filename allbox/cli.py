@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from . import CLI, NAME, __version__, keys
+from . import CLI, NAME, __version__, fallback, keys
 from .contract import ProviderError
 from .core import Client
 from .guard import Refused
@@ -96,6 +96,13 @@ def build() -> Parser:
     c.add_argument("--label", action="append", default=[], metavar="K=V")
     c.add_argument("--host", action="append", default=[], help="extra allowed host for --network package")
     c.add_argument("--dry-run", action="store_true", help="print the plan and price, create nothing")
+    c.add_argument(
+        "--fallback",
+        default="",
+        metavar="P2,P3",
+        help="providers to try in this order when the first fails before making a box (with -p)",
+    )
+    c.add_argument("--no-fallback", action="store_true", help="never try another provider (retries still apply)")
 
     e = add("exec", "run a command in a box; streams output, exits with its code")
     e.add_argument("target")
@@ -208,15 +215,23 @@ def run(argv: list[str], client: Client | None = None) -> int:
             labels=kv(args.label, "--label"),
             hosts=args.host,
             dry_run=args.dry_run,
+            fallback=[x.strip() for x in args.fallback.split(",") if x.strip()],
+            no_fallback=args.no_fallback,
         )
         if out.get("dry_run"):
             emit(args, out, json.dumps(out, indent=2))
         else:
+            tries = out.get("attempts") or []
             emit(
                 args,
                 out,
-                f"{out['provider']} {out['id']} {out.get('name', '')} expires "
-                f"{out.get('expires') or 'never (--keep)'} ~${out.get('rate_usd_h', 0)}/h",
+                "\n".join(
+                    (fallback.lines(tries) if len(tries) > 1 else [])
+                    + [
+                        f"{out['provider']} {out['id']} {out.get('name', '')} expires "
+                        f"{out.get('expires') or 'never (--keep)'} ~${out.get('rate_usd_h', 0)}/h"
+                    ]
+                ),
             )
         return 0
 
@@ -337,6 +352,12 @@ def run(argv: list[str], client: Client | None = None) -> int:
             f"  {i + 1}. {r['name']}  ~${r['rate_usd_h']}/h  est ${r['est_usd']}" for i, r in enumerate(out["ranked"])
         ]
         lines += [f"  out {x['name']}: {'; '.join(x['why'])}" for x in out["excluded"]]
+        fb = out["fallback"]
+        if out["pick"]:
+            lines.append(
+                f"create tries: {', '.join(out['fallback']['order'])} "
+                f"(up to {fb['max_providers']} providers, {fb['retries']} retries each on rate or outage)"
+            )
         emit(args, out, "\n".join(lines))
         return 0 if out["pick"] else 1
 
@@ -394,9 +415,9 @@ def main(argv: list[str] | None = None) -> int:
     except Usage as e:
         return _err(want_json, str(e), "usage", 64)
     except Refused as e:
-        return _err(want_json, str(e), e.kind, e.exit_code)
+        return _err(want_json, str(e), e.kind, e.exit_code, getattr(e, "attempts", None))
     except ProviderError as e:
-        return _err(want_json, str(e), e.kind, 1)
+        return _err(want_json, str(e), e.kind, 1, getattr(e, "attempts", None))
     except KeyError as e:
         return _err(want_json, str(e.args[0]) if e.args else str(e), "bad_request", 1)
     except KeyboardInterrupt:
@@ -405,11 +426,16 @@ def main(argv: list[str] | None = None) -> int:
         return _err(want_json, f"{type(e).__name__}: {e}", "other", 1)
 
 
-def _err(want_json: bool, msg: str, kind: str, code: int) -> int:
+def _err(want_json: bool, msg: str, kind: str, code: int, attempts: list | None = None) -> int:
     msg = keys.scrub(msg)
     if want_json:
-        sys.stdout.write(json.dumps({"error": msg, "kind": kind, "exit": code}) + "\n")
+        out = {"error": msg, "kind": kind, "exit": code}
+        if attempts:
+            out["attempts"] = attempts
+        sys.stdout.write(json.dumps(out) + "\n")
     else:
+        if attempts and len(attempts) > 1:
+            sys.stderr.write("\n".join(fallback.lines(attempts)) + "\n")
         sys.stderr.write(f"{CLI}: {msg}\n")
     return code
 

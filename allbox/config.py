@@ -9,6 +9,10 @@ Config file (all optional):
     max_total_usd = 20.0     # per-box total across extends (default 4 x the box's create cap)
     default_ttl_min = 60
     reaper_deadline_h = 24   # the reaper retries a failed delete until this long past the TTL
+    [fallback]               # create fallback when no box was made (allbox/fallback.py)
+    max_providers = 3        # providers a routed create tries, the pick included
+    retries = 2              # extra tries on one provider after a rate limit or clear outage
+    backoff_s = 2.0          # first wait between those tries, doubled each time
     [mcp]
     root = "~/agent-files"   # put/get local paths must sit under it (default: the data dir's work folder)
     allow_local = false      # let MCP create boxes on the local provider (no isolation)

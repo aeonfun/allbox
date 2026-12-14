@@ -936,8 +936,8 @@
    "dedalus"
   ],
   "source": "reference implementation",
-  "status": "partial",
-  "note": "dedalus (idempotent create), depot (lost answer found by unique name)"
+  "status": "done",
+  "note": "dedalus (idempotent create), depot (lost answer found by unique name), luxor (_find_ref by ref label), nirvana (_drop_named: finds and deletes a VM whose POST answer was lost); host (allbox/fallback.py) makes a second create only when no box can exist (rate, clear outage), never after an unknown outcome"
  },
  {
   "id": "create.cleanup_failed",
@@ -953,8 +953,8 @@
    "blacksmith"
   ],
   "source": "reference implementation (adapter contract)",
-  "status": "partial",
-  "note": "done for e2b, daytona, depot, luxor, nirvana, dedalus, azure; host keeps an orphan row when cleanup fails"
+  "status": "done",
+  "note": "every provider deletes a box its failed create made (blacksmith via _safe.cleanup_or_raise too); when that delete fails the error carries box_id, the host keeps an orphan row and never falls back"
  },
  {
   "id": "retry.outage",
@@ -970,8 +970,8 @@
    "blacksmith"
   ],
   "source": "reference implementation (adapter contract)",
-  "status": "partial",
-  "note": "nirvana GETs, dedalus calls (same idempotency key), depot create, daytona polls, put upload retries"
+  "status": "done",
+  "note": "nirvana GETs, dedalus calls (same idempotency key), depot create, daytona polls, put upload retries; create on every provider: host retries rate and clear outages ([fallback] retries, backoff_s)"
  },
  {
   "id": "prebuilt",
@@ -1036,6 +1036,24 @@
    "ssh"
   ],
   "source": "this provider (docs/providers/ssh.md)",
+  "status": "done"
+ },
+ {
+  "id": "create.fallback",
+  "feature": "a create that fails before any box exists tries the next routed provider (or --fallback P2,P3 after -p); unknown outcome never falls back; each attempt listed",
+  "providers": [
+   "*"
+  ],
+  "source": "this repo (docs/SPEC.md Create fallback)",
+  "status": "done"
+ },
+ {
+  "id": "azure.region_quota",
+  "feature": "a region refused for quota (any wording, inner deployment errors included) tries the next region; all refused = no_box error so routing falls back",
+  "providers": [
+   "azure"
+  ],
+  "source": "feedback #591",
   "status": "done"
  }
 ]
