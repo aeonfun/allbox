@@ -36,6 +36,7 @@ Files:
 | `router.py` | requirement matching and the routing order |
 | `keys.py` | key sources and scrubbing |
 | `config.py` | XDG paths, config file, owner id |
+| `proxy.py` | the egress proxy: box tokens, `allbox proxy serve` (see "Egress proxy") |
 | `cli.py` | the `allbox` command |
 | `providers/*.py` | one file per provider |
 
@@ -322,6 +323,7 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | command | does |
 |---|---|
 | `allbox create [-p NAME] [--cpu --mem --disk --network --arch --image --ttl --keep --max-usd --name --label K=V --host H --dry-run]` | create (routes when no `-p`) |
+| `allbox create ... --proxy URL --cred HOST[,HOST]` | the box calls those hosts through the egress proxy, key kept outside |
 | `allbox exec BOX [--cwd --env K=V --timeout S] -- CMD...` | run, streaming stdout/stderr, exit with its code (`--json`: collect) |
 | `allbox put BOX LOCAL REMOTE [--skip PATH]` / `allbox get BOX REMOTE LOCAL` | copy in / out |
 | `allbox ls [--all] [-p NAME]` | own boxes, expired flagged; `--all` adds foreign ones read-only |
@@ -332,6 +334,7 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox providers` | capabilities, key present, implemented or stub, source |
 | `allbox reap [--dry-run]` | delete own expired boxes |
 | `allbox doctor` | keys, CLIs and SDKs per provider, with install hints |
+| `allbox proxy serve [--listen HOST:PORT] [--rules FILE] [--tls-cert PEM --tls-key PEM]` | run the egress proxy |
 
 ## Config
 
@@ -348,6 +351,13 @@ root = "~/agent-files"             # MCP put/get local paths must sit under it
 allow_local = false                # let MCP create boxes on the local provider (no isolation)
 allow_cap_override = false         # let MCP raise the cost cap (with max_usd_reason)
 max_usd_limit = 50.0               # optional ceiling for such an override
+proxy_hosts = ["api.anthropic.com"]  # hosts MCP create may ask as creds (default none)
+
+[proxy]                            # egress proxy (see "Egress proxy")
+url = "https://proxy.example.com:8790"
+secret = "pass:allbox/proxy-secret"  # env:, pass:, cmd:, file:; else $ALLBOX_PROXY_SECRET
+rules = "~/.config/allbox/proxy.toml"  # for `allbox proxy serve`
+listen = "0.0.0.0:8790"
 
 [providers.e2b]
 key = "env:E2B_API_KEY"            # env:, pass:, cmd:, file:
@@ -384,3 +394,58 @@ the CLI, plus rules for an agent caller:
    true to what you enforce, implement the required ops, raise `ProviderError(msg, kind)`.
 2. Or ship an executable `allbox-provider-<name>` in any language speaking the protocol above.
 3. Add offline tests with a fake SDK or HTTP layer, and tick its rows in `FEATURES.json`.
+
+## Egress proxy
+
+Goal: code in a box calls an API that needs a key, and the key never enters the box. `allbox proxy serve`
+(`proxy.py`, stdlib only) runs outside the box on a host the box can reach. It is a plain reverse proxy, no
+TLS interception and no CA in the box.
+
+```
+ box: POST $ALLBOX_PROXY_URL/h/api.anthropic.com/v1/messages   (header carries the box token)
+   -> proxy: check token signature + expiry, host in the token, host has a rule
+   -> drop the token headers, set the rule's header to the real key
+   -> https://api.anthropic.com/v1/messages, answer streamed back (chunked, keys masked)
+```
+
+**Box token**: `abx1.<payload>.<sig>`. Payload = base64url JSON `{"v":1,"b":ledger key,"i":box id,"h":[hosts],
+"e":unix expiry}`; sig = HMAC-SHA256 over `abx1.<payload>` with the proxy secret (16 chars or more). The proxy
+keeps no state: any allbox host holding the same secret can mint tokens, the proxy checks them alone.
+
+- `create --cred HOST[,HOST]` (repeatable) needs `--proxy URL` or config `proxy.url`, and the secret (config
+  `proxy.secret`, else `$ALLBOX_PROXY_SECRET`). All checks run before any box is made: `--network none` refused
+  (the box can not reach the proxy), `--keep` refused (the token must end), plain host names only.
+- With `--network package` the proxy's host name joins the request's `hosts`.
+- The token's expiry is the box's `expires`. `extend` mints a new one for the new window (`--keep` refused);
+  `rm` and the reaper need nothing: the token dies with its TTL.
+- The ledger row keeps `proxy` (`url`, `hosts`, shown by `ls`) and `proxy_token` (never shown in output).
+  `exec` merges the box env (below) under the request's own env, on every provider.
+- The proxy takes the token from `x-allbox-token`, `Authorization: Bearer`, the rule's header, or `x-api-key`,
+  so SDKs work with the token in their usual key var. It strips all of these and hop-by-hop headers before
+  forwarding, and sets `Host` to the upstream.
+- Answers: 401 no, bad, forged or expired token; 403 host not in the token, or no rule for it; 404 path not
+  `/h/<host>/...`; 413 body over 64 MiB; 502 upstream unreachable; else the upstream's status, headers and body.
+- Every resolved key is masked out of the answer (headers and the streamed body, holding back only a tail
+  that could start a key), and out of the log. Log line per request: time, box key, host, method, path
+  without query, status, bytes, ms. Never a key or token.
+- `--tls-cert/--tls-key` serve https; on a non-loopback address without TLS the proxy warns at start.
+
+Box env set on every `exec`:
+
+| env | when |
+|---|---|
+| `ALLBOX_PROXY_URL`, `ALLBOX_PROXY_TOKEN` | always |
+| `ANTHROPIC_BASE_URL` (`URL/h/api.anthropic.com`), `ANTHROPIC_API_KEY` (= token) | `api.anthropic.com` |
+| `OPENAI_BASE_URL` (`URL/h/api.openai.com/v1`), `OPENAI_API_KEY` (= token) | `api.openai.com` |
+| `OPENROUTER_BASE_URL` (`URL/h/openrouter.ai/api/v1`), `OPENROUTER_API_KEY` (= token) | `openrouter.ai` |
+
+Rules file (TOML): top-level `secret` (a key source, else config `proxy.secret`, else env) and
+`[hosts."NAME"]` with `key` (key source, resolved once at start), `header` (default `authorization`),
+`format` (default `Bearer {key}` for authorization, else `{key}`), `upstream` (default `https://NAME`).
+Only hosts with a rule are ever forwarded to, so a box can not use the proxy to reach anything else.
+
+MCP: `create` takes `creds`; each host must be in config `mcp.proxy_hosts` (default none), so an agent can not
+grant a box a key the user did not list.
+
+Not in v1: a CONNECT allowlist mode (`HTTPS_PROXY`) for providers without network modes, revoking a token
+before its TTL, per-box rate limits, and the box env outside `allbox exec` (SSH sessions, a shell profile).
