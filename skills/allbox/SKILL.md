@@ -47,6 +47,8 @@ allbox get job1 /work/src/out ./out
 allbox start job1 --name build -- 'make -j4 all'                # detached background job; prints its job id
 allbox logs job1 build --follow                                # stream its output until it ends (Ctrl-C stops reading only)
 allbox wait job1 build --timeout 600                           # exits with the job's code (124 on timeout)
+allbox sync ./src job1:/work/src                               # only changed files (sha256 + mode); .gitignore honored
+allbox sync job1:/work/src/out ./out --delete --dry-run        # plan first; --watch re-syncs on change
 allbox extend job1 30                                          # new TTL: 30 min from now
 allbox ls                                                      # your boxes; expired ones flagged
 allbox cost                                                    # spend so far and to TTL (list-price estimate)
@@ -122,7 +124,7 @@ Exit codes: 0 ok, 1 provider or other error, 2 refused by a guard, 4 over the co
 
 `allbox mcp` serves the same operations as MCP tools over stdio (`pip install 'allbox[mcp]'`). Claude Code:
 `claude mcp add allbox -- allbox mcp`. Tools: providers, route, create, exec, put, get, ls, rm, extend, cost,
-reap, doctor, start_job, job_status, job_logs, wait_job, kill_job, write_job_stdin. `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus `max_usd_reason`.
+reap, doctor, start_job, job_status, job_logs, wait_job, kill_job, write_job_stdin, sync (no watch). `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus `max_usd_reason`.
 
 ## Setup
 

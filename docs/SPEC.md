@@ -373,6 +373,7 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox wait BOX JOB [--timeout S]` | wait for the job; exits with its code (124 on timeout, 128+N when killed by signal N) |
 | `allbox kill BOX JOB [--signal TERM]` | signal the job's whole process group |
 | `allbox write BOX JOB DATA\|-` / `allbox close-stdin BOX JOB` | write to (or close) the job's stdin |
+| `allbox sync SRC DST [--delete] [--dry-run] [--watch] [--skip PATH] [--no-gitignore]` | one-way sync of changed files (see Sync) |
 
 ### Optional ops on own boxes
 
@@ -476,6 +477,41 @@ the CLI, plus rules for an agent caller:
   `write_job_stdin` (`close=true` closes it).
 - A cost cap above the configured one needs config `mcp.allow_cap_override = true` **and** a written
   `max_usd_reason` (stored on the row); `mcp.max_usd_limit` bounds it when set. A lower cap never needs either.
+
+- `sync` takes the same root rule for its local side; a local destination that exists needs `overwrite=true`.
+  No watch over MCP.
+
+## Sync
+
+`allbox sync SRC DST` (and `Client.sync`, MCP `sync`) copies only what changed, one way, on every provider. It
+uses the ops every provider has (exec, put, get), no new provider op. Code: `allbox/sync.py`.
+
+- **Endpoints:** a local folder or `BOX:/abs/path` (box = name, id or key). Local to box, box to local, and box to
+  box (through a local temp folder). Two local folders are refused (use rsync).
+- **Change detection:** per file its kind (file or symlink), permission bits and sha256 (a symlink's target in
+  place of the hash). A box side is listed by one exec: python3 when present, else POSIX sh with `sha256sum`,
+  `shasum -a 256` or `openssl dgst -sha256`; none of them = a clear error. A listing over ~900 KB comes back by
+  `get` instead of exec stdout (capped at 1 MiB).
+- **Move:** the changed files go as one tar through the existing `put` into a staging folder in the box's
+  `$HOME` (`.allbox-sync-*`), then one exec puts them in place, sets modes, does deletes and removes the staging
+  folder. From a box: one put (the path list), one exec (tar of those paths), one `get`, one cleanup exec.
+- **What is sent:** a local source honors `.gitignore` (nested files and the repo's own, also from a subfolder of
+  a repo) via `git ls-files --others --cached --exclude-standard` inside a git repo (submodules walked), else a
+  small matcher (`*`, `?`, `**`, `[]`, `!`, trailing `/`, anchored `/`). `--no-gitignore` sends everything.
+  `.git` and `--skip` paths are always left out, on both sides. A box source sends everything but `.git`.
+  Executable bits and symlinks are kept; empty folders are not synced.
+- **--delete** removes destination-only files, never a skipped one or one a local side's `.gitignore` ignores;
+  folders it empties go too. Without it nothing is deleted, except a file that must make way for a folder (or
+  the other way), reported as `replace`.
+- **Refused (exit 2):** a filesystem root on either side, `--delete` into your home folder, overlapping folders
+  on the same box, a source symlink that is absolute or leads out of the source (skip it with `--skip`), a box
+  path that is not absolute, paths with a tab or newline.
+- **--dry-run** prints the plan: add / update / delete / replace paths and counts, nothing moved.
+  **--watch** runs a pass, then polls every 2 s: a local source is re-listed (hashes cached by size and mtime)
+  and a pass runs only when it changed; a box source gets a pass each poll. One pass at a time; the first Ctrl-C
+  stops after the running pass, a second stops at once. Transfer and outage errors are reported and retried.
+- **Result** (`--json`): `src`, `dst`, `dry_run`, `add`, `update`, `delete`, `replace`, `counts`
+  (`add`, `update`, `delete`, `replace`, `unchanged`), `moved` (files sent), `bytes`, `seconds`.
 
 ## Adding a provider
 

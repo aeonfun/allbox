@@ -16,7 +16,7 @@ from allbox.registry import Registry  # noqa: E402
 
 DASHES = {chr(0x2013), chr(0x2014)}
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = {"providers", "route", "create", "exec", "put", "get", "ls", "rm", "extend", "cost", "reap", "doctor"}
+TOOLS = {"providers", "route", "create", "exec", "put", "get", "ls", "rm", "extend", "cost", "reap", "doctor", "sync"}
 TOOLS |= {"snapshot", "snapshots", "snapshot_rm", "pause", "resume", "url", "net"}
 TOOLS |= {"start_job", "job_status", "job_logs", "wait_job", "kill_job", "write_job_stdin"}
 

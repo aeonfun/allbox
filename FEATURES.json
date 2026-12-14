@@ -1202,5 +1202,59 @@
   ],
   "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
   "status": "done"
+ },
+ {
+  "id": "sync.cli",
+  "feature": "allbox sync SRC DST: one-way sync of changed files (sha256 + mode), local <-> BOX:/abs/path and box to box via a local temp folder, built on exec + put + get",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.gitignore",
+  "feature": "local sources honor .gitignore (git ls-files inside a repo, submodules walked; else a small matcher); .git and --skip always left out; --no-gitignore",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.delete_dry_run",
+  "feature": "--delete drops destination-only files (never ignored or skipped ones), --dry-run prints the plan",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.safety",
+  "feature": "refuses filesystem roots, overlapping folders on one box, symlinks leading out of the source, bad listing paths; executable bits and in-tree symlinks kept",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.watch",
+  "feature": "--watch polls every 2 s, one pass at a time, Ctrl-C stops after the running pass (CLI only)",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
+ },
+ {
+  "id": "sync.mcp",
+  "feature": "Client.sync and MCP tool sync (local side inside the MCP root, overwrite for an existing local destination, no watch)",
+  "providers": [
+   "*"
+  ],
+  "source": "design brief (sync)",
+  "status": "done"
  }
 ]

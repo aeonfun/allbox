@@ -232,6 +232,7 @@ allbox exec demo -- "cd /work/src && make test"                     # streams ou
 allbox get demo /work/src/out ./out                                 # copy files out
 allbox start demo --name srv -- "python3 -m http.server 8000"      # background job, survives the call
 allbox logs demo srv --follow                                       # its output (also: jobs, wait, kill, write)
+allbox sync ./src demo:/work/src                                    # again later: only changed files move
 allbox extend demo 30                                               # 30 more minutes
 allbox ls                                                           # your boxes, expired ones flagged
 allbox cost                                                         # spend so far

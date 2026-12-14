@@ -461,6 +461,21 @@ class Client:
         self.registry.provider(r["provider"]).call("get", req)
         return {"ok": True, "id": r["id"], "remote": remote, "local": req["local"]}
 
+    def sync(
+        self,
+        src: str,
+        dst: str,
+        delete: bool = False,
+        dry_run: bool = False,
+        skip: list[str] | None = None,
+        gitignore: bool = True,
+    ) -> dict:
+        """One-way sync of changed files between a local folder and a box folder (or two boxes): exec + put + get.
+        An endpoint is a local path or BOX:/abs/path. See allbox/sync.py."""
+        from . import sync as _sync
+
+        return _sync.sync(self, src, dst, delete=delete, dry_run=dry_run, skip=skip, gitignore=gitignore)
+
     # ------------------------------------------------------------ list, remove, extend, cost
 
     def _resolve_pending(self) -> None:
