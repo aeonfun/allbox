@@ -6,7 +6,7 @@ The project name lives in NAME (and pyproject.toml, README title). Everything el
 
 NAME = "allbox"
 CLI = "allbox"
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Derived names. Change NAME / CLI above, never these.
 ENV = CLI.upper()  # env var prefix: ALLBOX_STATE_DIR, ALLBOX_MAX_USD, ...
