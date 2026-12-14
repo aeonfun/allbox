@@ -108,6 +108,12 @@ def build() -> Parser:
     c.add_argument(
         "--from", dest="from_snapshot", default="", metavar="SNAPSHOT", help="start from a snapshot (yours, or with -p)"
     )
+    c.add_argument(
+        "--proxy", default="", metavar="URL", help="egress proxy URL (`allbox proxy serve`; config proxy.url)"
+    )
+    c.add_argument(
+        "--cred", action="append", default=[], metavar="HOST[,HOST]", help="API host the box may call via the proxy"
+    )
 
     e = add("exec", "run a command in a box; streams output, exits with its code")
     e.add_argument("target")
@@ -196,6 +202,13 @@ def build() -> Parser:
     sy.add_argument("--watch", action="store_true", help="sync again on change (polls every 2 s); Ctrl-C stops")
     sy.add_argument("--skip", action="append", default=[], metavar="PATH", help="relative path to leave out")
     sy.add_argument("--no-gitignore", action="store_true", help="also send files .gitignore leaves out")
+
+    px = add("proxy", "egress proxy: boxes call keyed APIs, the key stays on this host")
+    px.add_argument("action", choices=["serve"])
+    px.add_argument("--listen", default="", metavar="HOST:PORT", help="default 127.0.0.1:8790 (config proxy.listen)")
+    px.add_argument("--rules", default="", metavar="FILE", help="rules TOML (config proxy.rules)")
+    px.add_argument("--tls-cert", default="", metavar="PEM", help="serve https with this cert chain")
+    px.add_argument("--tls-key", default="", metavar="PEM")
     return p
 
 
@@ -233,6 +246,11 @@ def run(argv: list[str], client: Client | None = None) -> int:
         emit(args, out, "\n".join(lines + [f"into {out['dir']}"]))
         return 0
 
+    if cmd == "proxy":
+        from . import config, proxy
+
+        return proxy.serve(config.load(), args.listen, args.rules, args.tls_cert, args.tls_key)
+
     client = client or Client()
 
     if cmd == "create":
@@ -254,6 +272,8 @@ def run(argv: list[str], client: Client | None = None) -> int:
             fallback=[x.strip() for x in args.fallback.split(",") if x.strip()],
             no_fallback=args.no_fallback,
             from_snapshot=args.from_snapshot,
+            proxy=args.proxy,
+            creds=args.cred,
         )
         if out.get("dry_run"):
             emit(args, out, json.dumps(out, indent=2))

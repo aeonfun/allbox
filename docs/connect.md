@@ -299,3 +299,67 @@ The agent uses your connected providers: connect them first (steps 3 to 5) and c
 Exit codes: 0 ok, 1 provider error, 2 refused by a guard, 4 over the cost cap, 64 bad usage; `exec` exits with
 the command's own code. Full reference: [SPEC.md](SPEC.md). Per-provider options and gotchas:
 [providers/](providers/).
+
+## 11. Call keyed APIs from a box (egress proxy)
+
+Code in a box often needs an API that wants a key (an LLM API, GitHub). Putting the key in the box hands it to
+whatever runs there. Instead, run the allbox **egress proxy** on a host you control: the box gets a short-lived
+**box token**, the proxy swaps it for the real key on the way out. The key never enters the box.
+
+**1. A shared secret** (signs box tokens; the host that creates boxes and the proxy host both need it):
+
+```sh
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' | pass insert -m allbox/proxy-secret
+```
+
+**2. A rules file** on the proxy host, e.g. `~/.config/allbox/proxy.toml`:
+
+```toml
+secret = "pass:allbox/proxy-secret"
+
+[hosts."api.anthropic.com"]
+header = "x-api-key"
+key = "pass:api/anthropic"         # env:, pass:, cmd:, file: like provider keys
+
+[hosts."api.openai.com"]
+key = "env:OPENAI_API_KEY"         # header defaults to authorization, sent as "Bearer KEY"
+
+[hosts."api.github.com"]
+key = "cmd:gh auth token"
+```
+
+**3. Run it** where your boxes can reach it (a small VM, your SSH host; a box can not reach your laptop):
+
+```sh
+allbox proxy serve --listen 0.0.0.0:8790 --rules ~/.config/allbox/proxy.toml \
+  --tls-cert cert.pem --tls-key key.pem          # or put it behind Caddy or another TLS front
+```
+
+**4. Create boxes with it** (on the machine you run allbox from):
+
+```toml
+[proxy]                            # in config.toml, so you can drop --proxy
+url = "https://proxy.example.com:8790"
+secret = "pass:allbox/proxy-secret"
+```
+
+```sh
+allbox create --ttl 30 --cred api.anthropic.com --name agent1
+allbox exec agent1 -- 'python3 my_agent.py'   # the Anthropic SDK just works
+```
+
+Every `allbox exec` in that box gets:
+
+| env | value |
+|---|---|
+| `ALLBOX_PROXY_URL`, `ALLBOX_PROXY_TOKEN` | the proxy and the box token: call `$ALLBOX_PROXY_URL/h/<host>/<path>` with header `x-allbox-token: $ALLBOX_PROXY_TOKEN` (or `Authorization: Bearer`) |
+| `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | with `--cred api.anthropic.com` (the key var holds the box token) |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY` | with `--cred api.openai.com` |
+| `OPENROUTER_BASE_URL`, `OPENROUTER_API_KEY` | with `--cred openrouter.ai` |
+
+Any other host: `curl "$ALLBOX_PROXY_URL/h/api.github.com/user" -H "x-allbox-token: $ALLBOX_PROXY_TOKEN"`.
+
+Rules: the token works only for its `--cred` hosts, and only until the box's TTL (`extend` makes a new one;
+`--keep` is refused). `--network none` is refused (the box could not reach the proxy); with `--network package`
+the proxy host is added to the allow list. The proxy logs box, host, method, path (no query), status and size,
+never a key or token. Over MCP, `creds` must be listed in config `mcp.proxy_hosts`.

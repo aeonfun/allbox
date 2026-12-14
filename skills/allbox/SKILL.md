@@ -86,6 +86,13 @@ id; `allbox jobs BOX` lists them (running / exited / killed / lost, exit code, s
 process group); `write BOX JOB DATA|-` and `close-stdin BOX JOB` for its stdin. JOB = id or name. Use a job for
 anything longer than a few minutes or a server, instead of a long `exec`. Jobs end with the box.
 
+**Keyed APIs from a box (egress proxy):** never copy an API key into a box. If the user runs `allbox proxy serve`
+(config `proxy.url` + `proxy.secret`), create with `--cred api.anthropic.com` (comma list, repeatable): every
+`allbox exec` then has `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `OPENROUTER_BASE_URL` and the matching key var
+set to a box token, plus `ALLBOX_PROXY_URL` and `ALLBOX_PROXY_TOKEN` for other hosts
+(`$ALLBOX_PROXY_URL/h/<host>/<path>`, header `x-allbox-token`). The token works only for those hosts and ends
+with the box's TTL. Not with `--network none` or `--keep`. Setup: docs/connect.md step 11.
+
 ## Safety rules (always)
 
 - **Always set `--ttl`** to the time the job needs plus a margin. Default is 60 min. `--ttl 0 --keep` (no end)

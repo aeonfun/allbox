@@ -164,12 +164,24 @@ class Tools:
         dry_run: bool = False,
         fallback: list[str] | None = None,
         from_snapshot: str = "",
+        creds: list[str] | None = None,
     ) -> dict:
         if not ttl_min or float(ttl_min) <= 0:
             raise _fail("ttl_min must be over 0: every box gets an end (no-end boxes are CLI only)", "refused", 2)
         if network not in ("none", "package", "open"):
             raise _fail(f"network {network!r}: none, package or open", "bad_request", 64)
         cap = self._cap(max_usd, max_usd_reason)
+        if creds:  # a box with API access through the egress proxy: only hosts the user listed for MCP
+            from .proxy import parse_hosts
+
+            allowed = set(parse_hosts(list(self.mcp_cfg.get("proxy_hosts") or [])))
+            extra = [h for h in parse_hosts(list(creds)) if h not in allowed]
+            if extra:
+                raise _fail(
+                    f"creds {', '.join(extra)} not allowed over MCP (the user lists them in config mcp.proxy_hosts)",
+                    "refused",
+                    2,
+                )
         if (provider == "local" or "local" in (fallback or [])) and not self.mcp_cfg.get("allow_local"):
             raise _fail(
                 "provider local runs commands on this machine with no isolation: refused over MCP "
@@ -196,6 +208,7 @@ class Tools:
                 dry_run=dry_run,
                 fallback=fallback,
                 from_snapshot=from_snapshot,
+                creds=list(creds or []),
             )
             if cap is not None and max_usd_reason and not dry_run and out.get("key"):
                 self.client.ledger.append({"key": out["key"], "cap_reason": max_usd_reason.strip()[:300]})
@@ -413,9 +426,10 @@ def build_server(client: Client | None = None):
         )
 
     @srv.tool(
-        description="Create a box you own. ttl_min is required (auto-delete after it; keep it short). "
-        "No provider = routed (no box made: next one). network: none | package | open (refused where not enforced). "
-        "Over the cost cap = refused; raise it only with max_usd + max_usd_reason. dry_run shows plan and price.",
+        description="Create a box you own. ttl_min is required (auto-delete after it). "
+        "No provider = routed (no box made: next one). network: none | package | open (if enforced). "
+        "Over the cost cap = refused; raise it with max_usd + max_usd_reason. dry_run = plan and price. "
+        "creds: API hosts via the egress proxy.",
         annotations=ann(),
     )
     def create(
@@ -435,6 +449,7 @@ def build_server(client: Client | None = None):
         dry_run: bool = False,
         fallback: list[str] | None = None,
         from_snapshot: str = "",
+        creds: list[str] | None = None,
     ) -> dict:
         return t.create(
             ttl_min=ttl_min,
@@ -453,6 +468,7 @@ def build_server(client: Client | None = None):
             dry_run=dry_run,
             fallback=fallback,
             from_snapshot=from_snapshot,
+            creds=creds,
         )
 
     @srv.tool(

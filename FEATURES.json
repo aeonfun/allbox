@@ -1256,5 +1256,50 @@
   ],
   "source": "design brief (sync)",
   "status": "done"
+ },
+ {
+  "id": "proxy.serve",
+  "feature": "egress proxy server: `allbox proxy serve`, reverse proxy /h/<host>/<path>, rules file (host -> header, key source, format, upstream), stdlib only, optional TLS",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.token",
+  "feature": "box token: HMAC-signed (proxy secret from a key source), box key + id + hosts + expiry = box TTL, stateless check, re-minted on extend",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.inject",
+  "feature": "real key injected from keys.py sources (env, pass, cmd, file); token headers stripped; keys masked from answers (headers + streamed body) and logs; log = box, host, method, path, status",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.create",
+  "feature": "create --proxy URL --cred HOST[,HOST]: checks before any box (network none, keep, secret), package adds the proxy host, box env (ANTHROPIC/OPENAI/OPENROUTER base URL + key var, ALLBOX_PROXY_URL/TOKEN) on every exec; MCP creds gated by mcp.proxy_hosts",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "done"
+ },
+ {
+  "id": "proxy.connect",
+  "feature": "CONNECT allowlist mode (HTTPS_PROXY) for providers without network modes, early token revoke, box env outside allbox exec",
+  "providers": [
+   "*"
+  ],
+  "source": "egress proxy (docs/SPEC.md, Egress proxy)",
+  "status": "todo"
  }
 ]
