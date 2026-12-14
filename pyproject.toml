@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "allbox"
-version = "0.1.0"
+version = "0.2.0"
 description = "Run code in any cloud sandbox with the same commands, from your terminal, Python or an AI agent - OpenRouter for sandbox."
 readme = "README.md"
 license = "MIT"
