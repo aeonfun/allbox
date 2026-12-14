@@ -15,6 +15,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit, urlunsplit
 
 from . import CLI, ENV, config, guard, keys
+from . import proxy as egress
 from .contract import OutputFn, ProviderError, classify
 from .guard import CostRefused, Refused
 from .ledger import Ledger, iso, new_key, now, parse_ts
@@ -92,6 +93,7 @@ def public_row(row: dict) -> dict:
             "unknown",
             "reap_error",
             "reap_failed_at",
+            "proxy",
         )
     }
     out = {k: v for k, v in out.items() if v not in (None, "", {})}
@@ -212,6 +214,8 @@ class Client:
         hosts: list[str] | None = None,
         dry_run: bool = False,
         spawn_reaper: bool = True,
+        proxy: str = "",
+        creds: list[str] | None = None,
     ) -> dict:
         if keep and ttl_min not in (None, 0):
             raise Refused("--keep means no auto-delete: drop --ttl (or pass --ttl 0) to keep a box")
@@ -222,6 +226,9 @@ class Client:
         cap = config.max_usd(self.cfg) if max_usd is None else float(max_usd)
         user_labels = {str(k): str(v) for k, v in (labels or {}).items()}
         guard.check_labels(user_labels)
+        px = egress.prepare(self.cfg, proxy, creds, network, keep)  # egress proxy ask: refused before any box
+        if px and px["allow_host"]:
+            hosts = [*(hosts or []), px["allow_host"]]
         routed = None
         if not provider:
             routed = self.route(
@@ -282,6 +289,8 @@ class Client:
         }
         if routed:
             plan["route"] = routed
+        if px:
+            plan["proxy"] = {"url": px["url"], "hosts": px["hosts"], "env": egress.env_names(px["hosts"])}
         if dry_run:
             return {"dry_run": True, **plan}
         p = self.registry.provider(provider)
@@ -334,6 +343,11 @@ class Client:
         for k in ("url", "ssh", "host"):
             if out.get(k):
                 upd[k] = _clean_access(k, str(out[k]))
+        if px:  # the box token: its hosts only, ends with the TTL
+            upd["proxy"] = {"url": px["url"], "hosts": px["hosts"]}
+            upd["proxy_token"] = egress.mint(
+                px["secret"], key, upd["id"], px["hosts"], parse_ts(expires).timestamp()
+            )  # fmt: skip
         self.ledger.append(upd)
         if upd.get("rate_usd_h", rate_h) > rate_h:
             # the provider gave a bigger (dearer) box than asked: the cap must still hold
@@ -394,7 +408,10 @@ class Client:
             "id": r["id"],
             "cmd": cmd,
             "cwd": cwd or "",
-            "env": {str(k): str(v) for k, v in (env or {}).items()},
+            "env": {
+                **(egress.box_env(r["proxy"]["url"], r["proxy_token"], r["proxy"]["hosts"]) if r.get("proxy") else {}),
+                **{str(k): str(v) for k, v in (env or {}).items()},
+            },
             "timeout_s": timeout_s,
         }
         out = p.call("exec", req, on_output=on_output)
@@ -558,6 +575,11 @@ class Client:
         r = self.resolve(target)
         caps = self.registry.capabilities(r["provider"])
         cap = config.max_usd(self.cfg) if max_usd is None else float(max_usd)
+        if keep and r.get("proxy"):
+            raise Refused("this box has a proxy token, which ends with the box: --keep is refused")
+        px_secret = (
+            egress.secret_from(str((self.cfg.get("proxy") or {}).get("secret") or "")) if r.get("proxy") else b""
+        )
         life_s = guard.check_ttl(caps, 0 if keep else float(minutes), keep)
         # the new window counts from now; the box's age counts against a provider's max life
         if life_s is not None and caps.max_life_s is not None:
@@ -586,7 +608,12 @@ class Client:
         elif caps.native_ttl:
             raise ProviderError(f"{caps.name} sets the box's life at create and cannot extend it", "unsupported")
         expires = None if life_s is None else iso(now() + timedelta(seconds=life_s))
-        self.ledger.append({"key": r["key"], "expires": expires, "max_usd": cap, "max_total_usd": total_cap})
+        upd = {"key": r["key"], "expires": expires, "max_usd": cap, "max_total_usd": total_cap}
+        if px_secret and expires:  # a new box token for the new window
+            upd["proxy_token"] = egress.mint(
+                px_secret, r["key"], r["id"], r["proxy"]["hosts"], parse_ts(expires).timestamp()
+            )  # fmt: skip
+        self.ledger.append(upd)
         if expires and not caps.native_ttl:
             self.spawn_reaper(r["key"], r["provider"])
         row = self.ledger.get(r["key"]) or r
