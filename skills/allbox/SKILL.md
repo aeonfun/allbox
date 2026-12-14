@@ -44,6 +44,9 @@ allbox create -p daytona --cpu 2 --mem 4 --ttl 30 --dry-run   # plan and price o
 allbox put job1 ./src /work/src --skip .git
 allbox exec job1 -- 'cd /work/src && make test'               # streams, exits with the command's code
 allbox get job1 /work/src/out ./out
+allbox start job1 --name build -- 'make -j4 all'                # detached background job; prints its job id
+allbox logs job1 build --follow                                # stream its output until it ends (Ctrl-C stops reading only)
+allbox wait job1 build --timeout 600                           # exits with the job's code (124 on timeout)
 allbox extend job1 30                                          # new TTL: 30 min from now
 allbox ls                                                      # your boxes; expired ones flagged
 allbox cost                                                    # spend so far and to TTL (list-price estimate)
@@ -75,6 +78,12 @@ gets in).
 
 Work in `/work` (made by create, owned by the user exec runs as). A box is named by its name, id or ledger key.
 
+Background jobs (any provider, built on exec): `allbox start BOX [--cwd --env K=V --name N] -- CMD` returns a job
+id; `allbox jobs BOX` lists them (running / exited / killed / lost, exit code, start time); `logs BOX JOB
+[--follow --tail N --stderr]`; `wait BOX JOB [--timeout S]`; `kill BOX JOB [--signal TERM|KILL]` (the whole
+process group); `write BOX JOB DATA|-` and `close-stdin BOX JOB` for its stdin. JOB = id or name. Use a job for
+anything longer than a few minutes or a server, instead of a long `exec`. Jobs end with the box.
+
 ## Safety rules (always)
 
 - **Always set `--ttl`** to the time the job needs plus a margin. Default is 60 min. `--ttl 0 --keep` (no end)
@@ -97,6 +106,8 @@ Add `--json` to any command for one JSON object on stdout.
   (`attempts`: one `{"provider","try","ok"}` or `{"provider","try","kind","error"}` per try; a failed create's error has it too)
 - `create --dry-run`: `{"dry_run":true,"provider","request","ttl_min","rate_usd_h","est_usd","max_usd","route"?,"fallback"}`
 - `exec`: `{"exit","stdout","stderr"}`; exit 124 = timed out
+- `start` / `jobs` / `wait` / `kill`: job rows `{"job","name","state","exit","pid","started","ended","signal","cmd"}`
+  (`wait` adds `timed_out`, `kill` adds `sent`); `logs`: `{"data","offset","size","state","exit"}`
 - `ls`: `{"boxes":[...],"expired":N,"foreign"?:[{"provider","id","mine":false,"read_only":true}]}`
 - `rm`: `{"removed":[{"key","provider","id","state":"deleted|gone","usd"}],"dry_run"}`
 - `route`: `{"pick","ranked":[{"name","rate_usd_h","est_usd"}],"excluded":[{"name","why":[...]}]}`
@@ -111,7 +122,7 @@ Exit codes: 0 ok, 1 provider or other error, 2 refused by a guard, 4 over the co
 
 `allbox mcp` serves the same operations as MCP tools over stdio (`pip install 'allbox[mcp]'`). Claude Code:
 `claude mcp add allbox -- allbox mcp`. Tools: providers, route, create, exec, put, get, ls, rm, extend, cost,
-reap, doctor. `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus `max_usd_reason`.
+reap, doctor, start_job, job_status, job_logs, wait_job, kill_job, write_job_stdin. `create` requires `ttl_min`; a higher cost cap needs `max_usd` plus `max_usd_reason`.
 
 ## Setup
 

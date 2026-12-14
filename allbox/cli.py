@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from . import CLI, NAME, __version__, fallback, keys
+from . import CLI, NAME, __version__, fallback, jobs_cli, keys
 from .contract import ProviderError
 from .core import Client
 from .guard import Refused
@@ -186,6 +186,7 @@ def build() -> Parser:
     sk.add_argument("action", choices=["install", "list"])
     sk.add_argument("--dir", default="", help="target skills dir (default ~/.claude/skills)")
     sk.add_argument("--force", action="store_true", help="replace skills already there")
+    jobs_cli.add_parsers(add)
     return p
 
 
@@ -197,8 +198,8 @@ def run(argv: list[str], client: Client | None = None) -> int:
         argv, tail = argv[:i], argv[i + 1 :]
     args = p.parse_args(argv)
     if tail is not None:
-        if args.cmd != "exec":
-            raise Usage("-- is only for `exec`")
+        if args.cmd not in ("exec", "start"):
+            raise Usage("-- is only for `exec` and `start`")
         args.command = list(args.command) + tail
     if not args.cmd:
         p.print_help()
@@ -428,6 +429,9 @@ def run(argv: list[str], client: Client | None = None) -> int:
     rc = _ops(args, client)
     if rc is not None:
         return rc
+
+    if cmd in jobs_cli.COMMANDS:
+        return jobs_cli.run(args, client, emit, Usage, kv, _quote)
     raise Usage(f"unknown command {cmd}")
 
 

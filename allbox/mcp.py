@@ -28,10 +28,12 @@ from .guard import Refused
 from .router import Requirements
 
 MAX_OUTPUT_CHARS = 20_000  # default tail kept per stream in exec answers
+MAX_WAIT_S = 600  # longest wait_job call
 
 INSTRUCTIONS = f"""{NAME}: create, use and delete cloud sandboxes (e2b, daytona, depot, luxor, nirvana, dedalus,
 azure, blacksmith, local) with one set of safety rules.
 Flow: route (optional) -> create (always a short ttl_min) -> put / exec / get -> rm when done.
+Long or interactive commands: start_job, then job_logs (offset paging) / wait_job / kill_job / write_job_stdin.
 Only boxes this install created can be used or removed. The cost cap (default $5 per box over its TTL) is
 raised only when the user's config allows it (max_usd plus max_usd_reason). put/get local paths are relative
 to (or inside) the MCP root folder. Prices are list-price estimates, never a bill."""
@@ -272,6 +274,46 @@ class Tools:
     def net(self, box: str, network: str, hosts: list[str] | None = None) -> dict:
         return _guarded(lambda: self.client.net(box, network, hosts=hosts))
 
+    # background jobs (allbox/jobs.py)
+
+    def start_job(
+        self, box: str, command: str, cwd: str = "", env: dict[str, str] | None = None, name: str = ""
+    ) -> dict:
+        return _guarded(lambda: self.client.start_job(box, command, cwd=cwd, env=env, name=name))
+
+    def job_status(self, box: str, job: str = "") -> dict:
+        if not job:
+            return _guarded(lambda: self.client.jobs(box))
+        return _guarded(lambda: self.client.job_status(box, job))
+
+    def job_logs(
+        self, box: str, job: str, offset: int = 0, tail_lines: int = 0, stderr: bool = False,
+        max_bytes: int = MAX_OUTPUT_CHARS,
+    ) -> dict:  # fmt: skip
+        return _guarded(
+            lambda: self.client.job_logs(
+                box, job, offset=int(offset), tail=int(tail_lines), stderr=stderr, max_bytes=int(max_bytes)
+            )
+        )
+
+    def wait_job(self, box: str, job: str, timeout_s: float = 60) -> dict:
+        t = float(timeout_s)
+        if t <= 0 or t > MAX_WAIT_S:
+            raise _fail(f"timeout_s must be over 0 and at most {MAX_WAIT_S}", "bad_request", 64)
+        return _guarded(lambda: self.client.wait_job(box, job, timeout_s=t))
+
+    def kill_job(self, box: str, job: str, signal: str = "TERM") -> dict:
+        return _guarded(lambda: self.client.kill_job(box, job, signal=signal))
+
+    def write_job_stdin(self, box: str, job: str, data: str = "", close: bool = False) -> dict:
+        def go():
+            out = self.client.write_job_stdin(box, job, data) if data else {"job": job, "bytes": 0}
+            if close:
+                out = {**out, **self.client.close_job_stdin(box, job)}
+            return out
+
+        return _guarded(go)
+
 
 def _sdk():
     """(server class, ToolAnnotations) from the installed mcp SDK: 2.x MCPServer, else 1.x FastMCP."""
@@ -502,6 +544,56 @@ def build_server(client: Client | None = None):
     )
     def net(box: str, network: str, hosts: list[str] | None = None) -> dict:
         return t.net(box, network, hosts=hosts)
+
+    @srv.tool(
+        description="Start a detached background job in your box (survives this call; own process group). "
+        "Returns its job id and state. Then job_logs / wait_job / kill_job / write_job_stdin.",
+        annotations=ann(),
+    )
+    def start_job(box: str, command: str, cwd: str = "", env: dict[str, str] | None = None, name: str = "") -> dict:
+        return t.start_job(box, command, cwd=cwd, env=env, name=name)
+
+    @srv.tool(
+        description="State of one job (job = id or name): running, exited (with exit), killed or lost. "
+        "job empty = every job in the box.",
+        annotations=ro,
+    )
+    def job_status(box: str, job: str = "") -> dict:
+        return t.job_status(box, job)
+
+    @srv.tool(
+        description="Read a job's stdout (or stderr=true) from byte offset; returns data and the next offset. "
+        "Call again with that offset to follow. state != running and offset == size = complete. "
+        "tail_lines = only the last N lines.",
+        annotations=ro,
+    )
+    def job_logs(
+        box: str, job: str, offset: int = 0, tail_lines: int = 0, stderr: bool = False,
+        max_bytes: int = MAX_OUTPUT_CHARS,
+    ) -> dict:  # fmt: skip
+        return t.job_logs(box, job, offset=offset, tail_lines=tail_lines, stderr=stderr, max_bytes=max_bytes)
+
+    @srv.tool(
+        description=f"Wait up to timeout_s (max {MAX_WAIT_S}) for a job to end. Returns its state and exit; "
+        "timed_out=true means it still runs.",
+        annotations=ro,
+    )
+    def wait_job(box: str, job: str, timeout_s: float = 60) -> dict:
+        return t.wait_job(box, job, timeout_s=timeout_s)
+
+    @srv.tool(
+        description="Signal a job's whole process group (default TERM; KILL when it ignores TERM).",
+        annotations=ann(destructive=True, idempotent=True),
+    )
+    def kill_job(box: str, job: str, signal: str = "TERM") -> dict:
+        return t.kill_job(box, job, signal=signal)
+
+    @srv.tool(
+        description="Write text to a job's stdin; close=true then closes it (the job reads EOF).",
+        annotations=ann(),
+    )
+    def write_job_stdin(box: str, job: str, data: str = "", close: bool = False) -> dict:
+        return t.write_job_stdin(box, job, data=data, close=close)
 
     return srv
 

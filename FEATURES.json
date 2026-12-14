@@ -460,17 +460,21 @@
  },
  {
   "id": "exec.bg_logs",
-  "feature": "exec --bg detached job + logs <job> [--follow]",
+  "feature": "background job (allbox start) + logs <job> [--follow], over exec on every provider",
   "providers": [
-   "e2b",
+   "azure",
+   "blacksmith",
    "daytona",
+   "dedalus",
    "depot",
+   "e2b",
+   "local",
    "luxor",
    "nirvana",
-   "dedalus"
+   "ssh"
   ],
-  "source": "reference implementation",
-  "status": "todo"
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
  },
  {
   "id": "exec.sudo",
@@ -1144,5 +1148,59 @@
   "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
   "status": "done",
   "note": "local declares open only, so only `net BOX open` passes there"
+ },
+ {
+  "id": "exec.bg_stdin",
+  "feature": "background job stdin: write DATA|- and close-stdin (FIFO held open)",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith",
+   "local",
+   "ssh"
+  ],
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
+ },
+ {
+  "id": "exec.bg_wait_kill",
+  "feature": "wait for a job (exit code, 124 on timeout) and kill its whole process group",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith",
+   "local",
+   "ssh"
+  ],
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
+ },
+ {
+  "id": "exec.bg_mcp",
+  "feature": "MCP tools start_job, job_status, job_logs, wait_job, kill_job, write_job_stdin",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "nirvana",
+   "dedalus",
+   "azure",
+   "blacksmith",
+   "local",
+   "ssh"
+  ],
+  "source": "allbox/jobs.py over the exec op (tested on local, dash; live on e2b)",
+  "status": "done"
  }
 ]
