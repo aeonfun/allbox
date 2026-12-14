@@ -223,6 +223,7 @@ allbox create --cpu 2 --mem 4 --ttl 30 --network none --name demo   # routed; ad
 allbox put demo ./src /work/src                                     # copy files in
 allbox exec demo -- "cd /work/src && make test"                     # streams output, exits with its code
 allbox get demo /work/src/out ./out                                 # copy files out
+allbox sync ./src demo:/work/src                                    # again later: only changed files move
 allbox extend demo 30                                               # 30 more minutes
 allbox ls                                                           # your boxes, expired ones flagged
 allbox cost                                                         # spend so far
