@@ -359,6 +359,48 @@ In `--json` mode errors are `{"error","kind","exit"}` on stdout.
 | `allbox providers` | capabilities, key present, implemented or stub, source |
 | `allbox reap [--dry-run]` | delete own expired boxes |
 | `allbox doctor` | keys, CLIs and SDKs per provider, with install hints |
+| `allbox create --from SNAPSHOT [-p NAME] ...` | start from a snapshot: one of yours goes to the provider that made it; any other needs `-p` |
+| `allbox snapshot BOX [--wait/--no-wait]` | save a snapshot of your box (recorded in the snapshot ledger) |
+| `allbox snapshots [-p NAME]` | your snapshots and their state |
+| `allbox snapshot-rm -p NAME SNAPSHOT [--dry-run]` | drop a snapshot this install made, never a foreign one |
+| `allbox pause BOX` / `allbox resume BOX` | pause / resume your box (TTL keeps counting, see below) |
+| `allbox url BOX PORT [--show-token]` | public URL of a port in your box, tokens hidden unless `--show-token` |
+| `allbox net BOX none\|package\|open [--host H]` | change a running box's network mode |
+
+### Optional ops on own boxes
+
+`snapshot`, `snapshots`, `snapshot-rm`, `pause`, `resume`, `url`, `net` and `create --from` (code: `ops.py`) keep the
+rules of every other command: the box must be yours (ledger row of this owner id; live labels checked where the
+provider keeps labels, a mismatch refused with exit 2). A provider that does not answer the op fails before any
+call with `provider X cannot <op>`, kind `unsupported` (exit 1). Which providers answer which op: `allbox providers
+--json` (`capabilities.ops`).
+
+- **Snapshots.** `snapshot` writes a row to `STATE/snapshots.jsonl` (same format as the box ledger, keys
+  `s:<16 hex>`, fields `provider`, `owner`, `box`, `snapshot`, `tail`, `ready`, `pending`, `deleted`) **before**
+  the provider call, and sends `labels {"install": owner id, "folder": "allbox"}` plus the row's `tail`. A save
+  whose answer was lost stays `pending` and `snapshots` finds it later by its tail. `--wait` (default) is the
+  one-call shape; `--no-wait` the start shape (`ready: false` while it saves). `snapshots` lists the ledger rows
+  with the state the provider lists (`active`, `saving`, `not listed`), plus snapshots listed under this install's
+  label that are not in the ledger, read-only. `snapshot-rm` needs `-p` and drops only a snapshot of the ledger
+  under this owner id; where the provider keeps labels, one it lists under another install's label is refused
+  and not touched. Snapshots have no TTL and may cost storage: drop them when done.
+- **create --from.** Without `-p` the snapshot must be in the ledger (its provider is used); with `-p` a
+  snapshot made elsewhere is allowed. A snapshot key (`s:...`) works too. Size, TTL and cost cap rules are those
+  of a plain create; a box bigger than asked is checked again at its real size. The row keeps `from`.
+- **Pause and the TTL.** The TTL keeps counting while a box is paused (wall clock): a paused box is deleted at
+  its TTL as if it ran. On a provider with a native TTL whose clock may stop while paused (e2b), `pause` starts
+  the detached reaper so the box can not outlive its TTL. `resume` sends `life_s` = the time the ledger has left,
+  so the provider ends it then; a box past its TTL is not resumed (`allbox reap` deletes it). The row has
+  `paused` (when) and `ls` shows `paused`. Cost keeps counting at the running list price while paused: an upper
+  bound, providers bill a paused box less (often storage only).
+- **url.** Prints the provider's URL with `_clean_access` rules: query strings and user parts (tokens) are
+  dropped, and account keys are never shown. When that changes the URL, the provider's URL needs its token to
+  work: the answer has `token_needed: true` and a hint, and `--show-token` (MCP `show_token`) prints it whole.
+  Anyone with that URL gets in. Daytona's signed preview URLs carry their access in the URL itself (not a query) and
+  end after `options.url_ttl_s`; an e2b URL is public while the box runs. The URL is never written to the ledger.
+- **net.** The mode must be one the provider enforces (`capabilities.network`), else kind `unsupported`; the
+  provider answers only once it reads the new mode back. `--host` only with `package`. The row's `network` and
+  `hosts` follow.
 
 ## Config
 
@@ -408,6 +450,8 @@ the CLI, plus rules for an agent caller:
   writes through a symlink inside the target.
 - `create` with `provider = "local"` (no isolation), or `local` in its `fallback` list, is refused unless config
   `mcp.allow_local = true`. Its answer (and error) lists every attempt (`attempts`, see "Create fallback").
+- Optional ops as tools: `snapshot`, `snapshots` (read-only), `snapshot_rm` (destructive), `pause`, `resume`,
+  `url` (`show_token` false by default), `net`, and `create` with `from_snapshot`. Same rules as the CLI.
 - A cost cap above the configured one needs config `mcp.allow_cap_override = true` **and** a written
   `max_usd_reason` (stored on the row); `mcp.max_usd_limit` bounds it when set. A lower cap never needs either.
 

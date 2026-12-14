@@ -17,6 +17,7 @@ from allbox.registry import Registry  # noqa: E402
 DASHES = {chr(0x2013), chr(0x2014)}
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = {"providers", "route", "create", "exec", "put", "get", "ls", "rm", "extend", "cost", "reap", "doctor"}
+TOOLS |= {"snapshot", "snapshots", "snapshot_rm", "pause", "resume", "url", "net"}
 
 
 def _text(content) -> str:
