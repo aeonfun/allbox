@@ -1037,5 +1037,94 @@
   ],
   "source": "this provider (docs/providers/ssh.md)",
   "status": "done"
+ },
+ {
+  "id": "ops.snapshot",
+  "feature": "allbox snapshot BOX [--wait/--no-wait] + MCP snapshot: own boxes only, row in STATE/snapshots.jsonl before the call (tail finds a lost answer)",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done"
+ },
+ {
+  "id": "ops.snapshots",
+  "feature": "allbox snapshots [-p] + MCP snapshots: ledger rows with the provider's listed state; listed-but-not-in-ledger shown read-only",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "depot cannot list snapshots: the ledger's word is shown"
+ },
+ {
+  "id": "ops.snapshot_rm",
+  "feature": "allbox snapshot-rm -p NAME SNAPSHOT + MCP snapshot_rm: only own ledger rows; refused when the provider lists it under another install label",
+  "providers": [
+   "e2b",
+   "daytona",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "depot has no drop_snapshot: unsupported"
+ },
+ {
+  "id": "ops.create_from",
+  "feature": "allbox create --from SNAPSHOT (+ MCP from_snapshot): own snapshot routes to its provider, any other needs -p",
+  "providers": [
+   "e2b",
+   "daytona",
+   "depot",
+   "luxor",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done"
+ },
+ {
+  "id": "ops.pause_resume",
+  "feature": "allbox pause/resume BOX + MCP: TTL keeps counting (wall clock), native-TTL providers get the reaper at pause, resume sends the life left, past TTL not resumed",
+  "providers": [
+   "e2b",
+   "luxor",
+   "dedalus",
+   "daytona",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "cost keeps counting at the running list price while paused (upper bound)"
+ },
+ {
+  "id": "ops.url",
+  "feature": "allbox url BOX PORT [--show-token] + MCP url: tokens stripped per _clean_access, token_needed flag, account keys never shown, never written to the ledger",
+  "providers": [
+   "e2b",
+   "luxor",
+   "daytona",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done"
+ },
+ {
+  "id": "ops.net",
+  "feature": "allbox net BOX none|package|open [--host] + MCP net: enforced modes only, ledger network/hosts follow",
+  "providers": [
+   "daytona",
+   "local"
+  ],
+  "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
+  "status": "done",
+  "note": "local declares open only, so only `net BOX open` passes there"
  }
 ]

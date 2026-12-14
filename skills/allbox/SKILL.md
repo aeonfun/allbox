@@ -53,7 +53,22 @@ allbox reap                                                    # delete your box
 
 Create flags: `-p NAME`, `--cpu N`, `--mem GIB`, `--disk GIB`, `--network none|package|open`, `--host H`
 (extra allowed host for `package`), `--arch x64|arm64`, `--image REF`, `--ttl MIN`, `--max-usd USD`,
-`--name`, `--label K=V`, `--dry-run`. Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
+`--name`, `--label K=V`, `--dry-run`, `--from SNAPSHOT`. Route also takes `--gpu --docker --snapshots --pause --persistent --image --allow NAME`.
+
+Optional ops (only where the provider has them; else `provider X cannot <op>`, kind `unsupported`):
+
+```bash
+allbox snapshot job1                     # save it (--no-wait: answer at once while it saves)
+allbox snapshots                         # your snapshots and their state
+allbox create --from SNAP --ttl 30       # a box from your snapshot (on the provider that made it)
+allbox snapshot-rm -p e2b SNAP           # drop it when done: snapshots have no TTL
+allbox pause job1; allbox resume job1    # the TTL keeps counting while paused
+allbox url job1 8000                     # public URL of a port; --show-token only if it needs a token
+allbox net job1 none                     # change the network of a running box (enforced modes only)
+```
+
+Drop the snapshots you made when done, and never paste a `--show-token` URL anywhere public (anyone with it
+gets in).
 
 Work in `/work` (made by create, owned by the user exec runs as). A box is named by its name, id or ledger key.
 
