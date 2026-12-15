@@ -17,6 +17,7 @@ Options (`[providers.azure] options = {...}`):
 | `os_disk` | `managed` | `ephemeral` = the OS disk (and `/work`) on the size's local NVMe; see below |
 | `work_disk` | `""` | `local` = `/work` on the size's local NVMe Direct disk, OS disk managed; see below |
 | `ready_wait_s` | 420 | how long create waits for SSH and cloud-init |
+| `pack_wait_s` | 3600 | how long a snapshot may take to tar `/work` onto the OS disk (`work_disk` local) |
 | `az` | `az` | path to the az CLI |
 | `ip_urls` | ipify, AWS, ifconfig.me | where to read this machine's public IPv4 |
 
@@ -75,6 +76,23 @@ than the `as_v7` sizes). The disk asked must fit `local_gib`, else the next bigg
   NVMe Direct disk (the local disk is used up by the OS disk, so no `work_disk` with it). Such a VM cannot be
   deallocated, so it gets **no** auto-shutdown: deletion at the TTL by the reaper (or an Azure-side cleaner,
   option `cleaner`) is its only end. Azure host maintenance that moves the VM loses the disk.
+
+Snapshots (`allbox snapshot BOX`, `allbox create --from SNAPSHOT`):
+
+- Only boxes with a managed OS disk (`os_disk` managed, the default; `work_disk` local is fine), x64 only. An
+  ephemeral OS disk cannot be captured: refused with kind `unsupported`.
+- The save, all in the call: when `/work` is a mount (`work_disk` local, so not on the OS disk) it is first
+  tarred onto the OS disk (`/var/lib/allbox/work.tar`, zstd -1; refused when the OS disk has under a third of
+  `/work`'s size free: ask a bigger `disk_gib`), then `sync`; an incremental snapshot of the OS disk (crash
+  consistent, the box keeps running) becomes a managed image; the tar is then removed from the box.
+- The snapshot id is its own resource group, `allbox-snap-<install8>-<folder8>-<time hex>-<tail>`, tagged
+  `allbox=1` and `allbox-kind=snapshot`, holding the snapshot and the image. `ls` never shows it as a box,
+  box ops refuse it, `snapshots` lists it, `snapshot-rm` deletes the group (guarded like boxes).
+- create `--from`: the image, in the snapshot's region only (managed images do not cross regions), disk at
+  least the snapshotted one. cloud-init sees a new instance and provisions again (new host keys, the new box's
+  own SSH key); the ready step then makes that key the only one in `authorized_keys` (the snapshotted box's
+  key no longer works) and unpacks the tar back into `/work`. Apt packages, home and caches outside `/work`
+  come with the OS disk.
 
 Measured 2026-12-15 on 4 vCPU boxes (eastus, `D4as_v7`/`D4als_v7` on StandardSSD_LRS vs `D4ads_v7`):
 

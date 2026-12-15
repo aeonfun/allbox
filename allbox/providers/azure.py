@@ -26,7 +26,7 @@ Needs `az`, `ssh`, `ssh-keygen`.
 - A failed create deletes its group (tried again); if that fails, the error carries the group name.
 - Per box SSH key under STATE/providers/azure/keys/<group>/; the box's IP is cached beside it.
 - list reports a deallocated or stopped VM as state "stopped" with "stopped" = min(expiry, now); expiry is
-  the group's `allbox-expires` tag (set at create, moved by extend). list {"snapshots": true} = [] (none here).
+  the group's `allbox-expires` tag (set at create, moved by extend).
 - Options beyond sizes/regions/image/storage: `prebuilt` (name -> image ref, used for a create's "prebuilt"
   name with no image or from), `tags` (static tags on every group, e.g. what an Azure-side cleaner
   matches), `cleaner` (an Azure-side cleaner's install record, "" = STATE/providers/azure/cleaner.json if
@@ -41,6 +41,15 @@ Needs `az`, `ssh`, `ssh-keygen`.
   mdadm), formatted at create and again after a deallocate (its data does not survive one). The OS disk stays
   managed (options.storage). Only sizes with `local_gib` fit; not with os_disk ephemeral (that disk holds the OS).
   "" (default) = /work is a folder on the OS disk.
+- snapshot (managed OS disk boxes only; an ephemeral OS disk cannot be captured, refused kind unsupported; x64
+  only): when /work is a mount (work_disk local) it is first tarred onto the OS disk (WORK_TAR, zstd), then
+  synced; an incremental snapshot of the OS disk (crash consistent, the box keeps running) becomes a managed
+  image. Both live in their own group named by _boxio.snap_name (`allbox-snap-<install8>-<folder8>-<time>-<tail>`,
+  the snapshot id), tagged `allbox=1` and `allbox-kind=snapshot`: list skips it as a box, list {"snapshots": true}
+  reads it back, drop_snapshot deletes the group (guarded like boxes). The save is done in the call (ready at once).
+- create with "from": the snapshot's image, in its region only, disk at least the snapshot's. cloud-init sees a
+  new instance and provisions again (new host keys, the new box's own SSH key); the ready step then makes the
+  new key the only one in authorized_keys and unpacks WORK_TAR back into /work.
 """
 
 from __future__ import annotations
@@ -49,6 +58,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -59,6 +69,7 @@ from pathlib import Path
 from .. import LABEL, keys
 from ..contract import Capabilities, OutputFn, Price, Provider, ProviderError, need_mode
 from ..guard import MARK_LABEL
+from . import _boxio as io
 from . import _remote as R
 
 PREFIX = f"{LABEL}-"
@@ -70,6 +81,8 @@ IMAGES = {
 MIN_DISK = 32  # the Ubuntu image's own disk is 30 GiB
 DAY_S = 24 * 3600
 EXPIRES_TAG = f"{LABEL}-expires"
+KIND_TAG = f"{LABEL}-kind"  # "snapshot" on a snapshot group: never a box
+WORK_TAR = "/var/lib/allbox/work.tar"  # /work packed onto the OS disk for a snapshot (work_disk local)
 
 # Pay-as-you-go Linux list prices in eastus (USD per hour, retail prices API, 2026-12), a starting table:
 # options.sizes replaces it. Older families (F_v2, D_v5) are not offered to every subscription; arm64 sizes
@@ -143,6 +156,25 @@ MOUNT_LOCAL_WORK = (
     "grep -q allbox-work /etc/fstab || echo 'LABEL=allbox-work /work ext4 noatime,nofail,x-systemd.device-timeout=5 0 2' "
     "| sudo -n tee -a /etc/fstab >/dev/null; "
     "fi"
+)
+
+# Before a snapshot: when /work is a mount (the local NVMe, not in the OS disk), tar it onto the OS disk; prints
+# "packed" when it did. Exit 45 = not enough room on the OS disk. tar exit 1 = files changed while read: kept.
+PACK_WORK = (
+    "set -u; if mountpoint -q /work; then "
+    f't={WORK_TAR}; sudo -n mkdir -p "${{t%/*}}" || exit 1; sudo -n rm -f "$t"; '
+    'used=$(sudo -n du -sxk /work | cut -f1); free=$(df -k --output=avail "${t%/*}" | tail -1); '
+    'if [ "$free" -lt $((used / 3)) ]; then echo "the OS disk has $((free / 1048576)) GiB free and /work holds '
+    '$((used / 1048576)) GiB: ask a bigger disk (disk_gib)" >&2; exit 45; fi; '
+    'if command -v zstd >/dev/null 2>&1; then c="zstd -T0 -1"; else c="gzip -1"; fi; '
+    'sudo -n tar -C /work -I "$c" --numeric-owner --warning=no-file-changed --ignore-failed-read -cpf "$t" .; '
+    'rc=$?; if [ "$rc" -gt 1 ]; then sudo -n rm -f "$t"; echo "tar of /work failed (exit $rc)" >&2; exit 1; fi; '
+    "echo packed; fi; sync"
+)
+# On a box made from a snapshot, after /work exists: the packed /work back in place (once: the tar is removed).
+UNPACK_WORK = (
+    f"if [ -f {WORK_TAR} ]; then sudo -n tar -C /work --numeric-owner -xpf {WORK_TAR} && sudo -n rm -f {WORK_TAR} "
+    "|| { echo 'unpacking /work from the snapshot failed' >&2; exit 1; }; fi"
 )
 
 # A region that refuses for one of these is skipped, not the whole create.
@@ -224,6 +256,10 @@ def ours(group: dict) -> bool:
     return str(group.get("name", "")).startswith(PREFIX) and (group.get("tags") or {}).get(MARK_LABEL) == "1"
 
 
+def is_snap(group: dict) -> bool:
+    return (group.get("tags") or {}).get(KIND_TAG) == "snapshot"
+
+
 def run_az(argv: list[str], timeout: float, env: dict | None = None) -> tuple[int, str, str]:
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env)
@@ -266,7 +302,8 @@ class AzureProvider(Provider):
         name="azure",
         network=["none", "open"],
         arch=["x64", "arm64"],
-        ops=["create", "exec", "put", "get", "destroy", "list", "extend"],
+        ops=["create", "exec", "put", "get", "destroy", "list", "extend", "snapshot", "drop_snapshot"],
+        snapshots=True,
         labels=True,
         docker=True,
         native_ttl=False,
@@ -279,7 +316,8 @@ class AzureProvider(Provider):
         needs=["bin:az", "bin:ssh", "bin:ssh-keygen"],
         extra="azure",
         notes="Uses your az login; subscription core quota per region applies. A TTL up to 24 h also sets an "
-        "Azure auto-shutdown at the TTL (compute stops even if the reaper never runs); longer TTLs rely on the reaper.",
+        "Azure auto-shutdown at the TTL (compute stops even if the reaper never runs); longer TTLs rely on the reaper. "
+        "Snapshots: managed OS disk boxes only (x64), /work kept; create from one runs in the snapshot's region.",
         price=Price(vcpu_hour=0.035, gib_hour=0.0026, disk_gib_hour=0.0001, flat_hour=0.005),
     )
 
@@ -357,6 +395,23 @@ class AzureProvider(Provider):
             self.az("group", "show", "-n", rg)  # raises with az's words
         if not ours(g):
             raise ProviderError(f"refused {rg}: its live tags are not {LABEL}'s", "other")
+        if is_snap(g):
+            raise ProviderError(f"refused {rg}: it is a snapshot, not a box", "other")
+        if (g.get("properties") or {}).get("provisioningState") == "Deleting":
+            return None
+        return g
+
+    def snap_group(self, name: str, kind: str = "other") -> dict | None:
+        """The live snapshot group, None when gone or being deleted. Anything else is refused (kind)."""
+        if not name.startswith(io.SNAP_PREFIX) or not re.fullmatch(r"[a-z0-9-]+", name):
+            raise ProviderError(f"refused {name!r}: not a {LABEL} azure snapshot", kind)
+        g = self.az("group", "show", "-n", name, check=False)
+        if g is None:
+            if self.az("group", "exists", "-n", name, json_out=False) == "false":
+                return None
+            self.az("group", "show", "-n", name)  # raises with az's words
+        if not ours(g) or not is_snap(g):
+            raise ProviderError(f"refused {name}: its live tags are not a {LABEL} snapshot's", kind)
         if (g.get("properties") or {}).get("provisioningState") == "Deleting":
             return None
         return g
@@ -458,18 +513,22 @@ class AzureProvider(Provider):
         arch = req.get("arch") or "x64"
         if arch not in self.CAPS.arch:
             raise ProviderError(f"azure has no {arch} boxes", "unsupported")
-        if req.get("from"):
-            raise ProviderError("azure: snapshots are not supported here", "unsupported")
-        disk = max(MIN_DISK, int(-(-float(req.get("disk_gib") or 0) // 1)))
+        src = self.snap_source(str(req["from"])) if req.get("from") else None
+        disk = max(MIN_DISK, int(-(-float(req.get("disk_gib") or 0) // 1)), src["disk_gib"] if src else 0)
         size = self.pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1), arch, disk)
         life_s = int(req["life_s"] if req.get("life_s") is not None else 3600)  # 0 = kept: no auto-shutdown
         ip = self.my_ip()
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
-        image = req.get("image") or R.prebuilt_ref(self.config, req) or self.config.get("image") or IMAGES[arch]
+        if src:  # a managed image is used in its own region only
+            image, regions = src["image"], [src["region"]]
+            labels[f"{LABEL}-from"] = str(req["from"])
+        else:
+            image = req.get("image") or R.prebuilt_ref(self.config, req) or self.config.get("image") or IMAGES[arch]
+            regions = self.config.get("regions") or ["eastus"]
         refused = []
-        for region in self.config.get("regions") or ["eastus"]:
+        for region in regions:
             try:
-                rg = self._create_in(region, size, disk, image, ip, life_s, mode, labels)
+                rg = self._create_in(region, size, disk, image, ip, life_s, mode, labels, from_snap=bool(src))
             except AzError as e:
                 if region_refused(e):
                     refused.append(f"{region}: {str(e)[:900]}")
@@ -488,7 +547,7 @@ class AzureProvider(Provider):
         # every refused region's group was deleted (else cleanup raised with its id): no box is left
         raise ProviderError(f"no region could make a {size['name']}: " + "; ".join(refused)[-1500:], kind, no_box=True)
 
-    def _create_in(self, region, size, disk, image, ip, life_s, mode, labels) -> str:
+    def _create_in(self, region, size, disk, image, ip, life_s, mode, labels, from_snap=False) -> str:
         rg = PREFIX + secrets.token_hex(5)
         created = datetime.now(timezone.utc)
         extra = {str(k): str(v) for k, v in (self.config.get("tags") or {}).items()}
@@ -577,6 +636,12 @@ class AzureProvider(Provider):
                 "cloud-init status --wait >/dev/null 2>&1; "
                 "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + self.work_cmd()
             )
+            if from_snap:  # cloud-init added this box's key next to the snapshotted box's: keep only the new one
+                pub = shlex.quote(R.pub_key(key))
+                ready = (
+                    f"printf '%s\\n' {pub} > ~/.ssh/authorized_keys.new && chmod 600 ~/.ssh/authorized_keys.new && "
+                    "mv ~/.ssh/authorized_keys.new ~/.ssh/authorized_keys || exit 1; " + ready + "; " + UNPACK_WORK
+                )
             deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
             R.wait_ssh(self.ssh(rg), deadline, ready, sleep=self.sleep)
         except BaseException as e:
@@ -764,7 +829,7 @@ class AzureProvider(Provider):
 
     def op_list(self, req: dict) -> dict:
         if req.get("snapshots"):
-            return {"snapshots": []}  # no snapshots here
+            return self.list_snapshots(io.labels_of(req))
         want = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
         args = ["group", "list"]
         ref = want.get(f"{LABEL}-ref")
@@ -772,7 +837,7 @@ class AzureProvider(Provider):
         boxes = []
         groups = self.az(*args) or []
         for g in groups:
-            if not ours(g) or (g.get("properties") or {}).get("provisioningState") == "Deleting":
+            if not ours(g) or is_snap(g) or (g.get("properties") or {}).get("provisioningState") == "Deleting":
                 continue
             tags = g.get("tags") or {}
             if all(tags.get(k) == v for k, v in want.items()):
@@ -793,6 +858,131 @@ class AzureProvider(Provider):
                 if str(v.get("rg", "")).lower() not in mine:
                     boxes.append({"id": f"{v.get('rg')}/{v.get('name')}", "labels": {}, "created": "", "state": ""})
         return {"boxes": boxes}
+
+    # ------------------------------------------------------------ snapshots
+
+    def snap_image(self, name: str, kind: str = "image") -> dict:
+        """The snapshot's managed image, checked ready (Succeeded); kind image when gone or not ready."""
+        if self.snap_group(name, kind) is None:
+            raise ProviderError(f"snapshot {name} not found", "image")
+        img = self.az("image", "show", "-g", name, "-n", "image", check=False)
+        if not img:
+            raise ProviderError(f"snapshot {name} has no image (its save failed or is still running)", "image")
+        st = str(img.get("provisioningState") or "")
+        if st != "Succeeded":
+            raise ProviderError(f"snapshot {name} is {st.lower() or 'unknown'}, not ready", "image")
+        return img
+
+    def snap_source(self, name: str) -> dict:
+        """A create's "from": the image id, its region and the snapshotted OS disk size."""
+        img = self.snap_image(name)
+        osd = (img.get("storageProfile") or {}).get("osDisk") or {}
+        return {
+            "image": str(img["id"]),
+            "region": str(img.get("location") or ""),
+            "disk_gib": int(osd.get("diskSizeGb") or MIN_DISK),
+        }
+
+    def op_snapshot(self, req: dict) -> dict:
+        """Saved in the call (pack /work, incremental snapshot, managed image): start and the one-call shape both
+        answer ready; the wait form ({"id","snapshot"}) reads the image back."""
+        if req.get("snapshot") and not req.get("start"):
+            self.snap_image(str(req["snapshot"]))
+            return {"snapshot": str(req["snapshot"]), "ready": True}
+        rg = str(req["id"])
+        self.live(rg)
+        vm = self.az("vm", "show", "-g", rg, "-n", rg) or {}
+        osd = (vm.get("storageProfile") or {}).get("osDisk") or {}
+        if osd.get("diffDiskSettings"):
+            raise ProviderError(
+                f"azure: box {rg} has an ephemeral OS disk (os_disk ephemeral), which cannot be snapshotted; "
+                "snapshots need a managed OS disk (work_disk local keeps /work on the fast disk)",
+                "unsupported",
+            )
+        disk_id = str((osd.get("managedDisk") or {}).get("id") or "")
+        if not disk_id:
+            raise ProviderError(f"azure: box {rg} has no managed OS disk to snapshot", "other")
+        disk = self.az("disk", "show", "--ids", disk_id) or {}
+        if str((disk.get("supportedCapabilities") or {}).get("architecture") or "x64").lower() == "arm64":
+            raise ProviderError("azure: snapshots of arm64 boxes are not supported here", "unsupported")
+        region = str(vm.get("location") or disk.get("location") or "")
+        name = io.snap_name(io.labels_of(req), req.get("tail"))
+        out = self.on_box(rg, lambda s: s.run(PACK_WORK, float(self.config.get("pack_wait_s") or 3600)))
+        code, so, err = out
+        if code != 0:
+            raise ProviderError(
+                keys.scrub(f"azure {rg}: packing /work for the snapshot failed (exit {code}): {err.decode()[-300:]}"),
+                "other",
+            )
+        packed = b"packed" in so
+        lab = io.labels_of(req)
+        extra = {str(k): str(v) for k, v in (self.config.get("tags") or {}).items()}
+        tags = [
+            f"{tag_key(k)}={tag_value(v)}"
+            for k, v in {
+                **extra,
+                MARK_LABEL: "1",
+                KIND_TAG: "snapshot",
+                "install": lab.get("install", ""),
+                "folder": lab.get("folder", ""),
+                "tail": name.rsplit("-", 1)[-1],
+                f"{LABEL}-box": rg,
+            }.items()
+        ]
+        tags.append(f"{LABEL}-created={iso(datetime.now(timezone.utc))}")
+        try:
+            self.az("group", "create", "-n", name, "-l", region, "--tags", *tags, json_out=False)
+            try:
+                snap = self.az(
+                    "snapshot", "create", "-g", name, "-n", "disk", "-l", region, "--source", disk_id,
+                    "--incremental", "true", "--tags", *tags,
+                )  # fmt: skip
+                self.az(
+                    "image", "create", "-g", name, "-n", "image", "-l", region, "--source", str(snap["id"]),
+                    "--os-type", "Linux", "--hyper-v-generation", str(disk.get("hyperVGeneration") or "V2"),
+                    "--tags", *tags,
+                )  # fmt: skip
+            except BaseException as e:
+                R.cleanup_failed_create(lambda: self.op_drop_snapshot({"snapshot": name}), name, e, sleep=self.sleep)
+                raise
+        finally:
+            if packed:  # the tar is in the snapshot now: free the OS disk (best effort)
+                self.ssh(rg).run(f"sudo -n rm -f {WORK_TAR}", 120)
+        return {"snapshot": name, "ready": True}
+
+    def op_drop_snapshot(self, req: dict) -> dict:
+        name = str(req["snapshot"])
+        if self.snap_group(name) is not None:  # refuses a group that is not one of our snapshots
+            self.az("group", "delete", "-n", name, "--yes", "--no-wait", json_out=False)
+        return {}
+
+    def list_snapshots(self, want: dict) -> dict:
+        """Our snapshot groups, filtered on the install and folder labels asked for (8 characters ride in the
+        name). The image's state: Succeeded reads as active, none yet or Creating as saving."""
+        groups = [
+            g
+            for g in self.az("group", "list", "--tag", f"{KIND_TAG}=snapshot") or []
+            if ours(g) and is_snap(g) and (g.get("properties") or {}).get("provisioningState") != "Deleting"
+        ]
+        if not groups:
+            return {"snapshots": []}
+        rows = self.az("image", "list", "--query", "[].{rg:resourceGroup, state:provisioningState}") or []
+        state = {str(x.get("rg", "")).lower(): str(x.get("state") or "") for x in rows}
+        out = []
+        for g in groups:
+            labels, created = io.snap_labels(str(g["name"]))
+            if not labels or any(want.get(k) and io._id8(want[k]) != labels[k] for k in ("install", "folder")):
+                continue
+            st = state.get(str(g["name"]).lower(), "")
+            out.append(
+                {
+                    "name": g["name"],
+                    "created": (g.get("tags") or {}).get(f"{LABEL}-created") or created,
+                    "state": "active" if st == "Succeeded" else "saving" if st in ("", "Creating") else st.lower(),
+                    "labels": labels,
+                }
+            )
+        return {"snapshots": out}
 
 
 def _last_error(text: str) -> str:

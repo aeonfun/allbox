@@ -405,6 +405,15 @@
   "status": "done"
  },
  {
+  "id": "azure.snapshots",
+  "feature": "snapshot / create --from / snapshots / snapshot-rm on azure: incremental OS disk snapshot + managed image in a tagged allbox-snap-* group, /work (local NVMe) packed onto the OS disk and restored, only the new box's SSH key kept",
+  "providers": [
+   "azure"
+  ],
+  "source": "2026-12-15 nimrod box speed review",
+  "status": "done"
+ },
+ {
   "id": "azure.exec",
   "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
   "providers": [

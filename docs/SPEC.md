@@ -172,7 +172,7 @@ Built-in table (defaults; plan limits vary, lower them in config):
 | luxor | none, open (+package with allow lists) | x64 | 32 / 128 / 100 | 24 h | yes | memory pause, snapshots; no native TTL: the reaper ends boxes |
 | nirvana | open | x64 | 32 / 128 / 512 | none | yes (tags) | SSH, own IP; reaper ends boxes |
 | dedalus | open | x64 | 16 / 64 / 20 | none | no | persistent disk, sleep/wake |
-| azure | none, open | x64, arm64 | 64 / 512 / 1024 | none | yes (tags) | `az` login; reaper ends boxes |
+| azure | none, open | x64, arm64 | 64 / 512 / 1024 | none | yes (tags) | `az` login; reaper ends boxes; snapshots (managed OS disk, x64; `/work` kept) |
 | blacksmith | open | x64, arm64 | 2 / 7 / 74 (runner label) | 2 h | no | CI Testbox only (`general = false`) |
 | local | open (subprocess), none + open (docker) | host | host | none | yes | tests and offline use |
 
