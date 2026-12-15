@@ -644,10 +644,26 @@ def test_work_disk_local_mounts_nvme_at_work_and_keeps_managed_os(az):
     assert "NVMe Direct Disk" in ready and "mkfs.ext4" in ready and "mount -o noatime" in ready
     assert A.R.MKWORK not in ready
     assert az.cmds("vm", "auto-shutdown")  # a managed OS disk can still be deallocated at the TTL
-    # after a deallocate the NVMe is raw again: the start makes /work on it once more
-    az.vms[out["id"]]["power"] = "VM deallocated"
+    # a stop that keeps the VM allocated keeps the NVMe: the start mounts /work on it again
+    az.vms[out["id"]]["power"] = "VM stopped"
     assert p.start_if_stopped(out["id"]) is True
     assert "NVMe Direct Disk" in p.ssh_runner.calls[-1][-1]
+
+
+def test_work_disk_local_deallocated_box_is_gone(az):
+    # a deallocate wiped the local NVMe (/work): exec raises kind gone so the caller makes a fresh box,
+    # and the VM is not started again to hand back an empty /work
+    p = A.AzureProvider(config={"work_disk": "local"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    az.calls.clear()
+    with pytest.raises(ProviderError) as ei:
+        p.call("exec", {"id": out["id"], "cmd": "echo hi"})
+    assert ei.value.kind == "gone" and "wiped" in str(ei.value)
+    assert az.cmds("vm", "start") == []
+    with pytest.raises(ProviderError) as ei:
+        p.start_if_stopped(out["id"])
+    assert ei.value.kind == "gone"
 
 
 def test_work_disk_default_is_a_folder_and_conflicts_refused(az):

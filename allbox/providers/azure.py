@@ -38,7 +38,9 @@ Needs `az`, `ssh`, `ssh-keygen`.
   disk asked must fit it. Such a VM cannot be deallocated, so it gets no auto-shutdown: the reaper (or an
   Azure-side cleaner) is its only end. "managed" (default) = as before.
 - options.work_disk "local": /work is the size's local NVMe Direct disk (ext4, noatime; several are striped with
-  mdadm), formatted at create and again after a deallocate (its data does not survive one). The OS disk stays
+  mdadm), formatted at create. A deallocate (auto-shutdown at the TTL, or by hand) wipes it, so a box found
+  deallocated is not started again: exec/put/get raise kind "gone" and the caller makes a fresh box, instead of
+  running on in an empty /work. A plain reboot or a stop that keeps the VM allocated keeps it. The OS disk stays
   managed (options.storage). Only sizes with `local_gib` fit; not with os_disk ephemeral (that disk holds the OS).
   "" (default) = /work is a folder on the OS disk.
 """
@@ -128,7 +130,7 @@ OS_DISKS = ("managed", "ephemeral")
 WORK_DISKS = ("", "local")
 
 # Mounts the size's local NVMe Direct disk(s) at /work when /work is not a mount yet: formats a raw one (a new
-# box, or the same box after a deallocate wiped it), stripes several with mdadm, and hands /work to the user.
+# box; a deallocated one is never started again, start_if_stopped), stripes several with mdadm, and hands /work to the user.
 MOUNT_LOCAL_WORK = (
     "if ! mountpoint -q /work; then "
     'ds=; for b in /sys/block/nvme*; do case "$(cat "$b/device/model" 2>/dev/null)" in '
@@ -139,7 +141,7 @@ MOUNT_LOCAL_WORK = (
     'sudo -n mdadm --create "$d" --run --level=0 --raid-devices="$#" "$@" >/dev/null || exit 1; fi; '
     'sudo -n blkid "$d" >/dev/null 2>&1 || sudo -n mkfs.ext4 -q -F -E nodiscard -L allbox-work "$d" || exit 1; '
     'sudo -n mkdir -p /work && sudo -n mount -o noatime "$d" /work && sudo -n chown "$(id -u):$(id -g)" /work || exit 1; '
-    # a reboot mounts it again; nofail: after a deallocate the disk is raw and the boot goes on without it
+    # a reboot mounts it again; nofail: a boot on a raw disk goes on without it
     "grep -q allbox-work /etc/fstab || echo 'LABEL=allbox-work /work ext4 noatime,nofail,x-systemd.device-timeout=5 0 2' "
     "| sudo -n tee -a /etc/fstab >/dev/null; "
     "fi"
@@ -710,16 +712,20 @@ class AzureProvider(Provider):
 
     def start_if_stopped(self, rg: str) -> bool:
         """Start the VM when it is deallocated or stopped (auto-shutdown at the TTL, or by hand). True if
-        it was started; False when it is running (the failure was something else)."""
+        it was started; False when it is running (the failure was something else). A work_disk local box found
+        deallocated is gone (kind "gone"): the deallocate wiped its local NVMe, so /work (the workspace, built
+        trees) is lost and a start would only hand back an empty one."""
         st = self.power(rg).lower()
         if not any(w in st for w in ("deallocat", "stopp")):
             return False
+        if "deallocat" in st and self._info(rg).get("work_disk") == "local":
+            raise ProviderError(f"box {rg} was deallocated: its local /work disk was wiped, make a new box", "gone")
         try:
             self.az("vm", "start", "-g", rg, "-n", rg, json_out=False)
         except ProviderError as e:
             raise ProviderError(f"box {rg} is {st or 'stopped'} and could not be started: {e}", e.kind) from None
         deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
-        # a deallocate wiped the local NVMe: /work is made on it again (empty)
+        # a stop that kept the VM allocated kept the local NVMe: /work is mounted again
         R.wait_ssh(self.ssh(rg), deadline, self.work_cmd(rg), sleep=self.sleep)
         return True
 
