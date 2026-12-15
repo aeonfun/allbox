@@ -25,6 +25,12 @@ Needs `az`, `ssh`, `ssh-keygen`.
   extend sets it again or turns it off. exec/put/get start a box found deallocated or stopped.
 - A failed create deletes its group (tried again); if that fails, the error carries the group name.
 - Per box SSH key under STATE/providers/azure/keys/<group>/; the box's IP is cached beside it.
+- exec/put/get skip az while the box's live check is fresh (LIVE_CHECK_S, options.live_check_s; 0 = every op):
+  the group's tags and state are read (az group show, ~0.7 s) at create and then at most once per window, and
+  at once when ssh cannot reach the box (that check also refuses a group no longer ours, raises "gone" for a
+  deleted one, moves the SSH rule, starts a stopped VM). Only a box this install made has the record (box.json
+  with its ip and the time of the last check), the host key is pinned and the key is per box, so a cached op
+  can only reach the VM made here; the core refuses a box not in this install's ledger before any call.
 - list reports a deallocated or stopped VM as state "stopped" with "stopped" = min(expiry, now); expiry is
   the group's `allbox-expires` tag (set at create, moved by extend). list {"snapshots": true} = [] (none here).
 - Options beyond sizes/regions/image/storage: `prebuilt` (name -> image ref, used for a create's "prebuilt"
@@ -32,6 +38,19 @@ Needs `az`, `ssh`, `ssh-keygen`.
   matches), `cleaner` (an Azure-side cleaner's install record, "" = STATE/providers/azure/cleaner.json if
   there, "off" = none: its role is granted on each new group alone), `config_dir` (AZURE_CONFIG_DIR for az),
   `put_never` (folders no put sends, at any depth).
+- options.os_disk "ephemeral": the OS disk (so /work too) lives on the size's local NVMe (--ephemeral-os-disk,
+  placement NvmeDisk): writes and fsync about 30x faster than a StandardSSD managed disk. Only sizes with a
+  local disk fit (entries with `local_gib`; built-in table LOCAL_SIZES, the D/E/F ads_v7 families), and the
+  disk asked must fit it. Such a VM cannot be deallocated, so it gets no auto-shutdown: the reaper (or an
+  Azure-side cleaner) is its only end. "managed" (default) = as before.
+- options.work_disk "local": /work is the size's local NVMe Direct disk (ext4, noatime; several are striped with
+  mdadm), formatted at create. A deallocate (auto-shutdown at the TTL, or by hand) wipes it, so a box found
+  deallocated is not started again: exec/put/get raise kind "gone" and the caller makes a fresh box, instead of
+  running on in an empty /work. A VM Azure moved to another host (service healing, redeploy) is gone too: every
+  exec/put/get first checks, in the same ssh call, that /work is still a mount (WORK_GUARD, about 1 ms on the box).
+  A plain reboot or a stop that keeps the VM allocated keeps it. The OS disk stays
+  managed (options.storage). Only sizes with `local_gib` fit; not with os_disk ephemeral (that disk holds the OS).
+  "" (default) = /work is a folder on the OS disk.
 """
 
 from __future__ import annotations
@@ -61,6 +80,8 @@ IMAGES = {
 MIN_DISK = 32  # the Ubuntu image's own disk is 30 GiB
 DAY_S = 24 * 3600
 EXPIRES_TAG = f"{LABEL}-expires"
+# exec/put/get trust the box's own record (ip, last live check) this long before reading the group again
+LIVE_CHECK_S = 300
 
 # Pay-as-you-go Linux list prices in eastus (USD per hour, retail prices API, 2026-12), a starting table:
 # options.sizes replaces it. Older families (F_v2, D_v5) are not offered to every subscription; arm64 sizes
@@ -96,6 +117,52 @@ SIZES = [
     {"name": "Standard_D64ps_v6", "cpu": 64, "mem_gib": 256, "arch": "arm64", "usd_h": 2.246},
     {"name": "Standard_E64ps_v6", "cpu": 64, "mem_gib": 512, "arch": "arm64", "usd_h": 2.95},
 ]
+
+# Sizes with a local NVMe disk (local_gib, from az vm list-skus NvmeDiskSizeInMiB, eastus 2026-12-15), for
+# options.os_disk = "ephemeral"; eastus pay-as-you-go Linux list prices (retail prices API, 2026-12-15).
+LOCAL_SIZES = [
+    {"name": "Standard_F1ads_v7", "cpu": 1, "mem_gib": 4, "arch": "x64", "usd_h": 0.0858, "local_gib": 110},
+    {"name": "Standard_D2ads_v7", "cpu": 2, "mem_gib": 8, "arch": "x64", "usd_h": 0.114, "local_gib": 110},
+    {"name": "Standard_E2ads_v7", "cpu": 2, "mem_gib": 16, "arch": "x64", "usd_h": 0.145, "local_gib": 110},
+    {"name": "Standard_D4ads_v7", "cpu": 4, "mem_gib": 16, "arch": "x64", "usd_h": 0.228, "local_gib": 220},
+    {"name": "Standard_E4ads_v7", "cpu": 4, "mem_gib": 32, "arch": "x64", "usd_h": 0.29, "local_gib": 220},
+    {"name": "Standard_D8ads_v7", "cpu": 8, "mem_gib": 32, "arch": "x64", "usd_h": 0.456, "local_gib": 440},
+    {"name": "Standard_E8ads_v7", "cpu": 8, "mem_gib": 64, "arch": "x64", "usd_h": 0.581, "local_gib": 440},
+    {"name": "Standard_D16ads_v7", "cpu": 16, "mem_gib": 64, "arch": "x64", "usd_h": 0.912, "local_gib": 880},
+    {"name": "Standard_E16ads_v7", "cpu": 16, "mem_gib": 128, "arch": "x64", "usd_h": 1.162, "local_gib": 880},
+    {"name": "Standard_D32ads_v7", "cpu": 32, "mem_gib": 128, "arch": "x64", "usd_h": 1.824, "local_gib": 1760},
+    {"name": "Standard_E32ads_v7", "cpu": 32, "mem_gib": 256, "arch": "x64", "usd_h": 2.323, "local_gib": 1760},
+    {"name": "Standard_D48ads_v7", "cpu": 48, "mem_gib": 192, "arch": "x64", "usd_h": 2.736, "local_gib": 2640},
+    {"name": "Standard_D64ads_v7", "cpu": 64, "mem_gib": 256, "arch": "x64", "usd_h": 3.648, "local_gib": 3520},
+    {"name": "Standard_E64ads_v7", "cpu": 64, "mem_gib": 512, "arch": "x64", "usd_h": 4.646, "local_gib": 3520},
+]
+OS_DISKS = ("managed", "ephemeral")
+WORK_DISKS = ("", "local")
+
+# Mounts the size's local NVMe Direct disk(s) at /work when /work is not a mount yet: formats a raw one (a new
+# box; a deallocated one is never started again, start_if_stopped), stripes several with mdadm, and hands /work to the user.
+MOUNT_LOCAL_WORK = (
+    "if ! mountpoint -q /work; then "
+    'ds=; for b in /sys/block/nvme*; do case "$(cat "$b/device/model" 2>/dev/null)" in '
+    "*'NVMe Direct Disk'*) ds=\"$ds /dev/${b##*/}\";; esac; done; "
+    '[ -n "$ds" ] || { echo "no local NVMe disk on this size" >&2; exit 1; }; '
+    "set -- $ds; d=$1; "
+    'if [ "$#" -gt 1 ]; then d=/dev/md/allbox-work; [ -e "$d" ] || sudo -n mdadm --assemble "$d" "$@" >/dev/null 2>&1 || '
+    'sudo -n mdadm --create "$d" --run --level=0 --raid-devices="$#" "$@" >/dev/null || exit 1; fi; '
+    'sudo -n blkid "$d" >/dev/null 2>&1 || sudo -n mkfs.ext4 -q -F -E nodiscard -L allbox-work "$d" || exit 1; '
+    'sudo -n mkdir -p /work && sudo -n mount -o noatime "$d" /work && sudo -n chown "$(id -u):$(id -g)" /work || exit 1; '
+    # a reboot mounts it again; nofail: a boot on a raw disk goes on without it
+    "grep -q allbox-work /etc/fstab || echo 'LABEL=allbox-work /work ext4 noatime,nofail,x-systemd.device-timeout=5 0 2' "
+    "| sudo -n tee -a /etc/fstab >/dev/null; "
+    "fi"
+)
+# Before every exec/put/get on a work_disk local box, in the same ssh call: /work must still be the NVMe
+# mount. A VM Azure moved to another host (service healing, redeploy) boots with a blank NVMe that the fstab
+# line (nofail) skips, so /work is a bare folder on the OS disk; ops would run there with no error. Kind "gone",
+# like a deallocated one (start_if_stopped).
+WORK_GUARD = R.guard_cmd(
+    "mountpoint -q /work", "/work is no longer its local NVMe disk (VM moved or redeployed, disk wiped), make a new box"
+)
 
 # A region that refuses for one of these is skipped, not the whole create.
 REGION_REFUSED = re.compile(
@@ -352,7 +419,9 @@ class AzureProvider(Provider):
         )
         self._save(rg, ssh_ip=ip)
 
-    def ssh(self, rg: str) -> R.Ssh:
+    def ssh(self, rg: str, guard: bool = False) -> R.Ssh:
+        """The box's ssh. guard (the ops' ssh): on a work_disk local box every command first checks /work is
+        still the NVMe mount (WORK_GUARD)."""
         info = self._info(rg)
         ip = info.get("ip")
         if not ip:
@@ -361,23 +430,61 @@ class AzureProvider(Provider):
                 raise ProviderError(f"box {rg} has no public IP", "outage")
             self._save(rg, ip=ip)
         d = self._box_dir(rg)
-        return R.Ssh(USER, ip, R.box_key(self.name, rg), d / "known_hosts", runner=self.ssh_runner)
+        g = WORK_GUARD if guard and info.get("work_disk") == "local" else ""
+        return R.Ssh(USER, ip, R.box_key(self.name, rg), d / "known_hosts", runner=self.ssh_runner, guard=g)
 
-    def ready(self, rg: str) -> R.Ssh:
-        """The box's ssh, with the SSH rule moved first when this machine's IP changed."""
+    def checked(self, rg: str) -> bool:
+        """True while the box's last live check (create, or a ready() that read the group) is fresh: within
+        LIVE_CHECK_S (options.live_check_s; 0 = never), on a box this install made (its record has the ip), with
+        no newer IP of this machine known in this process. Then an op goes straight to ssh, no az call."""
+        info = self._info(rg)
+        window = float(self.config.get("live_check_s", LIVE_CHECK_S) or 0)
+        at = info.get("live_at")
+        if window <= 0 or not info.get("ip") or not isinstance(at, (int, float)):
+            return False
+        if self._ip is not None and info.get("ssh_ip") != self._ip:
+            return False
+        return 0 <= time.time() - at < window
+
+    def ready(self, rg: str, fast: bool = False) -> R.Ssh:
+        """The box's guarded ssh, with the SSH rule moved first when this machine's IP changed. fast: no az call
+        while checked(rg) (on_box checks for real when ssh then fails)."""
+        if fast and self.checked(rg):
+            return self.ssh(rg, guard=True)
         self.live(rg)
         ip = self.my_ip()
         if self._info(rg).get("ssh_ip") != ip:
             self.ssh_rule(rg, ip)
-        return self.ssh(rg)
+        self._save(rg, live_at=time.time())
+        return self.ssh(rg, guard=True)
 
     # ------------------------------------------------------------ create
 
-    def pick_size(self, cpu: float, mem: float, arch: str) -> dict:
-        sizes = self.config.get("sizes") or SIZES
+    def os_disk(self) -> str:
+        """options.os_disk: "managed" (default, a managed disk of options.storage) or "ephemeral" (local NVMe)."""
+        v = str(self.config.get("os_disk") or "managed").strip().lower()
+        if v not in OS_DISKS:
+            raise ProviderError(f"azure options.os_disk: {v!r} is not one of {', '.join(OS_DISKS)}", "bad_request")
+        return v
+
+    def work_disk(self) -> str:
+        """options.work_disk: "" (default, /work on the OS disk) or "local" (/work on the local NVMe)."""
+        v = str(self.config.get("work_disk") or "").strip().lower()
+        if v not in WORK_DISKS:
+            raise ProviderError(f'azure options.work_disk: {v!r} is not "" or local', "bad_request")
+        if v and self.os_disk() == "ephemeral":
+            raise ProviderError("azure: work_disk local and os_disk ephemeral both want the local NVMe", "bad_request")
+        return v
+
+    def pick_size(self, cpu: float, mem: float, arch: str, disk: float = 0) -> dict:
+        local = self.work_disk() == "local" or self.os_disk() == "ephemeral"  # work_disk() refuses both at once
+        sizes = self.config.get("sizes") or (LOCAL_SIZES if local else SIZES)
         fits = [s for s in sizes if s.get("arch", "x64") == arch and s["cpu"] >= cpu and s["mem_gib"] >= mem]
+        if local:  # the OS disk or /work lives on the size's local NVMe: only sizes with one big enough
+            fits = [s for s in fits if float(s.get("local_gib") or 0) >= max(disk, MIN_DISK)]
         if not fits:
-            raise ProviderError(f"no Azure size in the table fits {cpu:g} vCPU / {mem:g} GiB ({arch})", "size")
+            what = f" with a local disk of {max(disk, MIN_DISK):g} GiB+ (os_disk / work_disk)" if local else ""
+            raise ProviderError(f"no Azure size in the table fits {cpu:g} vCPU / {mem:g} GiB ({arch}){what}", "size")
         p = self.CAPS.price
         return min(
             fits,
@@ -392,8 +499,8 @@ class AzureProvider(Provider):
             raise ProviderError(f"azure has no {arch} boxes", "unsupported")
         if req.get("from"):
             raise ProviderError("azure: snapshots are not supported here", "unsupported")
-        size = self.pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1), arch)
         disk = max(MIN_DISK, int(-(-float(req.get("disk_gib") or 0) // 1)))
+        size = self.pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1), arch, disk)
         life_s = int(req["life_s"] if req.get("life_s") is not None else 3600)  # 0 = kept: no auto-shutdown
         ip = self.my_ip()
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
@@ -487,8 +594,7 @@ class AzureProvider(Provider):
                 str(key) + ".pub",
                 "--os-disk-size-gb",
                 str(disk),
-                "--storage-sku",
-                str(self.config.get("storage") or "StandardSSD_LRS"),
+                *self.disk_args(),
                 "--public-ip-sku",
                 "Standard",
                 "--nsg",
@@ -500,6 +606,7 @@ class AzureProvider(Provider):
                 "vm", "show", "-d", "-g", rg, "-n", rg, "--query", "publicIps", json_out=False
             )
             self._save(rg, ip=ip_box, region=region, size=size["name"])
+            self._save(rg, os_disk=self.os_disk(), work_disk=self.work_disk())
             self.set_shutdown(rg, life_s, create=True)
             ready = (
                 # the box's own name in /etc/hosts, so sudo never waits on a DNS lookup a none box cannot make
@@ -507,10 +614,11 @@ class AzureProvider(Provider):
                 '{ h=$(hostname); [ -z "$h" ] || awk -v h="$h" \'{ for (i = 2; i <= NF; i++) if ($i == h) f = 1 } '
                 'END { exit !f }\' /etc/hosts || echo "127.0.1.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; }; '
                 "cloud-init status --wait >/dev/null 2>&1; "
-                "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + R.MKWORK
+                "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + self.work_cmd()
             )
             deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
             R.wait_ssh(self.ssh(rg), deadline, ready, sleep=self.sleep)
+            self._save(rg, live_at=time.time())  # the group was made here: ops skip az until LIVE_CHECK_S
         except BaseException as e:
             if isinstance(e, AzError) and DEPLOY_FAILED.search(str(e)):
                 e = self.with_deploy_details(rg, e)  # read before the group (and its deployments) is deleted
@@ -518,6 +626,26 @@ class AzureProvider(Provider):
             R.cleanup_failed_create(lambda: self.op_destroy({"id": rg}), rg, e, sleep=self.sleep)
             raise e from None
         return rg
+
+    def work_cmd(self, rg: str = "") -> str:
+        """Shell that makes /work: on the local NVMe (work_disk local: the box's own record when rg is given),
+        else a folder (R.MKWORK)."""
+        local = (self._info(rg).get("work_disk") if rg else self.work_disk()) == "local"
+        return MOUNT_LOCAL_WORK if local else R.MKWORK
+
+    def disk_args(self) -> list[str]:
+        """az vm create's OS disk flags: a managed disk of options.storage, or (os_disk ephemeral) the disk on the
+        size's local NVMe, which needs ReadOnly caching."""
+        if self.os_disk() == "ephemeral":
+            return [
+                "--ephemeral-os-disk",
+                "true",
+                "--ephemeral-os-disk-placement",
+                "NvmeDisk",
+                "--os-disk-caching",
+                "ReadOnly",
+            ]
+        return ["--storage-sku", str(self.config.get("storage") or "StandardSSD_LRS")]
 
     def deploy_details(self, rg: str) -> str | None:
         """The failed operations of the group's failed deployments ('QuotaExceeded: ...'), None when none can
@@ -607,7 +735,10 @@ class AzureProvider(Provider):
     def set_shutdown(self, rg: str, life_s: int, create: bool = False) -> None:
         """Auto-shutdown (deallocate) at now + life_s when that is within a day (Azure's schedule is a daily
         UTC clock time, rounded up to the minute). A longer or no TTL: no schedule (turned off on extend),
-        since a daily one would deallocate a long run every day."""
+        since a daily one would deallocate a long run every day. An ephemeral OS disk VM cannot be deallocated:
+        no schedule (the reaper or an Azure-side cleaner ends it)."""
+        if self._info(rg).get("os_disk") == "ephemeral":
+            return
         if 0 < life_s <= DAY_S - 300:
             at = datetime.now(timezone.utc) + timedelta(seconds=max(300, life_s) + 60)
             self.az("vm", "auto-shutdown", "-g", rg, "-n", rg, "--time", at.strftime("%H%M"), json_out=False)
@@ -619,26 +750,42 @@ class AzureProvider(Provider):
 
     def start_if_stopped(self, rg: str) -> bool:
         """Start the VM when it is deallocated or stopped (auto-shutdown at the TTL, or by hand). True if
-        it was started; False when it is running (the failure was something else)."""
+        it was started; False when it is running (the failure was something else). A work_disk local box found
+        deallocated is gone (kind "gone"): the deallocate wiped its local NVMe, so /work (the workspace, built
+        trees) is lost and a start would only hand back an empty one."""
         st = self.power(rg).lower()
         if not any(w in st for w in ("deallocat", "stopp")):
             return False
+        if "deallocat" in st and self._info(rg).get("work_disk") == "local":
+            raise ProviderError(f"box {rg} was deallocated: its local /work disk was wiped, make a new box", "gone")
         try:
             self.az("vm", "start", "-g", rg, "-n", rg, json_out=False)
         except ProviderError as e:
             raise ProviderError(f"box {rg} is {st or 'stopped'} and could not be started: {e}", e.kind) from None
         deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
-        R.wait_ssh(self.ssh(rg), deadline, "true", sleep=self.sleep)
+        # a stop that kept the VM allocated kept the local NVMe: /work is mounted again
+        R.wait_ssh(self.ssh(rg), deadline, self.work_cmd(rg), sleep=self.sleep)
         return True
 
     def on_box(self, rg: str, fn):
-        """fn(ssh); when ssh could not reach the box and the VM is found deallocated, start it, then once more."""
+        """fn(ssh); when ssh could not reach the box and the VM is found deallocated, start it, then once more.
+        A box checked lately (checked) is reached with no az call; when that ssh fails, the full check runs
+        before anything else: a group gone or no longer ours raises as with no cache, and fn runs once more
+        only when the VM was started or the SSH rule had to move (ssh could not have connected)."""
+        fast = self.checked(rg)
+        rule = self._info(rg).get("ssh_ip")
         try:
-            return fn(self.ready(rg))
+            return fn(self.ready(rg, fast=True))
         except ProviderError as e:
-            if e.kind not in ("outage", "transfer") or not self.start_if_stopped(rg):
+            if e.kind not in ("outage", "transfer"):
                 raise
-        return fn(self.ssh(rg))
+            err = e
+        if fast:
+            self._save(rg, live_at=None)
+            self.ready(rg)  # live check (gone, refused), SSH rule moved to this machine's IP
+        if not self.start_if_stopped(rg) and not (fast and self._info(rg).get("ssh_ip") != rule):
+            raise err
+        return fn(self.ssh(rg, guard=True))
 
     # ------------------------------------------------------------ ops
 

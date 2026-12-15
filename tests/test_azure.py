@@ -345,6 +345,110 @@ def test_exec_starts_a_deallocated_box(prov, az):
     assert prov.ssh_runner.stdins[-1] == b"export TOKEN=s3cret\n"
 
 
+def _unreachable(log):
+    """An ssh runner that cannot connect (as a deallocated VM, a lost route or a moved IP), counting calls."""
+
+    def run(argv, timeout, on_output=None, stdin=None, stdout_file=None):
+        log.append(argv[-1])
+        return 255, b"", b"ssh: connect to host 203.0.113.5 port 22: Connection timed out"
+
+    return run
+
+
+def test_ops_skip_az_while_the_live_check_is_fresh(prov, az, tmp_path):
+    # nimrod runs thousands of execs per box: each one reading the group (az group show, ~0.7 s) was most of
+    # an exec's time. The create's check counts; then az runs again only after LIVE_CHECK_S
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    rg = out["id"]
+    az.calls.clear()
+    (tmp_path / "in").write_text("x")
+    for _ in range(3):
+        assert prov.call("exec", {"id": rg, "cmd": "true"})["exit"] == 0
+    prov.call("put", {"id": rg, "local": str(tmp_path / "in"), "remote": "/work/in"})
+    with pytest.raises(ProviderError):  # the fake ssh writes no archive; the az calls are what counts
+        prov.call("get", {"id": rg, "remote": "/work/in", "local": str(tmp_path / "back")})
+    assert az.calls == []
+    # a new process (no IP known yet) trusts the record too, with no IP lookup
+    fresh = A.AzureProvider(config={})
+    fresh.call("exec", {"id": rg, "cmd": "true"})
+    assert az.calls == [] and fresh._ip is None
+    # the window over: one live check, saved, then fast again
+    prov._save(rg, live_at=prov._info(rg)["live_at"] - A.LIVE_CHECK_S - 1)
+    prov.call("exec", {"id": rg, "cmd": "true"})
+    prov.call("exec", {"id": rg, "cmd": "true"})
+    assert [c[:2] for c in az.calls] == [["group", "show"]]
+    # live_check_s 0: every op reads the group, as before
+    every = A.AzureProvider(config={"live_check_s": 0})
+    az.calls.clear()
+    every.call("exec", {"id": rg, "cmd": "true"})
+    every.call("exec", {"id": rg, "cmd": "true"})
+    assert [c[:2] for c in az.calls] == [["group", "show"]] * 2
+
+
+def test_cached_op_that_cannot_connect_checks_the_group_first(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    rg = out["id"]
+    seen = []
+    prov.ssh_runner = _unreachable(seen)
+    # a group retagged as not ours: refused, never retried
+    az.groups[rg]["tags"] = {"owner": "someone"}
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert "refused" in str(ei.value) and len(seen) == 1 and az.cmds("vm", "start") == []
+    # the refusal dropped the cached check: the next op reads the group before any ssh
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert "refused" in str(ei.value) and len(seen) == 1
+    # a group deleted (or being deleted): gone
+    az.groups[rg]["tags"] = dict(LABELS)
+    prov._save(rg, live_at=A.time.time())
+    az.groups[rg]["properties"]["provisioningState"] = "Deleting"
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert ei.value.kind == "gone" and len(seen) == 2
+    # ours and running, ssh still down: the ssh error, and the command is not sent twice
+    az.groups[rg]["properties"]["provisioningState"] = "Succeeded"
+    prov._save(rg, live_at=A.time.time())
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert ei.value.kind == "outage" and len(seen) == 3 and az.cmds("group", "show")
+
+
+def test_cached_op_moves_the_ssh_rule_when_it_cannot_connect(az, monkeypatch):
+    # this machine's IP moved since the last check: the NSG drops ssh. The fallback check moves the rule and
+    # runs the op once more (the first ssh never connected)
+    p = A.AzureProvider(config={})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    rg = out["id"]
+    q = A.AzureProvider(config={})  # a later process: its IP is not known until the fallback looks it up
+    seen = []
+    ok = q.ssh_runner
+
+    def moved(argv, timeout, on_output=None, stdin=None, stdout_file=None):
+        rules = az.rules[rg + "NSG"]
+        if any(_opt(r["args"], "--source-address-prefixes") == "192.0.2.44/32" for r in rules):
+            return ok(argv, timeout, on_output, stdin, stdout_file)
+        seen.append(argv[-1])
+        return 255, b"", b"ssh: connect to host 203.0.113.5 port 22: Connection timed out"
+
+    q.ssh_runner = moved
+    monkeypatch.setattr(A.R, "my_ip", lambda urls=None: "192.0.2.44")
+    assert q.call("exec", {"id": rg, "cmd": "echo hi"})["stdout"] == "hi\n"
+    assert len(seen) == 1 and q._info(rg)["ssh_ip"] == "192.0.2.44"
+
+
+def test_cached_work_disk_local_box_found_deallocated_is_gone(az):
+    p = A.AzureProvider(config={"work_disk": "local"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    assert p.checked(out["id"])
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    az.calls.clear()
+    with pytest.raises(ProviderError) as ei:
+        p.call("exec", {"id": out["id"], "cmd": "echo hi"})
+    assert ei.value.kind == "gone" and "wiped" in str(ei.value) and az.cmds("vm", "start") == []
+    assert az.cmds("group", "show")  # the live check ran before the power check
+
+
 def test_failed_create_cleanup_failing_raises_with_group(prov, az):
     az.fail_ssh_ready = True
     az.fail_delete = 99
@@ -592,3 +696,125 @@ def test_every_region_refused_says_no_box_left(az):
     with pytest.raises(ProviderError) as ei:
         p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
     assert ei.value.no_box and not ei.value.box_id  # so a routed create may try the next provider
+
+
+def test_default_os_disk_is_managed_storage_sku(prov, az):
+    out = prov.call("create", {"cpu": 4, "mem_gib": 16, "labels": LABELS})
+    vm = az.vms[out["id"]]["args"]
+    assert _opt(vm, "--storage-sku") == "StandardSSD_LRS" and "--ephemeral-os-disk" not in vm
+    assert _opt(vm, "--size") == "Standard_D4as_v7"
+
+
+def test_ephemeral_os_disk_on_local_nvme_no_auto_shutdown(az):
+    p = A.AzureProvider(config={"os_disk": "ephemeral"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 16, "disk_gib": 100, "life_s": 1800, "labels": LABELS})
+    vm = az.vms[out["id"]]["args"]
+    assert _opt(vm, "--size") == "Standard_D4ads_v7" and out["rate_usd_h"] == 0.228
+    assert _opt(vm, "--ephemeral-os-disk") == "true" and _opt(vm, "--ephemeral-os-disk-placement") == "NvmeDisk"
+    assert _opt(vm, "--os-disk-caching") == "ReadOnly" and "--storage-sku" not in vm
+    assert _opt(vm, "--os-disk-size-gb") == "100"
+    # cannot be deallocated: no schedule at create or extend (the reaper ends it)
+    assert az.cmds("vm", "auto-shutdown") == []
+    p.call("extend", {"id": out["id"], "life_s": 3600})
+    assert az.cmds("vm", "auto-shutdown") == []
+
+
+def test_ephemeral_needs_a_local_disk_big_enough(az):
+    p = A.AzureProvider(config={"os_disk": "ephemeral"})
+    assert p.pick_size(4, 16, "x64", 300)["name"] == "Standard_D8ads_v7"  # D4ads has 220 GiB of NVMe
+    own = A.AzureProvider(config={"os_disk": "ephemeral", "sizes": A.SIZES})  # no local_gib: none fit
+    with pytest.raises(ProviderError) as ei:
+        own.pick_size(4, 16, "x64")
+    assert ei.value.kind == "size" and "local disk" in str(ei.value)
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 4, "mem_gib": 16, "disk_gib": 5000, "labels": LABELS})
+    assert ei.value.kind == "size" and az.calls == []
+
+
+def test_bad_os_disk_refused_before_any_call(az):
+    p = A.AzureProvider(config={"os_disk": "ramdisk"})
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.kind == "bad_request" and az.calls == []
+
+
+def test_work_disk_local_mounts_nvme_at_work_and_keeps_managed_os(az):
+    p = A.AzureProvider(config={"work_disk": "local", "storage": "Premium_LRS"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    vm = az.vms[out["id"]]["args"]
+    assert _opt(vm, "--size") == "Standard_D4ads_v7" and _opt(vm, "--storage-sku") == "Premium_LRS"
+    assert "--ephemeral-os-disk" not in vm
+    ready = p.ssh_runner.calls[-1][-1]
+    assert "NVMe Direct Disk" in ready and "mkfs.ext4" in ready and "mount -o noatime" in ready
+    assert A.R.MKWORK not in ready
+    assert az.cmds("vm", "auto-shutdown")  # a managed OS disk can still be deallocated at the TTL
+    # a stop that keeps the VM allocated keeps the NVMe: the start mounts /work on it again
+    az.vms[out["id"]]["power"] = "VM stopped"
+    assert p.start_if_stopped(out["id"]) is True
+    assert "NVMe Direct Disk" in p.ssh_runner.calls[-1][-1]
+
+
+def test_work_disk_local_deallocated_box_is_gone(az):
+    # a deallocate wiped the local NVMe (/work): exec raises kind gone so the caller makes a fresh box,
+    # and the VM is not started again to hand back an empty /work
+    p = A.AzureProvider(config={"work_disk": "local"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    az.calls.clear()
+    with pytest.raises(ProviderError) as ei:
+        p.call("exec", {"id": out["id"], "cmd": "echo hi"})
+    assert ei.value.kind == "gone" and "wiped" in str(ei.value)
+    assert az.cmds("vm", "start") == []
+    with pytest.raises(ProviderError) as ei:
+        p.start_if_stopped(out["id"])
+    assert ei.value.kind == "gone"
+
+
+def test_work_disk_local_ops_check_work_is_still_the_nvme_mount(az, tmp_path):
+    # a VM moved to another host (service healing) boots with a blank NVMe: /work is a bare OS disk folder,
+    # so every op checks the mount in the same ssh call and a lost one is kind gone, never a run on the OS disk
+    p = A.AzureProvider(config={"work_disk": "local"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    assert A.WORK_GUARD not in p.ssh_runner.calls[-1][-1]  # the create's mount step is not guarded
+    (tmp_path / "in").write_text("x")
+    p.call("exec", {"id": out["id"], "cmd": "echo hi", "timeout_s": 30})
+    p.call("put", {"id": out["id"], "local": str(tmp_path / "in"), "remote": "/work/in"})
+    remotes = [c[-1] for c in p.ssh_runner.calls[-2:]]
+    assert remotes[0][len(A.WORK_GUARD) :].startswith("timeout -k 10 30 bash -lc ")
+    log, seen = p.ssh_runner, []
+    lost = (A.R.GUARD_EXIT, b"", f"{A.R.GUARD_MARK} /work is no longer its local NVMe disk\n".encode())
+    p.ssh_runner = lambda argv, timeout, on_output=None, stdin=None, stdout_file=None: seen.append(argv[-1]) or lost
+    for op, req in (
+        ("exec", {"cmd": "echo hi"}),
+        ("put", {"local": str(tmp_path / "in"), "remote": "/work/in"}),
+        ("get", {"remote": "/work/in", "local": str(tmp_path / "back2")}),
+    ):
+        with pytest.raises(ProviderError) as ei:
+            p.call(op, {"id": out["id"], **req})
+        assert ei.value.kind == "gone" and "no longer its local NVMe" in str(ei.value)
+    assert len(seen) == 3 and az.cmds("vm", "start") == []
+    assert all(r.startswith(A.WORK_GUARD) and "mountpoint -q /work" in r for r in remotes + seen)
+    # the command's own exit 197 (no guard line on stderr) is just its exit code
+    p.ssh_runner = lambda argv, timeout, on_output=None, stdin=None, stdout_file=None: (197, b"", b"boom\n")
+    assert p.call("exec", {"id": out["id"], "cmd": "exit 197"})["exit"] == 197
+    # a box with /work on the OS disk is not guarded
+    p.ssh_runner = log
+    q = A.AzureProvider(config={})
+    b = q.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    q.call("exec", {"id": b["id"], "cmd": "echo hi"})
+    assert "mountpoint" not in q.ssh_runner.calls[-1][-1]
+
+
+def test_work_disk_default_is_a_folder_and_conflicts_refused(az):
+    p = A.AzureProvider(config={})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert A.R.MKWORK in p.ssh_runner.calls[-1][-1]
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    p.start_if_stopped(out["id"])
+    assert "NVMe Direct Disk" not in p.ssh_runner.calls[-1][-1]
+    az.calls.clear()
+    for cfg in ({"work_disk": "local", "os_disk": "ephemeral"}, {"work_disk": "tmpfs"}):
+        with pytest.raises(ProviderError) as ei:
+            A.AzureProvider(config=cfg).call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+        assert ei.value.kind == "bad_request"
+    assert az.calls == []
