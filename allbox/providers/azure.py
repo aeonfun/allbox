@@ -43,13 +43,17 @@ Needs `az`, `ssh`, `ssh-keygen`.
   "" (default) = /work is a folder on the OS disk.
 - snapshot (managed OS disk boxes only; an ephemeral OS disk cannot be captured, refused kind unsupported; x64
   only): when /work is a mount (work_disk local) it is first tarred onto the OS disk (WORK_TAR, zstd), then
-  synced; an incremental snapshot of the OS disk (crash consistent, the box keeps running) becomes a managed
-  image. Both live in their own group named by _boxio.snap_name (`allbox-snap-<install8>-<folder8>-<time>-<tail>`,
-  the snapshot id), tagged `allbox=1` and `allbox-kind=snapshot`: list skips it as a box, list {"snapshots": true}
-  reads it back, drop_snapshot deletes the group (guarded like boxes). The save is done in the call (ready at once).
-- create with "from": the snapshot's image, in its region only, disk at least the snapshot's. cloud-init sees a
-  new instance and provisions again (new host keys, the new box's own SSH key); the ready step then makes the
-  new key the only one in authorized_keys and unpacks WORK_TAR back into /work.
+  synced; an incremental snapshot of the OS disk (crash consistent, the box keeps running) becomes a gallery
+  image version (a plain managed image cannot say its OS boots from NVMe, which the v7 sizes need: feature
+  DiskControllerTypes; Trusted Launch kept). All of it lives in its own group named by _boxio.snap_name
+  (`allbox-snap-<install8>-<folder8>-<time>-<tail>`, the snapshot id), tagged `allbox=1` and `allbox-kind=snapshot`
+  (plus `allbox-state=ready` once the image is made): list skips it as a box, list {"snapshots": true} reads it
+  back, drop_snapshot deletes the group (guarded like boxes). start answers right after the disk snapshot (the
+  box may go then) with ready false; the wait form waits for the image (options.snapshot_wait_s, 3600).
+  options.snapshot_storage (Premium_LRS) and snapshot_replication (Shallow) shape the image version.
+- create with "from": the image, in its region only, disk at least the snapshot's. cloud-init sees a new
+  instance and provisions again (new host keys, the new box's own SSH key); the ready step then makes the new
+  key the only one in authorized_keys and unpacks WORK_TAR back into /work.
 """
 
 from __future__ import annotations
@@ -82,6 +86,11 @@ MIN_DISK = 32  # the Ubuntu image's own disk is 30 GiB
 DAY_S = 24 * 3600
 EXPIRES_TAG = f"{LABEL}-expires"
 KIND_TAG = f"{LABEL}-kind"  # "snapshot" on a snapshot group: never a box
+STATE_TAG = f"{LABEL}-state"  # "ready" on a snapshot group once its image version is made
+SECURITY_TAG = f"{LABEL}-security"  # the snapshotted VM's security type (TrustedLaunch, or "")
+# A snapshot group's gallery, image definition and version (one of each; the group is the snapshot's id).
+GALLERY_VERSION = ("sig", "image-version")
+GALLERY_IDS = ("-r", "allbox_snap", "-i", "image", "-e", "1.0.0")
 WORK_TAR = "/var/lib/allbox/work.tar"  # /work packed onto the OS disk for a snapshot (work_disk local)
 
 # Pay-as-you-go Linux list prices in eastus (USD per hour, retail prices API, 2026-12), a starting table:
@@ -528,7 +537,7 @@ class AzureProvider(Provider):
         refused = []
         for region in regions:
             try:
-                rg = self._create_in(region, size, disk, image, ip, life_s, mode, labels, from_snap=bool(src))
+                rg = self._create_in(region, size, disk, image, ip, life_s, mode, labels, src=src)
             except AzError as e:
                 if region_refused(e):
                     refused.append(f"{region}: {str(e)[:900]}")
@@ -547,7 +556,7 @@ class AzureProvider(Provider):
         # every refused region's group was deleted (else cleanup raised with its id): no box is left
         raise ProviderError(f"no region could make a {size['name']}: " + "; ".join(refused)[-1500:], kind, no_box=True)
 
-    def _create_in(self, region, size, disk, image, ip, life_s, mode, labels, from_snap=False) -> str:
+    def _create_in(self, region, size, disk, image, ip, life_s, mode, labels, src=None) -> str:
         rg = PREFIX + secrets.token_hex(5)
         created = datetime.now(timezone.utc)
         extra = {str(k): str(v) for k, v in (self.config.get("tags") or {}).items()}
@@ -615,6 +624,8 @@ class AzureProvider(Provider):
                 "--os-disk-size-gb",
                 str(disk),
                 *self.disk_args(),
+                # a Trusted Launch box's snapshot starts Trusted Launch boxes (as the box it came from)
+                *(["--security-type", "TrustedLaunch"] if src and src.get("security") == "TrustedLaunch" else []),
                 "--public-ip-sku",
                 "Standard",
                 "--nsg",
@@ -636,7 +647,7 @@ class AzureProvider(Provider):
                 "cloud-init status --wait >/dev/null 2>&1; "
                 "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + self.work_cmd()
             )
-            if from_snap:  # cloud-init added this box's key next to the snapshotted box's: keep only the new one
+            if src:  # cloud-init added this box's key next to the snapshotted box's: keep only the new one
                 pub = shlex.quote(R.pub_key(key))
                 ready = (
                     f"printf '%s\\n' {pub} > ~/.ssh/authorized_keys.new && chmod 600 ~/.ssh/authorized_keys.new && "
@@ -845,7 +856,9 @@ class AzureProvider(Provider):
                     {"id": g["name"], "labels": tags, "created": tags.get(f"{LABEL}-created", ""), "state": "ready"}
                 )
         if boxes:  # a deallocated or stopped VM (auto-shutdown at the TTL): state stopped, with its stop time
-            rows = self.az("vm", "list", "-d", "--query", "[].{rg:resourceGroup, power:powerState}") or []
+            # check=False: az fails the whole -d list when one VM's instance view cannot be read (a VM in a group
+            # being deleted, seen 2026-12-15): power unknown then, the boxes read ready
+            rows = self.az("vm", "list", "-d", "--query", "[].{rg:resourceGroup, power:powerState}", check=False) or []
             power = {str(x.get("rg", "")).lower(): str(x.get("power") or "").lower() for x in rows}
             now = iso(datetime.now(timezone.utc))
             for b in boxes:
@@ -862,33 +875,62 @@ class AzureProvider(Provider):
     # ------------------------------------------------------------ snapshots
 
     def snap_image(self, name: str, kind: str = "image") -> dict:
-        """The snapshot's managed image, checked ready (Succeeded); kind image when gone or not ready."""
-        if self.snap_group(name, kind) is None:
+        """The snapshot's gallery image version, checked ready (Succeeded); kind image when gone or not ready."""
+        g = self.snap_group(name, kind)
+        if g is None:
             raise ProviderError(f"snapshot {name} not found", "image")
-        img = self.az("image", "show", "-g", name, "-n", "image", check=False)
+        img = self.az(*GALLERY_VERSION, "show", "-g", name, *GALLERY_IDS, check=False)
         if not img:
             raise ProviderError(f"snapshot {name} has no image (its save failed or is still running)", "image")
         st = str(img.get("provisioningState") or "")
         if st != "Succeeded":
             raise ProviderError(f"snapshot {name} is {st.lower() or 'unknown'}, not ready", "image")
-        return img
+        return {**img, "tags": g.get("tags") or {}}
 
     def snap_source(self, name: str) -> dict:
-        """A create's "from": the image id, its region and the snapshotted OS disk size."""
+        """A create's "from": the image version id, its region, the snapshotted OS disk size and security type."""
         img = self.snap_image(name)
-        osd = (img.get("storageProfile") or {}).get("osDisk") or {}
+        osd = (img.get("storageProfile") or {}).get("osDiskImage") or {}
         return {
             "image": str(img["id"]),
             "region": str(img.get("location") or ""),
-            "disk_gib": int(osd.get("diskSizeGb") or MIN_DISK),
+            "disk_gib": int(osd.get("sizeInGb") or MIN_DISK),
+            "security": str(img["tags"].get(SECURITY_TAG) or ""),
         }
 
+    def snap_state(self, name: str) -> str:
+        """active (the image version made: the group is tagged ready from then on), saving, failed or gone."""
+        g = self.snap_group(name, "image")
+        if g is None:
+            return "gone"
+        if (g.get("tags") or {}).get(STATE_TAG) == "ready":
+            return "active"
+        img = self.az(*GALLERY_VERSION, "show", "-g", name, *GALLERY_IDS, check=False)
+        st = str((img or {}).get("provisioningState") or "")
+        if st == "Succeeded":
+            self.az("group", "update", "-n", name, "--set", f"tags.{STATE_TAG}=ready", json_out=False, check=False)
+            return "active"
+        return "failed" if st in ("Failed", "Canceled") else "saving"
+
+    def wait_snapshot(self, name: str) -> dict:
+        """The wait form: until the image version is made (options.snapshot_wait_s, 3600), else an error."""
+        deadline = time.time() + float(self.config.get("snapshot_wait_s") or 3600)
+        while True:
+            st = self.snap_state(name)
+            if st == "active":
+                return {"snapshot": name, "ready": True}
+            if st != "saving":
+                raise ProviderError(f"snapshot {name} is {st}: it never got saved", "image")
+            if time.time() > deadline:
+                raise ProviderError(f"snapshot {name} is still saving after snapshot_wait_s", "outage")
+            self.sleep(10)
+
     def op_snapshot(self, req: dict) -> dict:
-        """Saved in the call (pack /work, incremental snapshot, managed image): start and the one-call shape both
-        answer ready; the wait form ({"id","snapshot"}) reads the image back."""
+        """Pack /work, incremental OS disk snapshot, gallery image version. The one-call shape waits for the image;
+        start answers once the disk snapshot is taken (the box may then go) with ready false while the image
+        version is made; the wait form ({"id","snapshot"}) waits for it."""
         if req.get("snapshot") and not req.get("start"):
-            self.snap_image(str(req["snapshot"]))
-            return {"snapshot": str(req["snapshot"]), "ready": True}
+            return self.wait_snapshot(str(req["snapshot"]))
         rg = str(req["id"])
         self.live(rg)
         vm = self.az("vm", "show", "-g", rg, "-n", rg) or {}
@@ -906,9 +948,9 @@ class AzureProvider(Provider):
         if str((disk.get("supportedCapabilities") or {}).get("architecture") or "x64").lower() == "arm64":
             raise ProviderError("azure: snapshots of arm64 boxes are not supported here", "unsupported")
         region = str(vm.get("location") or disk.get("location") or "")
+        security = str((vm.get("securityProfile") or {}).get("securityType") or "")
         name = io.snap_name(io.labels_of(req), req.get("tail"))
-        out = self.on_box(rg, lambda s: s.run(PACK_WORK, float(self.config.get("pack_wait_s") or 3600)))
-        code, so, err = out
+        code, so, err = self.on_box(rg, lambda s: s.run(PACK_WORK, float(self.config.get("pack_wait_s") or 3600)))
         if code != 0:
             raise ProviderError(
                 keys.scrub(f"azure {rg}: packing /work for the snapshot failed (exit {code}): {err.decode()[-300:]}"),
@@ -927,9 +969,15 @@ class AzureProvider(Provider):
                 "folder": lab.get("folder", ""),
                 "tail": name.rsplit("-", 1)[-1],
                 f"{LABEL}-box": rg,
+                SECURITY_TAG: security,
             }.items()
         ]
         tags.append(f"{LABEL}-created={iso(datetime.now(timezone.utc))}")
+        # v7 sizes boot from NVMe only: the image must say its OS takes NVMe (a gallery feature; a plain managed
+        # image cannot, and such a size refuses it). A Trusted Launch box's image must allow Trusted Launch.
+        features = ["DiskControllerTypes=SCSI,NVMe"]
+        if security == "TrustedLaunch":
+            features.append("SecurityType=TrustedLaunchSupported")
         try:
             self.az("group", "create", "-n", name, "-l", region, "--tags", *tags, json_out=False)
             try:
@@ -937,16 +985,33 @@ class AzureProvider(Provider):
                     "snapshot", "create", "-g", name, "-n", "disk", "-l", region, "--source", disk_id,
                     "--incremental", "true", "--tags", *tags,
                 )  # fmt: skip
+                if packed:  # the tar is in the snapshot now (point in time): free the OS disk (best effort)
+                    packed = False
+                    self.ssh(rg).run(f"sudo -n rm -f {WORK_TAR}", 120)
+                self.az("sig", "create", "-g", name, "-r", GALLERY_IDS[1], "-l", region, "--tags", *tags)
                 self.az(
-                    "image", "create", "-g", name, "-n", "image", "-l", region, "--source", str(snap["id"]),
-                    "--os-type", "Linux", "--hyper-v-generation", str(disk.get("hyperVGeneration") or "V2"),
+                    "sig", "image-definition", "create", "-g", name, "-r", GALLERY_IDS[1], "-i", GALLERY_IDS[3],
+                    "-l", region, "--os-type", "Linux", "--os-state", "Generalized",
+                    "--hyper-v-generation", str(disk.get("hyperVGeneration") or "V2"),
+                    "-p", LABEL, "-f", "snapshot", "-s", name.rsplit("-", 1)[-1], "--features", " ".join(features),
                     "--tags", *tags,
                 )  # fmt: skip
+                self.az(
+                    *GALLERY_VERSION, "create", "-g", name, *GALLERY_IDS, "-l", region, "--os-snapshot",
+                    str(snap["id"]), "--target-regions", region, "--replica-count", "1",
+                    "--storage-account-type", str(self.config.get("snapshot_storage") or "Premium_LRS"),
+                    "--replication-mode", str(self.config.get("snapshot_replication") or "Shallow"),
+                    "--tags", *tags, *(["--no-wait"] if req.get("start") else []),
+                    timeout=float(self.config.get("snapshot_wait_s") or 3600),
+                )  # fmt: skip
+                if req.get("start"):
+                    return {"snapshot": name, "ready": False}
+                self.az("group", "update", "-n", name, "--set", f"tags.{STATE_TAG}=ready", json_out=False)
             except BaseException as e:
                 R.cleanup_failed_create(lambda: self.op_drop_snapshot({"snapshot": name}), name, e, sleep=self.sleep)
                 raise
         finally:
-            if packed:  # the tar is in the snapshot now: free the OS disk (best effort)
+            if packed:  # the save failed before the disk snapshot: free the OS disk (best effort)
                 self.ssh(rg).run(f"sudo -n rm -f {WORK_TAR}", 120)
         return {"snapshot": name, "ready": True}
 
@@ -958,7 +1023,7 @@ class AzureProvider(Provider):
 
     def list_snapshots(self, want: dict) -> dict:
         """Our snapshot groups, filtered on the install and folder labels asked for (8 characters ride in the
-        name). The image's state: Succeeded reads as active, none yet or Creating as saving."""
+        name). active once the image version is made (the group is then tagged ready), else saving or failed."""
         groups = [
             g
             for g in self.az("group", "list", "--tag", f"{KIND_TAG}=snapshot") or []
@@ -966,19 +1031,17 @@ class AzureProvider(Provider):
         ]
         if not groups:
             return {"snapshots": []}
-        rows = self.az("image", "list", "--query", "[].{rg:resourceGroup, state:provisioningState}") or []
-        state = {str(x.get("rg", "")).lower(): str(x.get("state") or "") for x in rows}
         out = []
         for g in groups:
             labels, created = io.snap_labels(str(g["name"]))
             if not labels or any(want.get(k) and io._id8(want[k]) != labels[k] for k in ("install", "folder")):
                 continue
-            st = state.get(str(g["name"]).lower(), "")
+            st = "active" if (g.get("tags") or {}).get(STATE_TAG) == "ready" else self.snap_state(str(g["name"]))
             out.append(
                 {
                     "name": g["name"],
                     "created": (g.get("tags") or {}).get(f"{LABEL}-created") or created,
-                    "state": "active" if st == "Succeeded" else "saving" if st in ("", "Creating") else st.lower(),
+                    "state": st,
                     "labels": labels,
                 }
             )

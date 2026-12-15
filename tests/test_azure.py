@@ -52,7 +52,8 @@ class FakeAz:
         self.images: dict[str, dict] = {}
         self.disk_arch = "x64"
         self.fail_image = False
-        self.packed = True  # region -> failed operations' statusMessage (None: unreadable)
+        self.packed = True
+        self.fail_vm_list_d = False  # region -> failed operations' statusMessage (None: unreadable)
 
     def add_group(self, name, tags=None, state="Succeeded"):
         self.groups[name] = {"name": name, "tags": tags or {}, "properties": {"provisioningState": state}}
@@ -145,7 +146,14 @@ class FakeAz:
                 osd = {"managedDisk": {"id": f"/sub/rg/{v['rg']}/disks/osdisk"}}
                 if "--ephemeral-os-disk" in v["args"]:
                     osd = {"diffDiskSettings": {"option": "Local"}}
-                return ok({"location": self.groups[v["rg"]]["location"], "storageProfile": {"osDisk": osd}})
+                sec = {"securityType": "TrustedLaunch"} if "--security-type" not in v["args"] else {}
+                return ok(
+                    {
+                        "location": self.groups[v["rg"]]["location"],
+                        "storageProfile": {"osDisk": osd},
+                        "securityProfile": sec,
+                    }
+                )
             if "powerState" in args:
                 return ok(tsv=self.vms[_opt(args, "-g")].get("power", "VM running"))
             return ok(tsv="203.0.113.5")
@@ -160,24 +168,27 @@ class FakeAz:
         if head == "snapshot create -g":
             self.groups[_opt(args, "-g")]["snapshot"] = args
             return ok({"id": f"/sub/rg/{_opt(args, '-g')}/snapshots/disk"})
-        if head == "image create -g":
+        if head in ("sig create -g", "sig image-definition create"):
+            self.groups[_opt(args, "-g")][args[1]] = args
+            return ok({})
+        if head == "sig image-version create":
             if self.fail_image:
                 return 1, "", "ERROR: (InternalServerError) image failed"
             rg = _opt(args, "-g")
             self.images[rg] = {
-                "id": f"/sub/rg/{rg}/images/image",
+                "id": f"/sub/rg/{rg}/galleries/allbox_snap/images/image/versions/1.0.0",
                 "location": _opt(args, "-l"),
                 "provisioningState": "Succeeded",
-                "storageProfile": {"osDisk": {"diskSizeGb": 128}},
+                "storageProfile": {"osDiskImage": {"sizeInGb": 128}},
                 "args": args,
             }
             return ok(self.images[rg])
-        if head == "image show -g":
+        if head == "sig image-version show":
             img = self.images.get(_opt(args, "-g"))
             return ok(img) if img else (3, "", "ERROR: (ResourceNotFound) image was not found")
-        if head.startswith("image list"):
-            return ok([{"rg": k, "state": v["provisioningState"]} for k, v in self.images.items()])
         if head.startswith("vm list"):
+            if "-d" in args and self.fail_vm_list_d:
+                return 1, "", "ERROR: Target: resourceId"
             if "-d" in args:
                 return ok([{"rg": v["rg"], "power": v.get("power", "VM running")} for v in self.vms.values()])
             return ok([{"rg": v["rg"], "name": v["name"]} for v in self.vms.values()])
@@ -722,12 +733,19 @@ def test_snapshot_packs_work_snapshots_disk_and_makes_image(az):
     snap = g["snapshot"]
     assert _opt(snap, "--source") == f"/sub/rg/{rg}/disks/osdisk" and _opt(snap, "--incremental") == "true"
     img = az.images[name]["args"]
-    assert _opt(img, "--source").endswith("/snapshots/disk") and _opt(img, "--hyper-v-generation") == "V2"
+    assert _opt(img, "--os-snapshot").endswith("/snapshots/disk") and _opt(img, "-e") == "1.0.0"
+    assert _opt(img, "--storage-account-type") == "Premium_LRS" and _opt(img, "--replication-mode") == "Shallow"
+    d = g["image-definition"]
+    assert _opt(d, "--hyper-v-generation") == "V2" and _opt(d, "--os-state") == "Generalized"
+    # v7 sizes boot from NVMe only; the box was Trusted Launch
+    assert _opt(d, "--features") == "DiskControllerTypes=SCSI,NVMe SecurityType=TrustedLaunchSupported"
+    assert g["tags"]["allbox-state"] == "ready" and g["tags"]["allbox-security"] == "TrustedLaunch"
     # /work packed (and synced) before the disk is captured, the tar removed after
     cmds = [c[-1] for c in p.ssh_runner.calls]
     assert cmds[0] == A.PACK_WORK and "sync" in A.PACK_WORK and cmds[-1] == f"sudo -n rm -f {A.WORK_TAR}"
-    order = [" ".join(c[:2]) for c in az.calls]
-    assert order.index("snapshot create") < order.index("image create")
+    order = [" ".join(c[:3]) for c in az.calls]
+    assert order.index("snapshot create -g") < order.index("sig image-definition create")
+    assert order.index("sig image-definition create") < order.index("sig image-version create")
     # the wait form reads the image back
     assert p.call("snapshot", {"id": rg, "snapshot": name}) == {"snapshot": name, "ready": True}
 
@@ -739,6 +757,7 @@ def test_snapshot_group_is_not_a_box_and_is_listed_as_snapshot(prov, az):
     (s,) = prov.call("list", {"snapshots": True, "labels": {"install": SNAP_LABELS["install"]}})["snapshots"]
     assert s["name"] == name and s["state"] == "active" and s["labels"]["tail"] == "0badc0de"
     assert prov.call("list", {"snapshots": True, "labels": {"install": "ffffffffffff"}})["snapshots"] == []
+    az.groups[name]["tags"].pop("allbox-state")  # the image version is still being made
     az.images[name]["provisioningState"] = "Creating"
     (s,) = prov.call("list", {"snapshots": True, "labels": {}})["snapshots"]
     assert s["state"] == "saving"
@@ -780,7 +799,8 @@ def test_create_from_snapshot_new_key_only_work_restored_in_its_region(az):
     out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 40, "labels": LABELS, "from": name})
     new = out["id"]
     vm = az.vms[new]["args"]
-    assert _opt(vm, "--image") == f"/sub/rg/{name}/images/image" and _opt(vm, "-l") == "westus"
+    assert _opt(vm, "--image") == f"/sub/rg/{name}/galleries/allbox_snap/images/image/versions/1.0.0"
+    assert _opt(vm, "-l") == "westus" and _opt(vm, "--security-type") == "TrustedLaunch"
     assert out["disk_gib"] == 128  # at least the snapshotted disk
     assert az.groups[new]["tags"]["allbox-from"] == name
     ready = p.ssh_runner.calls[-1][-1]
@@ -807,3 +827,42 @@ def test_drop_snapshot_guarded_and_gone_is_success(prov, az):
     assert az.groups[name]["properties"]["provisioningState"] == "Deleting"
     assert prov.call("drop_snapshot", {"snapshot": name}) == {}  # already going: success
     assert prov.call("drop_snapshot", {"snapshot": "allbox-snap-01234567-allbox00-00000000-00000000"}) == {}
+
+
+def test_snapshot_start_answers_after_the_disk_snapshot_and_wait_form_polls(prov, az):
+    rg = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})["id"]
+    prov.ssh_runner.calls.clear()
+    out = prov.call("snapshot", {"id": rg, "labels": SNAP_LABELS, "tail": "0badc0de", "start": True})
+    name = out["snapshot"]
+    assert out["ready"] is False and "--no-wait" in az.images[name]["args"]
+    assert "allbox-state" not in az.groups[name]["tags"]
+    # the tar went right after the disk snapshot, before the gallery steps
+    rm_at = next(i for i, c in enumerate(prov.ssh_runner.calls) if c[-1] == f"sudo -n rm -f {A.WORK_TAR}")
+    assert rm_at == 1
+    az.images[name]["provisioningState"] = "Creating"
+    (s,) = prov.call("list", {"snapshots": True, "labels": {}})["snapshots"]
+    assert s["state"] == "saving"
+    with pytest.raises(ProviderError, match="not ready") as ei:  # a create from it fails before any box
+        prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, "from": name})
+    assert ei.value.kind == "image"
+    seen = []
+
+    def tick(_s):
+        seen.append(1)
+        az.images[name]["provisioningState"] = "Succeeded"
+
+    prov.sleep = tick
+    assert prov.call("snapshot", {"id": rg, "snapshot": name}) == {"snapshot": name, "ready": True}
+    assert seen and az.groups[name]["tags"]["allbox-state"] == "ready"
+    az.images[name]["provisioningState"] = "Failed"
+    az.groups[name]["tags"].pop("allbox-state")
+    with pytest.raises(ProviderError, match="failed") as ei:
+        prov.call("snapshot", {"id": rg, "snapshot": name})
+    assert ei.value.kind == "image"
+
+
+def test_list_survives_vm_list_d_failing(prov, az):
+    rg = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})["id"]
+    az.fail_vm_list_d = True
+    (b,) = prov.call("list", {"labels": {"team": "x"}})["boxes"]
+    assert b["id"] == rg and b["state"] == "ready"
