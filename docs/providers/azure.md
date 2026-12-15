@@ -13,7 +13,8 @@ Options (`[providers.azure] options = {...}`):
 | `regions` | `["eastus"]` | regions tried in order; one that refuses the size (capacity, SKU, quota) is cleaned up and the next tried |
 | `sizes` | built-in table | list of `{name, cpu, mem_gib, arch, usd_h}`; replaces the table |
 | `image` | Ubuntu 24.04 LTS (x64 or arm64) | image URN (`--image` wins) |
-| `storage` | `StandardSSD_LRS` | OS disk SKU |
+| `storage` | `StandardSSD_LRS` | OS disk SKU (`os_disk` managed) |
+| `os_disk` | `managed` | `ephemeral` = the OS disk (and `/work`) on the size's local NVMe; see below |
 | `ready_wait_s` | 420 | how long create waits for SSH and cloud-init |
 | `az` | `az` | path to the az CLI |
 | `ip_urls` | ipify, AWS, ifconfig.me | where to read this machine's public IPv4 |
@@ -57,6 +58,18 @@ How it works:
   file dropped at destroy): a man in the middle on the very first connection after create is not caught.
 - A per-box SSH key and the box IP live under `STATE/providers/azure/keys/<group>/`, removed at destroy.
 - `ls --all` also shows every other VM the login can see as `group/vm`, read only.
+
+Fast disk (`os_disk = "ephemeral"`):
+
+- The OS disk is made on the size's local NVMe (`--ephemeral-os-disk --ephemeral-os-disk-placement NvmeDisk`,
+  ReadOnly caching), so everything, `/work` included, is on local flash. Measured 2026-12-15 on 4 vCPU
+  boxes: see the PR that added it (writing 1 GB with fsync, many small files, apt installs).
+- Only sizes with a local disk fit: entries with `local_gib` (the NVMe size in GiB). With no `sizes` option
+  the built-in `LOCAL_SIZES` table is used (the D, E and F `ads_v7` families, eastus list prices, a bit
+  dearer than the `as_v7` sizes). The disk asked must fit `local_gib`, else the next bigger size is picked.
+- Such a VM cannot be deallocated, so it gets **no** auto-shutdown: deletion at the TTL by the reaper (or an
+  Azure-side cleaner, option `cleaner`) is its only end. Its disk is lost if the VM is stopped or moved by
+  Azure (host maintenance can redeploy it): fine for throwaway build boxes, not for a box that must keep data.
 
 Gotchas:
 

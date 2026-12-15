@@ -592,3 +592,43 @@ def test_every_region_refused_says_no_box_left(az):
     with pytest.raises(ProviderError) as ei:
         p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
     assert ei.value.no_box and not ei.value.box_id  # so a routed create may try the next provider
+
+
+def test_default_os_disk_is_managed_storage_sku(prov, az):
+    out = prov.call("create", {"cpu": 4, "mem_gib": 16, "labels": LABELS})
+    vm = az.vms[out["id"]]["args"]
+    assert _opt(vm, "--storage-sku") == "StandardSSD_LRS" and "--ephemeral-os-disk" not in vm
+    assert _opt(vm, "--size") == "Standard_D4as_v7"
+
+
+def test_ephemeral_os_disk_on_local_nvme_no_auto_shutdown(az):
+    p = A.AzureProvider(config={"os_disk": "ephemeral"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 16, "disk_gib": 100, "life_s": 1800, "labels": LABELS})
+    vm = az.vms[out["id"]]["args"]
+    assert _opt(vm, "--size") == "Standard_D4ads_v7" and out["rate_usd_h"] == 0.228
+    assert _opt(vm, "--ephemeral-os-disk") == "true" and _opt(vm, "--ephemeral-os-disk-placement") == "NvmeDisk"
+    assert _opt(vm, "--os-disk-caching") == "ReadOnly" and "--storage-sku" not in vm
+    assert _opt(vm, "--os-disk-size-gb") == "100"
+    # cannot be deallocated: no schedule at create or extend (the reaper ends it)
+    assert az.cmds("vm", "auto-shutdown") == []
+    p.call("extend", {"id": out["id"], "life_s": 3600})
+    assert az.cmds("vm", "auto-shutdown") == []
+
+
+def test_ephemeral_needs_a_local_disk_big_enough(az):
+    p = A.AzureProvider(config={"os_disk": "ephemeral"})
+    assert p.pick_size(4, 16, "x64", 300)["name"] == "Standard_D8ads_v7"  # D4ads has 220 GiB of NVMe
+    own = A.AzureProvider(config={"os_disk": "ephemeral", "sizes": A.SIZES})  # no local_gib: none fit
+    with pytest.raises(ProviderError) as ei:
+        own.pick_size(4, 16, "x64")
+    assert ei.value.kind == "size" and "local disk" in str(ei.value)
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 4, "mem_gib": 16, "disk_gib": 5000, "labels": LABELS})
+    assert ei.value.kind == "size" and az.calls == []
+
+
+def test_bad_os_disk_refused_before_any_call(az):
+    p = A.AzureProvider(config={"os_disk": "ramdisk"})
+    with pytest.raises(ProviderError) as ei:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert ei.value.kind == "bad_request" and az.calls == []

@@ -32,6 +32,11 @@ Needs `az`, `ssh`, `ssh-keygen`.
   matches), `cleaner` (an Azure-side cleaner's install record, "" = STATE/providers/azure/cleaner.json if
   there, "off" = none: its role is granted on each new group alone), `config_dir` (AZURE_CONFIG_DIR for az),
   `put_never` (folders no put sends, at any depth).
+- options.os_disk "ephemeral": the OS disk (so /work too) lives on the size's local NVMe (--ephemeral-os-disk,
+  placement NvmeDisk): writes and fsync about 30x faster than a StandardSSD managed disk. Only sizes with a
+  local disk fit (entries with `local_gib`; built-in table LOCAL_SIZES, the D/E/F ads_v7 families), and the
+  disk asked must fit it. Such a VM cannot be deallocated, so it gets no auto-shutdown: the reaper (or an
+  Azure-side cleaner) is its only end, and its disk is gone once the VM stops. "managed" (default) = as before.
 """
 
 from __future__ import annotations
@@ -96,6 +101,26 @@ SIZES = [
     {"name": "Standard_D64ps_v6", "cpu": 64, "mem_gib": 256, "arch": "arm64", "usd_h": 2.246},
     {"name": "Standard_E64ps_v6", "cpu": 64, "mem_gib": 512, "arch": "arm64", "usd_h": 2.95},
 ]
+
+# Sizes with a local NVMe disk (local_gib, from az vm list-skus NvmeDiskSizeInMiB, eastus 2026-12-15), for
+# options.os_disk = "ephemeral"; eastus pay-as-you-go Linux list prices (retail prices API, 2026-12-15).
+LOCAL_SIZES = [
+    {"name": "Standard_F1ads_v7", "cpu": 1, "mem_gib": 4, "arch": "x64", "usd_h": 0.0858, "local_gib": 110},
+    {"name": "Standard_D2ads_v7", "cpu": 2, "mem_gib": 8, "arch": "x64", "usd_h": 0.114, "local_gib": 110},
+    {"name": "Standard_E2ads_v7", "cpu": 2, "mem_gib": 16, "arch": "x64", "usd_h": 0.145, "local_gib": 110},
+    {"name": "Standard_D4ads_v7", "cpu": 4, "mem_gib": 16, "arch": "x64", "usd_h": 0.228, "local_gib": 220},
+    {"name": "Standard_E4ads_v7", "cpu": 4, "mem_gib": 32, "arch": "x64", "usd_h": 0.29, "local_gib": 220},
+    {"name": "Standard_D8ads_v7", "cpu": 8, "mem_gib": 32, "arch": "x64", "usd_h": 0.456, "local_gib": 440},
+    {"name": "Standard_E8ads_v7", "cpu": 8, "mem_gib": 64, "arch": "x64", "usd_h": 0.581, "local_gib": 440},
+    {"name": "Standard_D16ads_v7", "cpu": 16, "mem_gib": 64, "arch": "x64", "usd_h": 0.912, "local_gib": 880},
+    {"name": "Standard_E16ads_v7", "cpu": 16, "mem_gib": 128, "arch": "x64", "usd_h": 1.162, "local_gib": 880},
+    {"name": "Standard_D32ads_v7", "cpu": 32, "mem_gib": 128, "arch": "x64", "usd_h": 1.824, "local_gib": 1760},
+    {"name": "Standard_E32ads_v7", "cpu": 32, "mem_gib": 256, "arch": "x64", "usd_h": 2.323, "local_gib": 1760},
+    {"name": "Standard_D48ads_v7", "cpu": 48, "mem_gib": 192, "arch": "x64", "usd_h": 2.736, "local_gib": 2640},
+    {"name": "Standard_D64ads_v7", "cpu": 64, "mem_gib": 256, "arch": "x64", "usd_h": 3.648, "local_gib": 3520},
+    {"name": "Standard_E64ads_v7", "cpu": 64, "mem_gib": 512, "arch": "x64", "usd_h": 4.646, "local_gib": 3520},
+]
+OS_DISKS = ("managed", "ephemeral")
 
 # A region that refuses for one of these is skipped, not the whole create.
 REGION_REFUSED = re.compile(
@@ -373,11 +398,22 @@ class AzureProvider(Provider):
 
     # ------------------------------------------------------------ create
 
-    def pick_size(self, cpu: float, mem: float, arch: str) -> dict:
-        sizes = self.config.get("sizes") or SIZES
+    def os_disk(self) -> str:
+        """options.os_disk: "managed" (default, a managed disk of options.storage) or "ephemeral" (local NVMe)."""
+        v = str(self.config.get("os_disk") or "managed").strip().lower()
+        if v not in OS_DISKS:
+            raise ProviderError(f"azure options.os_disk: {v!r} is not one of {', '.join(OS_DISKS)}", "bad_request")
+        return v
+
+    def pick_size(self, cpu: float, mem: float, arch: str, disk: float = 0) -> dict:
+        eph = self.os_disk() == "ephemeral"
+        sizes = self.config.get("sizes") or (LOCAL_SIZES if eph else SIZES)
         fits = [s for s in sizes if s.get("arch", "x64") == arch and s["cpu"] >= cpu and s["mem_gib"] >= mem]
+        if eph:  # the OS disk lives on the size's local NVMe: only sizes with one big enough
+            fits = [s for s in fits if float(s.get("local_gib") or 0) >= max(disk, MIN_DISK)]
         if not fits:
-            raise ProviderError(f"no Azure size in the table fits {cpu:g} vCPU / {mem:g} GiB ({arch})", "size")
+            what = f" with a local disk of {max(disk, MIN_DISK):g} GiB+ (os_disk ephemeral)" if eph else ""
+            raise ProviderError(f"no Azure size in the table fits {cpu:g} vCPU / {mem:g} GiB ({arch}){what}", "size")
         p = self.CAPS.price
         return min(
             fits,
@@ -392,8 +428,8 @@ class AzureProvider(Provider):
             raise ProviderError(f"azure has no {arch} boxes", "unsupported")
         if req.get("from"):
             raise ProviderError("azure: snapshots are not supported here", "unsupported")
-        size = self.pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1), arch)
         disk = max(MIN_DISK, int(-(-float(req.get("disk_gib") or 0) // 1)))
+        size = self.pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1), arch, disk)
         life_s = int(req["life_s"] if req.get("life_s") is not None else 3600)  # 0 = kept: no auto-shutdown
         ip = self.my_ip()
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
@@ -487,8 +523,7 @@ class AzureProvider(Provider):
                 str(key) + ".pub",
                 "--os-disk-size-gb",
                 str(disk),
-                "--storage-sku",
-                str(self.config.get("storage") or "StandardSSD_LRS"),
+                *self.disk_args(),
                 "--public-ip-sku",
                 "Standard",
                 "--nsg",
@@ -500,6 +535,7 @@ class AzureProvider(Provider):
                 "vm", "show", "-d", "-g", rg, "-n", rg, "--query", "publicIps", json_out=False
             )
             self._save(rg, ip=ip_box, region=region, size=size["name"])
+            self._save(rg, os_disk=self.os_disk())
             self.set_shutdown(rg, life_s, create=True)
             ready = (
                 # the box's own name in /etc/hosts, so sudo never waits on a DNS lookup a none box cannot make
@@ -518,6 +554,20 @@ class AzureProvider(Provider):
             R.cleanup_failed_create(lambda: self.op_destroy({"id": rg}), rg, e, sleep=self.sleep)
             raise e from None
         return rg
+
+    def disk_args(self) -> list[str]:
+        """az vm create's OS disk flags: a managed disk of options.storage, or (os_disk ephemeral) the disk on the
+        size's local NVMe, which needs ReadOnly caching."""
+        if self.os_disk() == "ephemeral":
+            return [
+                "--ephemeral-os-disk",
+                "true",
+                "--ephemeral-os-disk-placement",
+                "NvmeDisk",
+                "--os-disk-caching",
+                "ReadOnly",
+            ]
+        return ["--storage-sku", str(self.config.get("storage") or "StandardSSD_LRS")]
 
     def deploy_details(self, rg: str) -> str | None:
         """The failed operations of the group's failed deployments ('QuotaExceeded: ...'), None when none can
@@ -607,7 +657,10 @@ class AzureProvider(Provider):
     def set_shutdown(self, rg: str, life_s: int, create: bool = False) -> None:
         """Auto-shutdown (deallocate) at now + life_s when that is within a day (Azure's schedule is a daily
         UTC clock time, rounded up to the minute). A longer or no TTL: no schedule (turned off on extend),
-        since a daily one would deallocate a long run every day."""
+        since a daily one would deallocate a long run every day. An ephemeral OS disk VM cannot be deallocated:
+        no schedule (the reaper or an Azure-side cleaner ends it)."""
+        if self._info(rg).get("os_disk") == "ephemeral":
+            return
         if 0 < life_s <= DAY_S - 300:
             at = datetime.now(timezone.utc) + timedelta(seconds=max(300, life_s) + 60)
             self.az("vm", "auto-shutdown", "-g", rg, "-n", rg, "--time", at.strftime("%H%M"), json_out=False)
