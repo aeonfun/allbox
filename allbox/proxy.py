@@ -401,7 +401,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(resp.status, resp.reason)
         for k, v in resp.getheaders():
             if k.lower() not in _HOP:
-                self.send_header(k, _mask_text(v, px.masked))
+                # Upstream values go back out as raw header lines: drop CR/LF so a
+                # hostile upstream cannot split the response.
+                self.send_header(_no_crlf(k), _no_crlf(_mask_text(v, px.masked)))
         no_body = self.command == "HEAD" or resp.status in (204, 304) or 100 <= resp.status < 200
         self.send_header("connection", "close")
         self.close_connection = True
@@ -430,6 +432,10 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle
 
 
+def _no_crlf(s: str) -> str:
+    return s.replace("\r", "").replace("\n", "")
+
+
 def parse_listen(s: str) -> tuple[str, int]:
     host, _, port = (s or DEFAULT_LISTEN).rpartition(":")
     if not port.isdigit():
@@ -444,6 +450,7 @@ def make_server(proxy: Proxy, listen: str = DEFAULT_LISTEN, certfile: str = "", 
     srv.daemon_threads = True
     if certfile:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile, keyfile or None)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     return srv
