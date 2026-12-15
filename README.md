@@ -9,6 +9,7 @@
   <a href="https://github.com/aeonfun/allbox/stargazers"><img src="docs/assets/btn-star.svg" alt="Star allbox on GitHub" height="34" align="absmiddle"></a>&nbsp;&nbsp;
   <a href="https://pypi.org/project/allbox/"><img src="docs/assets/btn-pypi.svg" alt="allbox on PyPI" height="34" align="absmiddle"></a>&nbsp;&nbsp;
   <a href="docs/connect.md"><img src="docs/assets/btn-docs.svg" alt="allbox docs: connect your sandboxes" height="34" align="absmiddle"></a>&nbsp;&nbsp;
+  <a href="https://www.aeon.fun/products#allbox"><img src="docs/assets/btn-site.svg" alt="allbox on aeon.fun" height="34" align="absmiddle"></a>&nbsp;&nbsp;
   <a href="https://x.com/aeonframework"><img src="docs/assets/btn-x.svg" alt="@aeonframework on X" height="34" align="absmiddle"></a>
 </p>
 
