@@ -106,7 +106,9 @@ Snapshots (`allbox snapshot BOX`, `allbox create --from SNAPSHOT`):
 - create `--from`: the image, in the snapshot's region only, disk at least the snapshotted one. cloud-init sees
   a new instance and provisions again (new host keys, the new box's own SSH key); the ready step then makes that
   key the only one in `authorized_keys` (the snapshotted box's key no longer works) and unpacks the tar back
-  into `/work`. Apt packages, home and caches outside `/work` come with the OS disk.
+  into `/work`. Apt packages, home and caches outside `/work` come with the OS disk. A snapshot of a box whose
+  `/work` was a plain folder (no `work_disk`), restored with `work_disk = "local"`: the folder is moved aside
+  before the NVMe disk is mounted at `/work`, then copied onto it, so its files are not hidden by the mount.
 
 Measured 2026-12-15 on 4 vCPU boxes (eastus, `D4as_v7`/`D4als_v7` on StandardSSD_LRS vs `D4ads_v7`):
 

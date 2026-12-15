@@ -872,6 +872,45 @@ def test_create_from_snapshot_new_key_only_work_restored_in_its_region(az):
     assert ei.value.kind == "image" and not az.cmds("group", "create")
 
 
+def test_restore_of_a_plain_work_folder_onto_a_local_nvme_box_keeps_its_files(az, tmp_path):
+    # a snapshot of a work_disk "" box keeps /work as a folder on the OS disk (PACK_WORK packs only a mount).
+    # Restored on a work_disk local box, the NVMe mount would hide it: the folder is moved aside before the
+    # mount and copied onto it after
+    src = A.AzureProvider(config={})
+    rg = src.call("create", {"cpu": 4, "mem_gib": 8, "labels": LABELS})["id"]
+    name = _snap(src, az, rg)
+    p = A.AzureProvider(config={"work_disk": "local"})
+    p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 40, "labels": LABELS, "from": name})
+    ready = p.ssh_runner.calls[-1][-1]
+    i = ready.index(A.SAVE_WORK_FOLDER)
+    assert i < ready.index(A.MOUNT_LOCAL_WORK) < ready.index(A.UNPACK_WORK)
+    # a plain create and a restore onto a folder /work do not move /work
+    plain = A.AzureProvider(config={"work_disk": "local"})
+    plain.call("create", {"cpu": 4, "mem_gib": 8, "labels": LABELS})
+    assert A.SAVE_WORK_FOLDER not in plain.ssh_runner.calls[-1][-1]
+    src.call("create", {"cpu": 4, "mem_gib": 8, "labels": LABELS, "from": name})
+    assert A.SAVE_WORK_FOLDER not in src.ssh_runner.calls[-1][-1]
+    # the shell itself, on local folders: sudo off, paths under tmp, the NVMe "mount" a fresh empty folder
+    root = tmp_path / "root"
+    work = root / "work"
+    (work / "sub").mkdir(parents=True)
+    (work / "sub" / "a.txt").write_text("kept")
+    (work / ".hidden").write_text("dot")
+
+    def local(cmd):
+        cmd = cmd.replace("sudo -n ", "").replace(A.WORK_FOLDER, "@F@").replace(A.WORK_TAR, "@T@")
+        cmd = cmd.replace("/var/lib/allbox", str(root / "var")).replace("/work", str(work))
+        return cmd.replace("@F@", str(root / "var" / "work.folder")).replace("@T@", str(root / "var" / "work.tar"))
+
+    mount = f"mkdir -p {work}; touch {root}/mounted; "
+    stub = f'mountpoint() {{ [ -e {root}/mounted ] && [ "$2" = {work} ]; }}; '
+    script = stub + local(A.SAVE_WORK_FOLDER) + mount + local(A.SAVE_WORK_FOLDER) + local(A.UNPACK_WORK)
+    r = __import__("subprocess").run(["bash", "-c", script], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert (work / "sub" / "a.txt").read_text() == "kept" and (work / ".hidden").read_text() == "dot"
+    assert not (root / "var" / "work.folder").exists()
+
+
 def test_drop_snapshot_guarded_and_gone_is_success(prov, az):
     rg = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})["id"]
     name = _snap(prov, az, rg)

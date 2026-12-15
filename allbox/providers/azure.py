@@ -57,7 +57,8 @@ Needs `az`, `ssh`, `ssh-keygen`.
   options.snapshot_storage (Premium_LRS) and snapshot_replication (Shallow) shape the image version.
 - create with "from": the image, in its region only, disk at least the snapshot's. cloud-init sees a new
   instance and provisions again (new host keys, the new box's own SSH key); the ready step then makes the new
-  key the only one in authorized_keys and unpacks WORK_TAR back into /work.
+  key the only one in authorized_keys and unpacks WORK_TAR back into /work. A snapshot of a box whose /work was a
+  plain folder, restored with work_disk local: the folder is moved aside before the NVMe mount and copied onto it.
 """
 
 from __future__ import annotations
@@ -191,10 +192,23 @@ PACK_WORK = (
     'rc=$?; if [ "$rc" -gt 1 ]; then sudo -n rm -f "$t"; echo "tar of /work failed (exit $rc)" >&2; exit 1; fi; '
     "echo packed; fi; sync"
 )
-# On a box made from a snapshot, after /work exists: the packed /work back in place (once: the tar is removed).
+WORK_FOLDER = "/var/lib/allbox/work.folder"  # a snapshot's plain /work folder, moved aside for the NVMe mount
+# On a work_disk local box made from a snapshot, before the NVMe is mounted at /work: a snapshot of a box whose
+# /work was a plain folder on the OS disk (work_disk "", so PACK_WORK packed nothing) still has its files there,
+# and the mount would hide them. Moved aside (same disk, a rename), then copied onto the mount by UNPACK_WORK.
+# Not done twice: a folder already moved aside is kept (a ready step run again finds /work empty).
+SAVE_WORK_FOLDER = (
+    f'if [ -d /work ] && ! mountpoint -q /work && [ ! -e {WORK_FOLDER} ] && [ -n "$(ls -A /work 2>/dev/null)" ]; '
+    f"then sudo -n mkdir -p {WORK_FOLDER.rsplit('/', 1)[0]} && "
+    f"sudo -n mv /work {WORK_FOLDER} || {{ echo 'moving the snapshot /work folder aside failed' >&2; exit 1; }}; fi; "
+)
+# On a box made from a snapshot, after /work exists: the packed /work back in place (once: the tar is removed),
+# and a /work folder moved aside by SAVE_WORK_FOLDER copied onto the NVMe mount (then dropped).
 UNPACK_WORK = (
     f"if [ -f {WORK_TAR} ]; then sudo -n tar -C /work --numeric-owner -xpf {WORK_TAR} && sudo -n rm -f {WORK_TAR} "
-    "|| { echo 'unpacking /work from the snapshot failed' >&2; exit 1; }; fi"
+    "|| { echo 'unpacking /work from the snapshot failed' >&2; exit 1; }; fi; "
+    f"if [ -d {WORK_FOLDER} ]; then sudo -n cp -a {WORK_FOLDER}/. /work/ && sudo -n rm -rf {WORK_FOLDER} "
+    "|| { echo 'copying the snapshot /work folder onto the local disk failed' >&2; exit 1; }; fi"
 )
 
 # A region that refuses for one of these is skipped, not the whole create.
@@ -659,7 +673,9 @@ class AzureProvider(Provider):
                 '{ h=$(hostname); [ -z "$h" ] || awk -v h="$h" \'{ for (i = 2; i <= NF; i++) if ($i == h) f = 1 } '
                 'END { exit !f }\' /etc/hosts || echo "127.0.1.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; }; '
                 "cloud-init status --wait >/dev/null 2>&1; "
-                "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + self.work_cmd()
+                "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; "
+                + (SAVE_WORK_FOLDER if src and self.work_disk() == "local" else "")
+                + self.work_cmd()
             )
             if src:  # cloud-init added this box's key next to the snapshotted box's: keep only the new one
                 pub = shlex.quote(R.pub_key(key))
