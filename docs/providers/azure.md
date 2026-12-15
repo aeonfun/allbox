@@ -17,6 +17,7 @@ Options (`[providers.azure] options = {...}`):
 | `os_disk` | `managed` | `ephemeral` = the OS disk (and `/work`) on the size's local NVMe; see below |
 | `work_disk` | `""` | `local` = `/work` on the size's local NVMe Direct disk, OS disk managed; see below |
 | `ready_wait_s` | 420 | how long create waits for SSH and cloud-init |
+| `live_check_s` | 300 | exec/put/get read the group (az) at most once per this many seconds per box; 0 = every op |
 | `az` | `az` | path to the az CLI |
 | `ip_urls` | ipify, AWS, ifconfig.me | where to read this machine's public IPv4 |
 
@@ -44,6 +45,14 @@ How it works:
   is then the only end. `extend` sets the new time, or turns the schedule off for a longer window.
 - exec/put/get that cannot reach a box check its power state: a deallocated or stopped VM is started
   (`az vm start`, about 1 to 2 minutes) and the call runs once more; a start that fails says so.
+- exec/put/get make no az call while the box's live check is fresh: the group's tags and state are read
+  (`az group show`, about 0.7 s, more than the ssh call itself) at create, then at most once every
+  `options.live_check_s` seconds (default 300; 0 = before every op, as before), and at once when ssh cannot
+  reach the box. That check refuses a group no longer tagged as ours, fails with kind `gone` for a deleted
+  one, moves the SSH rule when your IP moved, and starts a stopped VM; the op runs once more only when the
+  VM was started or the rule moved. The cache is the box's own record (ip, time of the last check) next to
+  its key, made by this install at create; with the per-box key and pinned host key, a cached op only
+  reaches that VM, and the core still refuses a box not in this install's ledger before any call.
 - A failed create deletes its group, tried 3 times. If that still fails, the error carries the group name
   (`box_id`), so the ledger keeps it and `allbox rm` / `allbox reap` delete it. The same goes for the
   group of a region that refused the size: create then stops instead of trying the next region.

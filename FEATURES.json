@@ -405,6 +405,15 @@
   "status": "done"
  },
  {
+  "id": "azure.fast_ops",
+  "feature": "exec/put/get skip the az group check while the box's live check is fresh (options.live_check_s, default 300); a failed ssh checks the group at once (refused, gone, SSH rule, start)",
+  "providers": [
+   "azure"
+  ],
+  "source": "2026-12-15 nimrod box speed review",
+  "status": "done"
+ },
+ {
   "id": "azure.exec",
   "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
   "providers": [

@@ -345,6 +345,110 @@ def test_exec_starts_a_deallocated_box(prov, az):
     assert prov.ssh_runner.stdins[-1] == b"export TOKEN=s3cret\n"
 
 
+def _unreachable(log):
+    """An ssh runner that cannot connect (as a deallocated VM, a lost route or a moved IP), counting calls."""
+
+    def run(argv, timeout, on_output=None, stdin=None, stdout_file=None):
+        log.append(argv[-1])
+        return 255, b"", b"ssh: connect to host 203.0.113.5 port 22: Connection timed out"
+
+    return run
+
+
+def test_ops_skip_az_while_the_live_check_is_fresh(prov, az, tmp_path):
+    # nimrod runs thousands of execs per box: each one reading the group (az group show, ~0.7 s) was most of
+    # an exec's time. The create's check counts; then az runs again only after LIVE_CHECK_S
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    rg = out["id"]
+    az.calls.clear()
+    (tmp_path / "in").write_text("x")
+    for _ in range(3):
+        assert prov.call("exec", {"id": rg, "cmd": "true"})["exit"] == 0
+    prov.call("put", {"id": rg, "local": str(tmp_path / "in"), "remote": "/work/in"})
+    with pytest.raises(ProviderError):  # the fake ssh writes no archive; the az calls are what counts
+        prov.call("get", {"id": rg, "remote": "/work/in", "local": str(tmp_path / "back")})
+    assert az.calls == []
+    # a new process (no IP known yet) trusts the record too, with no IP lookup
+    fresh = A.AzureProvider(config={})
+    fresh.call("exec", {"id": rg, "cmd": "true"})
+    assert az.calls == [] and fresh._ip is None
+    # the window over: one live check, saved, then fast again
+    prov._save(rg, live_at=prov._info(rg)["live_at"] - A.LIVE_CHECK_S - 1)
+    prov.call("exec", {"id": rg, "cmd": "true"})
+    prov.call("exec", {"id": rg, "cmd": "true"})
+    assert [c[:2] for c in az.calls] == [["group", "show"]]
+    # live_check_s 0: every op reads the group, as before
+    every = A.AzureProvider(config={"live_check_s": 0})
+    az.calls.clear()
+    every.call("exec", {"id": rg, "cmd": "true"})
+    every.call("exec", {"id": rg, "cmd": "true"})
+    assert [c[:2] for c in az.calls] == [["group", "show"]] * 2
+
+
+def test_cached_op_that_cannot_connect_checks_the_group_first(prov, az):
+    out = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    rg = out["id"]
+    seen = []
+    prov.ssh_runner = _unreachable(seen)
+    # a group retagged as not ours: refused, never retried
+    az.groups[rg]["tags"] = {"owner": "someone"}
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert "refused" in str(ei.value) and len(seen) == 1 and az.cmds("vm", "start") == []
+    # the refusal dropped the cached check: the next op reads the group before any ssh
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert "refused" in str(ei.value) and len(seen) == 1
+    # a group deleted (or being deleted): gone
+    az.groups[rg]["tags"] = dict(LABELS)
+    prov._save(rg, live_at=A.time.time())
+    az.groups[rg]["properties"]["provisioningState"] = "Deleting"
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert ei.value.kind == "gone" and len(seen) == 2
+    # ours and running, ssh still down: the ssh error, and the command is not sent twice
+    az.groups[rg]["properties"]["provisioningState"] = "Succeeded"
+    prov._save(rg, live_at=A.time.time())
+    with pytest.raises(ProviderError) as ei:
+        prov.call("exec", {"id": rg, "cmd": "true"})
+    assert ei.value.kind == "outage" and len(seen) == 3 and az.cmds("group", "show")
+
+
+def test_cached_op_moves_the_ssh_rule_when_it_cannot_connect(az, monkeypatch):
+    # this machine's IP moved since the last check: the NSG drops ssh. The fallback check moves the rule and
+    # runs the op once more (the first ssh never connected)
+    p = A.AzureProvider(config={})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    rg = out["id"]
+    q = A.AzureProvider(config={})  # a later process: its IP is not known until the fallback looks it up
+    seen = []
+    ok = q.ssh_runner
+
+    def moved(argv, timeout, on_output=None, stdin=None, stdout_file=None):
+        rules = az.rules[rg + "NSG"]
+        if any(_opt(r["args"], "--source-address-prefixes") == "192.0.2.44/32" for r in rules):
+            return ok(argv, timeout, on_output, stdin, stdout_file)
+        seen.append(argv[-1])
+        return 255, b"", b"ssh: connect to host 203.0.113.5 port 22: Connection timed out"
+
+    q.ssh_runner = moved
+    monkeypatch.setattr(A.R, "my_ip", lambda urls=None: "192.0.2.44")
+    assert q.call("exec", {"id": rg, "cmd": "echo hi"})["stdout"] == "hi\n"
+    assert len(seen) == 1 and q._info(rg)["ssh_ip"] == "192.0.2.44"
+
+
+def test_cached_work_disk_local_box_found_deallocated_is_gone(az):
+    p = A.AzureProvider(config={"work_disk": "local"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    assert p.checked(out["id"])
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    az.calls.clear()
+    with pytest.raises(ProviderError) as ei:
+        p.call("exec", {"id": out["id"], "cmd": "echo hi"})
+    assert ei.value.kind == "gone" and "wiped" in str(ei.value) and az.cmds("vm", "start") == []
+    assert az.cmds("group", "show")  # the live check ran before the power check
+
+
 def test_failed_create_cleanup_failing_raises_with_group(prov, az):
     az.fail_ssh_ready = True
     az.fail_delete = 99
