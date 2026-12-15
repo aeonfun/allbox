@@ -396,6 +396,15 @@
   "status": "done"
  },
  {
+  "id": "azure.fast_disk",
+  "feature": "options.work_disk = local (/work on the size's NVMe Direct disk) and options.os_disk = ephemeral (OS disk on the local NVMe), sizes with local_gib",
+  "providers": [
+   "azure"
+  ],
+  "source": "2026-12-15 nimrod box speed review",
+  "status": "done"
+ },
+ {
   "id": "azure.exec",
   "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
   "providers": [
