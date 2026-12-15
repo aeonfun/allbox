@@ -40,7 +40,9 @@ Needs `az`, `ssh`, `ssh-keygen`.
 - options.work_disk "local": /work is the size's local NVMe Direct disk (ext4, noatime; several are striped with
   mdadm), formatted at create. A deallocate (auto-shutdown at the TTL, or by hand) wipes it, so a box found
   deallocated is not started again: exec/put/get raise kind "gone" and the caller makes a fresh box, instead of
-  running on in an empty /work. A plain reboot or a stop that keeps the VM allocated keeps it. The OS disk stays
+  running on in an empty /work. A VM Azure moved to another host (service healing, redeploy) is gone too: every
+  exec/put/get first checks, in the same ssh call, that /work is still a mount (WORK_GUARD, about 1 ms on the box).
+  A plain reboot or a stop that keeps the VM allocated keeps it. The OS disk stays
   managed (options.storage). Only sizes with `local_gib` fit; not with os_disk ephemeral (that disk holds the OS).
   "" (default) = /work is a folder on the OS disk.
 """
@@ -145,6 +147,13 @@ MOUNT_LOCAL_WORK = (
     "grep -q allbox-work /etc/fstab || echo 'LABEL=allbox-work /work ext4 noatime,nofail,x-systemd.device-timeout=5 0 2' "
     "| sudo -n tee -a /etc/fstab >/dev/null; "
     "fi"
+)
+# Before every exec/put/get on a work_disk local box, in the same ssh call: /work must still be the NVMe
+# mount. A VM Azure moved to another host (service healing, redeploy) boots with a blank NVMe that the fstab
+# line (nofail) skips, so /work is a bare folder on the OS disk; ops would run there with no error. Kind "gone",
+# like a deallocated one (start_if_stopped).
+WORK_GUARD = R.guard_cmd(
+    "mountpoint -q /work", "/work is no longer its local NVMe disk (VM moved or redeployed, disk wiped), make a new box"
 )
 
 # A region that refuses for one of these is skipped, not the whole create.
@@ -402,7 +411,9 @@ class AzureProvider(Provider):
         )
         self._save(rg, ssh_ip=ip)
 
-    def ssh(self, rg: str) -> R.Ssh:
+    def ssh(self, rg: str, guard: bool = False) -> R.Ssh:
+        """The box's ssh. guard (the ops' ssh): on a work_disk local box every command first checks /work is
+        still the NVMe mount (WORK_GUARD)."""
         info = self._info(rg)
         ip = info.get("ip")
         if not ip:
@@ -411,15 +422,16 @@ class AzureProvider(Provider):
                 raise ProviderError(f"box {rg} has no public IP", "outage")
             self._save(rg, ip=ip)
         d = self._box_dir(rg)
-        return R.Ssh(USER, ip, R.box_key(self.name, rg), d / "known_hosts", runner=self.ssh_runner)
+        g = WORK_GUARD if guard and info.get("work_disk") == "local" else ""
+        return R.Ssh(USER, ip, R.box_key(self.name, rg), d / "known_hosts", runner=self.ssh_runner, guard=g)
 
     def ready(self, rg: str) -> R.Ssh:
-        """The box's ssh, with the SSH rule moved first when this machine's IP changed."""
+        """The box's guarded ssh, with the SSH rule moved first when this machine's IP changed."""
         self.live(rg)
         ip = self.my_ip()
         if self._info(rg).get("ssh_ip") != ip:
             self.ssh_rule(rg, ip)
-        return self.ssh(rg)
+        return self.ssh(rg, guard=True)
 
     # ------------------------------------------------------------ create
 
@@ -736,7 +748,7 @@ class AzureProvider(Provider):
         except ProviderError as e:
             if e.kind not in ("outage", "transfer") or not self.start_if_stopped(rg):
                 raise
-        return fn(self.ssh(rg))
+        return fn(self.ssh(rg, guard=True))
 
     # ------------------------------------------------------------ ops
 

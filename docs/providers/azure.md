@@ -70,7 +70,11 @@ than the `as_v7` sizes). The disk asked must fit `local_gib`, else the next bigg
   with mdadm), formatted at create. The OS disk stays a managed disk (`storage`; `Premium_LRS` is a good pair).
   The disk is wiped by a deallocate (auto-shutdown at the TTL, or by hand), so such a box is not started again:
   the next exec, put or get fails with kind `gone` and the caller makes a fresh box, instead of running on in an
-  empty `/work`. A reboot or a stop that keeps the VM allocated keeps the disk. Files outside `/work` (home, `/tmp`, apt) are on the OS disk.
+  empty `/work`. A VM Azure moves to another host (service healing, redeploy) comes back with a blank disk
+  that is not mounted: every exec, put and get first checks, in the same ssh call, that `/work` is still a
+  mount (`mountpoint -q /work`, about 1 ms on the box, no extra round trip), and fails with kind `gone` when
+  it is not, so nothing runs in a bare `/work` folder on the OS disk. A reboot or a stop that keeps the VM
+  allocated keeps the disk. Files outside `/work` (home, `/tmp`, apt) are on the OS disk.
 - `os_disk = "ephemeral"`: the OS disk itself is made on the local NVMe (`--ephemeral-os-disk
   --ephemeral-os-disk-placement NvmeDisk`, ReadOnly caching), so everything is on it, at lower speed than the
   NVMe Direct disk (the local disk is used up by the OS disk, so no `work_disk` with it). Such a VM cannot be

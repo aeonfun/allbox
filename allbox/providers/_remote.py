@@ -285,12 +285,24 @@ def run_stream(
     return code, bytes(bufs["stdout"]), bytes(bufs["stderr"])
 
 
-class Ssh:
-    """One box reached over ssh with a key file made here."""
+GUARD_EXIT = 197  # exit code of a failed Ssh guard; counts only with GUARD_MARK on stderr
+GUARD_MARK = f"{NAME}-guard:"
 
-    def __init__(self, user: str, host: str, key: Path, known_hosts: Path, runner=None):
+
+def guard_cmd(test: str, why: str) -> str:
+    """An Ssh guard: shell run in the same ssh call before each remote command (no extra round trip). When
+    test fails, the command does not run and Ssh.run raises kind "gone" with why."""
+    return f"{test} || {{ echo {shlex.quote(GUARD_MARK + ' ' + why)} >&2; exit {GUARD_EXIT}; }}; "
+
+
+class Ssh:
+    """One box reached over ssh with a key file made here. guard: a guard_cmd put before every remote command
+    run through run/check/exec/put/get (not get_file, which is scp)."""
+
+    def __init__(self, user: str, host: str, key: Path, known_hosts: Path, runner=None, guard: str = ""):
         self.user, self.host, self.key, self.known_hosts = user, host, key, known_hosts
         self.runner = runner or run_stream
+        self.guard = guard
 
     def argv(self, remote: str) -> list[str]:
         return ["ssh", *ssh_opts(self.key, self.known_hosts), f"{self.user}@{self.host}", remote]
@@ -303,9 +315,18 @@ class Ssh:
         stdin: bytes | None = None,
         stdout_file: str | None = None,
     ) -> tuple[int, bytes, bytes]:
+        argv = self.argv(self.guard + remote)
         if stdout_file:
-            return self.runner(self.argv(remote), timeout, on_output, stdin, stdout_file=stdout_file)
-        return self.runner(self.argv(remote), timeout, on_output, stdin)
+            code, out, err = self.runner(argv, timeout, on_output, stdin, stdout_file=stdout_file)
+        else:
+            code, out, err = self.runner(argv, timeout, on_output, stdin)
+        if self.guard and code == GUARD_EXIT:
+            mark = GUARD_MARK.encode()
+            line = next((x for x in err.splitlines() if x.startswith(mark)), None)
+            if line is not None:
+                why = line[len(mark) :].decode("utf-8", "replace").strip()
+                raise ProviderError(f"box at {self.host}: {why}", "gone")
+        return code, out, err
 
     def check(self, remote: str, timeout: float = 300, stdin: bytes | None = None, kind: str = "other") -> bytes:
         code, out, err = self.run(remote, timeout, None, stdin)

@@ -666,6 +666,41 @@ def test_work_disk_local_deallocated_box_is_gone(az):
     assert ei.value.kind == "gone"
 
 
+def test_work_disk_local_ops_check_work_is_still_the_nvme_mount(az, tmp_path):
+    # a VM moved to another host (service healing) boots with a blank NVMe: /work is a bare OS disk folder,
+    # so every op checks the mount in the same ssh call and a lost one is kind gone, never a run on the OS disk
+    p = A.AzureProvider(config={"work_disk": "local"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    assert A.WORK_GUARD not in p.ssh_runner.calls[-1][-1]  # the create's mount step is not guarded
+    (tmp_path / "in").write_text("x")
+    p.call("exec", {"id": out["id"], "cmd": "echo hi", "timeout_s": 30})
+    p.call("put", {"id": out["id"], "local": str(tmp_path / "in"), "remote": "/work/in"})
+    remotes = [c[-1] for c in p.ssh_runner.calls[-2:]]
+    assert remotes[0][len(A.WORK_GUARD) :].startswith("timeout -k 10 30 bash -lc ")
+    log, seen = p.ssh_runner, []
+    lost = (A.R.GUARD_EXIT, b"", f"{A.R.GUARD_MARK} /work is no longer its local NVMe disk\n".encode())
+    p.ssh_runner = lambda argv, timeout, on_output=None, stdin=None, stdout_file=None: seen.append(argv[-1]) or lost
+    for op, req in (
+        ("exec", {"cmd": "echo hi"}),
+        ("put", {"local": str(tmp_path / "in"), "remote": "/work/in"}),
+        ("get", {"remote": "/work/in", "local": str(tmp_path / "back2")}),
+    ):
+        with pytest.raises(ProviderError) as ei:
+            p.call(op, {"id": out["id"], **req})
+        assert ei.value.kind == "gone" and "no longer its local NVMe" in str(ei.value)
+    assert len(seen) == 3 and az.cmds("vm", "start") == []
+    assert all(r.startswith(A.WORK_GUARD) and "mountpoint -q /work" in r for r in remotes + seen)
+    # the command's own exit 197 (no guard line on stderr) is just its exit code
+    p.ssh_runner = lambda argv, timeout, on_output=None, stdin=None, stdout_file=None: (197, b"", b"boom\n")
+    assert p.call("exec", {"id": out["id"], "cmd": "exit 197"})["exit"] == 197
+    # a box with /work on the OS disk is not guarded
+    p.ssh_runner = log
+    q = A.AzureProvider(config={})
+    b = q.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    q.call("exec", {"id": b["id"], "cmd": "echo hi"})
+    assert "mountpoint" not in q.ssh_runner.calls[-1][-1]
+
+
 def test_work_disk_default_is_a_folder_and_conflicts_refused(az):
     p = A.AzureProvider(config={})
     out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
