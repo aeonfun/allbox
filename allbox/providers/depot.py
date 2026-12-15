@@ -37,10 +37,11 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode
 from . import _boxio as io
-from . import _safe
+from . import _lockdown, _safe
 
 API_URL = "https://api.depot.dev"
 SVC = "/depot.sandbox.v1.SandboxService/"
@@ -49,6 +50,8 @@ LIVE = ["SANDBOX_STATUS_CREATED", "SANDBOX_STATUS_ASSIGNED", "SANDBOX_STATUS_STA
 TERMINAL = {"SANDBOX_STATUS_FINISHED", "SANDBOX_STATUS_CANCELLED", "SANDBOX_STATUS_FAILED"}
 MIN_CPU, MAX_CPU, GIB_PER_CPU, MAX_MIN = 2, 64, 4, 24 * 60
 CHUNK = 1 << 20  # raw bytes per WriteFile message
+PART_MIB = 32  # MiB per WriteFile call past which an upload is split (options.upload_part_mib)
+UPLOAD_STREAMS = 12  # parts sent at once (options.upload_streams): one Depot stream moves well under 1 MiB/s
 RETRY = {"unavailable", "deadline_exceeded", "aborted", "internal", "network"}
 SEP = "--"
 LABELS_ENV = "ALLBOX_LABELS"
@@ -149,7 +152,7 @@ class DepotProvider(Provider):
     clock = staticmethod(time.monotonic)
 
     def capabilities(self) -> Capabilities:
-        return self.CAPS
+        return _lockdown.caps(self.CAPS) if _lockdown.enabled(self.config) else self.CAPS
 
     def call(self, op: str, req: dict, on_output: OutputFn | None = None) -> dict:
         try:
@@ -272,12 +275,17 @@ class DepotProvider(Provider):
 
     def run(self, sid: str, cmd: str, timeout_s: float, on_output: OutputFn | None = None) -> tuple[int, str, str]:
         """One RunCommand stream: (exit, stdout, stderr). Past timeout_s the box's `timeout` gives 124."""
+        return self._command(
+            sid, ["/bin/bash", "-lc", (" " + cmd) if cmd.startswith("-") else cmd], timeout_s, on_output
+        )
+
+    def run_argv(self, sid: str, argv: list[str], timeout_s: float) -> tuple[int, str, str]:
+        """RunCommand of a plain argv (no shell, no login files): what lockdown runs, so runner's home runs nothing."""
+        return self._command(sid, argv, timeout_s, None)
+
+    def _command(self, sid: str, argv: list[str], timeout_s: float, on_output: OutputFn | None) -> tuple[int, str, str]:
         secs = max(1, int(math.ceil(timeout_s))) if timeout_s else MAX_MIN * 60
-        msg = {
-            "sandbox": {"id": sid},
-            "cmd": "/usr/bin/timeout",
-            "args": ["-k", "10", str(secs), "/bin/bash", "-lc", (" " + cmd) if cmd.startswith("-") else cmd],
-        }
+        msg = {"sandbox": {"id": sid}, "cmd": "/usr/bin/timeout", "args": ["-k", "10", str(secs), *argv]}
         col = io.Collector(on_output)
         code = None
         for ev in self.stream("RunCommand", [msg], secs + 120):
@@ -300,6 +308,42 @@ class DepotProvider(Provider):
         return code, col.text("stdout"), err
 
     def write_file(self, sid: str, path: str, data: bytes) -> None:
+        """Upload data to path. Past PART bytes it goes as PART-sized WriteFile calls (each retried on its own) that
+        the box joins: Depot drops one long stream (a repo of a few hundred MB never finished in one call)."""
+        part = int(self.config.get("upload_part_mib") or PART_MIB) << 20
+        if len(data) <= part:
+            self._write_one(sid, path, data)
+            return
+        q = shlex.quote(path)
+        try:
+            jobs = [(data[i : i + part], f"{path}.allbox-part{n:06d}") for n, i in enumerate(range(0, len(data), part))]
+
+            def send(job):
+                piece, dest = job
+                io.retry(lambda: self._write_one(sid, dest, piece), waits=(2, 6, 15), sleep=self.sleep)
+
+            width = max(1, int(self.config.get("upload_streams") or UPLOAD_STREAMS))
+            with ThreadPoolExecutor(max_workers=min(width, len(jobs))) as pool:
+                for f in [pool.submit(send, j) for j in jobs]:
+                    f.result()  # the first failure raises; the rest still finish before the pool closes
+            join = f"cat -- {q}.allbox-part* > {q} && rm -f -- {q}.allbox-part* && stat -c %s -- {q}"
+            code, out, err = self.run(sid, join, 600)
+        except BaseException:
+            self._rm_parts(sid, q)
+            raise
+        if code or out.strip() != str(len(data)):
+            self._rm_parts(sid, q)
+            raise ProviderError(
+                f"depot upload {path}: joined {out.strip() or '?'} of {len(data)} bytes: {err[-200:]}", "transfer"
+            )
+
+    def _rm_parts(self, sid: str, quoted: str) -> None:
+        try:
+            self.run(sid, f"rm -f -- {quoted}.allbox-part*", 60)
+        except Exception:  # noqa: BLE001 - cleanup only
+            pass
+
+    def _write_one(self, sid: str, path: str, data: bytes) -> None:
         msgs = [{"init": {"sandbox": {"id": sid}, "path": path, "createDirectories": True}}]
         msgs += [{"data": base64.b64encode(data[i : i + CHUNK]).decode()} for i in range(0, len(data), CHUNK)]
         written = None
@@ -321,7 +365,10 @@ class DepotProvider(Provider):
     # ------------------------------------------------------------ ops
 
     def op_create(self, req: dict) -> dict:
-        need_mode(self.CAPS, req.get("network") or "open")
+        mode = req.get("network") or "open"
+        need_mode(self.capabilities(), mode)
+        harg = _lockdown.hosts_arg(_lockdown.package_hosts(self.config, req)) if mode == "package" else "-"
+        locked = _lockdown.enabled(self.config)
         labels = io.labels_of(req)
         name = box_name(str(req.get("name") or ""), labels, self.config)
         from ..guard import MARK_LABEL, OWNER_LABEL, REF_LABEL
@@ -367,9 +414,12 @@ class DepotProvider(Provider):
                     raise ProviderError(f"box {sid} not running in time ({_status(sb)})", "outage")
                 self.sleep(1)
                 sb = self.unary("GetSandbox", {"id": sid}, 60, 3).get("sandbox") or sb
-            code, _, err = self.run(sid, io.MKWORK, 60)
-            if code:
-                raise ProviderError("mkdir /work failed: " + err[-300:], "other")
+            if locked:  # first thing in the box, before any shell runs; setup makes /work
+                self._lock(sid, mode, harg)
+            else:
+                code, _, err = self.run(sid, io.MKWORK, 60)
+                if code:
+                    raise ProviderError("mkdir /work failed: " + err[-300:], "other")
         except BaseException as e:  # never leave a half made box billing
             _safe.cleanup_or_raise(e, sid, lambda: self.kill(sid, 0))
             raise
@@ -512,9 +562,55 @@ class DepotProvider(Provider):
             self.get_box(sid)
         except ProviderError as e:
             if e.kind == "gone":
+                _lockdown.forget(self.name, sid)
                 return {}
             raise
         self.kill(sid)
+        _lockdown.forget(self.name, sid)
+        return {}
+
+    # ------------------------------------------------------------ lockdown (options.lockdown)
+
+    def _lock(self, sid: str, mode: str, harg: str) -> None:
+        """Lock a fresh box (before any caller code runs): root setup through runner's sudo, which it removes,
+        checked by the helper's signed ack, then the probe as runner. All of it is plain argv (no shell, no login
+        files). Any failure raises, and create kills the box."""
+        key = _lockdown.new_key()
+        _lockdown.save(self.name, sid, key, 0)
+        bundle = "/tmp/.allbox-lockdown-" + os.urandom(8).hex()
+        for fname, data in _lockdown.setup_files(sid, key).items():
+            self.write_file(sid, f"{bundle}/{fname}", data)
+        code, out, err = self.run_argv(sid, _lockdown.setup_argv(bundle, mode, harg), 600)
+        if code:
+            raise ProviderError(f"lockdown setup failed (exit {code}): " + err[-400:], "other")
+        _lockdown.check_ack(key, sid, mode, 0, out)
+        self._probe(sid, mode)
+
+    def _probe(self, sid: str, mode: str) -> None:
+        code, out, err = self.run_argv(sid, _lockdown.probe_argv(mode), 120)
+        if code:
+            raise ProviderError(f"lockdown probe failed (exit {code}): " + err[-300:], "other")
+        _lockdown.check_probe(mode, out)
+
+    def op_network(self, req: dict) -> dict:
+        """Set a locked box's mode through its signed helper, then probe it as runner: {} only once it holds."""
+        if not _lockdown.enabled(self.config):
+            raise ProviderError("depot: network op needs options.lockdown", "unsupported")
+        mode = req.get("network") or "open"
+        need_mode(self.capabilities(), mode)
+        sid = str(req["id"])
+        self.get_box(sid)
+        st = _lockdown.load(self.name, sid)
+        if not st:
+            raise ProviderError(f"box {sid} has no lockdown key here (not made locked by this host)", "unsupported")
+        harg = _lockdown.hosts_arg(_lockdown.package_hosts(self.config, req)) if mode == "package" else "-"
+        ctr = int(st.get("ctr") or 0) + 1
+        _lockdown.save(self.name, sid, st["key"], ctr)  # spent before use: a lost answer never reuses a counter
+        code, out, err = self.run_argv(sid, _lockdown.set_argv(sid, st["key"], mode, ctr, harg), 120)
+        if code:
+            raise ProviderError(f"box {sid} did not take network {mode!r}: " + err[-300:], "other")
+        _lockdown.check_ack(st["key"], sid, mode, ctr, out)
+        self._probe(sid, mode)
         return {}
 
     def op_list(self, req: dict) -> dict:
