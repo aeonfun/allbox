@@ -45,7 +45,7 @@ allbox rm n1
 
 - **No lifetime on Nirvana's side: a VM bills until deleted.** allbox spawns a detached reaper that deletes
   at the TTL; if this machine slept or rebooted, run `allbox ls` / `allbox reap` to catch expired boxes.
-- Create takes 1.5 to 4 min (VM ready, then SSH). The first create also makes a VPC, which can take 1 to 10 min.
+- Create takes 1.5 to 4 min (VM ready, then SSH). The first create also makes a VPC, which can take 1 to 10 min; it is deleted with the last VM unless option `keep_vpc` is set.
 - Inbound is SSH from this machine's IP only. Outbound is open except SMTP and a few abuse ports.
 - Resizing a VM reboots it about 30 s later (processes are lost).
 - One region may be the only one that works; check the region list in the docs if creates fail.

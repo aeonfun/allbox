@@ -183,6 +183,15 @@ def test_vpc_reused_then_deleted_with_last_box(prov):
     assert prov.cloud.vpcs == {} and prov.cloud.rules == {}
 
 
+def test_keep_vpc_keeps_it_after_the_last_box(prov):
+    prov.config = {"keep_vpc": True}
+    a = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    prov.call("destroy", {"id": a["id"]})
+    assert len(prov.cloud.vpcs) == 1 and prov.cloud.rules == {}  # VPC kept, the VM's rule still dropped
+    prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert len(prov.http.find("POST", "/networking/vpcs")) == 1 + 2  # reused: still one VPC create
+
+
 def test_other_vpc_and_foreign_vm_never_touched(prov):
     prov.cloud.vpcs["other"] = {"id": "other", "name": "someone-vpc", "tags": [], "status": "ready", "subnet": {}}
     prov.cloud.vms["vm-x"] = {"id": "vm-x", "name": "prod-db", "tags": [], "status": "ready", "vpc_id": "other"}
