@@ -15,6 +15,7 @@ Options (`[providers.azure] options = {...}`):
 | `image` | Ubuntu 24.04 LTS (x64 or arm64) | image URN (`--image` wins) |
 | `storage` | `StandardSSD_LRS` | OS disk SKU (`os_disk` managed) |
 | `os_disk` | `managed` | `ephemeral` = the OS disk (and `/work`) on the size's local NVMe; see below |
+| `work_disk` | `""` | `local` = `/work` on the size's local NVMe Direct disk, OS disk managed; see below |
 | `ready_wait_s` | 420 | how long create waits for SSH and cloud-init |
 | `az` | `az` | path to the az CLI |
 | `ip_urls` | ipify, AWS, ifconfig.me | where to read this machine's public IPv4 |
@@ -59,17 +60,34 @@ How it works:
 - A per-box SSH key and the box IP live under `STATE/providers/azure/keys/<group>/`, removed at destroy.
 - `ls --all` also shows every other VM the login can see as `group/vm`, read only.
 
-Fast disk (`os_disk = "ephemeral"`):
+Fast disk (`work_disk = "local"` or `os_disk = "ephemeral"`):
 
-- The OS disk is made on the size's local NVMe (`--ephemeral-os-disk --ephemeral-os-disk-placement NvmeDisk`,
-  ReadOnly caching), so everything, `/work` included, is on local flash. Measured 2026-12-15 on 4 vCPU
-  boxes: see the PR that added it (writing 1 GB with fsync, many small files, apt installs).
-- Only sizes with a local disk fit: entries with `local_gib` (the NVMe size in GiB). With no `sizes` option
-  the built-in `LOCAL_SIZES` table is used (the D, E and F `ads_v7` families, eastus list prices, a bit
-  dearer than the `as_v7` sizes). The disk asked must fit `local_gib`, else the next bigger size is picked.
-- Such a VM cannot be deallocated, so it gets **no** auto-shutdown: deletion at the TTL by the reaper (or an
-  Azure-side cleaner, option `cleaner`) is its only end. Its disk is lost if the VM is stopped or moved by
-  Azure (host maintenance can redeploy it): fine for throwaway build boxes, not for a box that must keep data.
+Both need a size with a local NVMe disk: entries with `local_gib` (its size in GiB). With no `sizes` option the
+built-in `LOCAL_SIZES` table is used (the D, E and F `ads_v7` families, eastus list prices, about 25% dearer
+than the `as_v7` sizes). The disk asked must fit `local_gib`, else the next bigger size is picked.
+
+- `work_disk = "local"` (fastest): `/work` is the size's NVMe Direct disk (ext4, noatime; several are striped
+  with mdadm), formatted at create. The OS disk stays a managed disk (`storage`; `Premium_LRS` is a good pair).
+  The disk is wiped by a deallocate (auto-shutdown at the TTL, or by hand): the next exec that starts the box
+  formats it again, so `/work` comes back empty. Files outside `/work` (home, `/tmp`, apt) are on the OS disk.
+- `os_disk = "ephemeral"`: the OS disk itself is made on the local NVMe (`--ephemeral-os-disk
+  --ephemeral-os-disk-placement NvmeDisk`, ReadOnly caching), so everything is on it, at lower speed than the
+  NVMe Direct disk (the local disk is used up by the OS disk, so no `work_disk` with it). Such a VM cannot be
+  deallocated, so it gets **no** auto-shutdown: deletion at the TTL by the reaper (or an Azure-side cleaner,
+  option `cleaner`) is its only end. Azure host maintenance that moves the VM loses the disk.
+
+Measured 2026-12-15 on 4 vCPU boxes (eastus, `D4as_v7`/`D4als_v7` on StandardSSD_LRS vs `D4ads_v7`):
+
+| test | StandardSSD OS | Premium OS | ephemeral OS | NVMe `/work` |
+|---|---|---|---|---|
+| write 1 GB + fsync | 19.6 s | 7.0 s | 5.7 s | 3.9 s |
+| 4k random write, queue depth 1 | n/a | 512 IOPS | 10.8k IOPS | 50.6k IOPS |
+| 4k write + fsync each | n/a | 161 /s | 5.4k /s | 11.2k /s |
+| 4k random read, queue depth 32 | n/a | 20.5k IOPS | 17.7k IOPS | 102k IOPS |
+| apt install clang llvm lld protoc cmake ... | 61.9 s | 37.0 s | 28.3 s | (OS disk) |
+
+The first read of any file that came with the image is slow on every kind (the disk fills from the image in
+the background: reading all of `/usr` once took 43-72 s, then 6 s): put build trees in `/work`.
 
 Gotchas:
 

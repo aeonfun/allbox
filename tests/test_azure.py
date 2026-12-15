@@ -632,3 +632,34 @@ def test_bad_os_disk_refused_before_any_call(az):
     with pytest.raises(ProviderError) as ei:
         p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
     assert ei.value.kind == "bad_request" and az.calls == []
+
+
+def test_work_disk_local_mounts_nvme_at_work_and_keeps_managed_os(az):
+    p = A.AzureProvider(config={"work_disk": "local", "storage": "Premium_LRS"})
+    out = p.call("create", {"cpu": 4, "mem_gib": 8, "disk_gib": 64, "life_s": 1800, "labels": LABELS})
+    vm = az.vms[out["id"]]["args"]
+    assert _opt(vm, "--size") == "Standard_D4ads_v7" and _opt(vm, "--storage-sku") == "Premium_LRS"
+    assert "--ephemeral-os-disk" not in vm
+    ready = p.ssh_runner.calls[-1][-1]
+    assert "NVMe Direct Disk" in ready and "mkfs.ext4" in ready and "mount -o noatime" in ready
+    assert A.R.MKWORK not in ready
+    assert az.cmds("vm", "auto-shutdown")  # a managed OS disk can still be deallocated at the TTL
+    # after a deallocate the NVMe is raw again: the start makes /work on it once more
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    assert p.start_if_stopped(out["id"]) is True
+    assert "NVMe Direct Disk" in p.ssh_runner.calls[-1][-1]
+
+
+def test_work_disk_default_is_a_folder_and_conflicts_refused(az):
+    p = A.AzureProvider(config={})
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+    assert A.R.MKWORK in p.ssh_runner.calls[-1][-1]
+    az.vms[out["id"]]["power"] = "VM deallocated"
+    p.start_if_stopped(out["id"])
+    assert "NVMe Direct Disk" not in p.ssh_runner.calls[-1][-1]
+    az.calls.clear()
+    for cfg in ({"work_disk": "local", "os_disk": "ephemeral"}, {"work_disk": "tmpfs"}):
+        with pytest.raises(ProviderError) as ei:
+            A.AzureProvider(config=cfg).call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})
+        assert ei.value.kind == "bad_request"
+    assert az.calls == []

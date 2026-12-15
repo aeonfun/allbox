@@ -36,7 +36,11 @@ Needs `az`, `ssh`, `ssh-keygen`.
   placement NvmeDisk): writes and fsync about 30x faster than a StandardSSD managed disk. Only sizes with a
   local disk fit (entries with `local_gib`; built-in table LOCAL_SIZES, the D/E/F ads_v7 families), and the
   disk asked must fit it. Such a VM cannot be deallocated, so it gets no auto-shutdown: the reaper (or an
-  Azure-side cleaner) is its only end, and its disk is gone once the VM stops. "managed" (default) = as before.
+  Azure-side cleaner) is its only end. "managed" (default) = as before.
+- options.work_disk "local": /work is the size's local NVMe Direct disk (ext4, noatime; several are striped with
+  mdadm), formatted at create and again after a deallocate (its data does not survive one). The OS disk stays
+  managed (options.storage). Only sizes with `local_gib` fit; not with os_disk ephemeral (that disk holds the OS).
+  "" (default) = /work is a folder on the OS disk.
 """
 
 from __future__ import annotations
@@ -121,6 +125,25 @@ LOCAL_SIZES = [
     {"name": "Standard_E64ads_v7", "cpu": 64, "mem_gib": 512, "arch": "x64", "usd_h": 4.646, "local_gib": 3520},
 ]
 OS_DISKS = ("managed", "ephemeral")
+WORK_DISKS = ("", "local")
+
+# Mounts the size's local NVMe Direct disk(s) at /work when /work is not a mount yet: formats a raw one (a new
+# box, or the same box after a deallocate wiped it), stripes several with mdadm, and hands /work to the user.
+MOUNT_LOCAL_WORK = (
+    "if ! mountpoint -q /work; then "
+    'ds=; for b in /sys/block/nvme*; do case "$(cat "$b/device/model" 2>/dev/null)" in '
+    "*'NVMe Direct Disk'*) ds=\"$ds /dev/${b##*/}\";; esac; done; "
+    '[ -n "$ds" ] || { echo "no local NVMe disk on this size" >&2; exit 1; }; '
+    "set -- $ds; d=$1; "
+    'if [ "$#" -gt 1 ]; then d=/dev/md/allbox-work; [ -e "$d" ] || sudo -n mdadm --assemble "$d" "$@" >/dev/null 2>&1 || '
+    'sudo -n mdadm --create "$d" --run --level=0 --raid-devices="$#" "$@" >/dev/null || exit 1; fi; '
+    'sudo -n blkid "$d" >/dev/null 2>&1 || sudo -n mkfs.ext4 -q -F -E nodiscard -L allbox-work "$d" || exit 1; '
+    'sudo -n mkdir -p /work && sudo -n mount -o noatime "$d" /work && sudo -n chown "$(id -u):$(id -g)" /work || exit 1; '
+    # a reboot mounts it again; nofail: after a deallocate the disk is raw and the boot goes on without it
+    "grep -q allbox-work /etc/fstab || echo 'LABEL=allbox-work /work ext4 noatime,nofail,x-systemd.device-timeout=5 0 2' "
+    "| sudo -n tee -a /etc/fstab >/dev/null; "
+    "fi"
+)
 
 # A region that refuses for one of these is skipped, not the whole create.
 REGION_REFUSED = re.compile(
@@ -405,14 +428,23 @@ class AzureProvider(Provider):
             raise ProviderError(f"azure options.os_disk: {v!r} is not one of {', '.join(OS_DISKS)}", "bad_request")
         return v
 
+    def work_disk(self) -> str:
+        """options.work_disk: "" (default, /work on the OS disk) or "local" (/work on the local NVMe)."""
+        v = str(self.config.get("work_disk") or "").strip().lower()
+        if v not in WORK_DISKS:
+            raise ProviderError(f'azure options.work_disk: {v!r} is not "" or local', "bad_request")
+        if v and self.os_disk() == "ephemeral":
+            raise ProviderError("azure: work_disk local and os_disk ephemeral both want the local NVMe", "bad_request")
+        return v
+
     def pick_size(self, cpu: float, mem: float, arch: str, disk: float = 0) -> dict:
-        eph = self.os_disk() == "ephemeral"
-        sizes = self.config.get("sizes") or (LOCAL_SIZES if eph else SIZES)
+        local = self.work_disk() == "local" or self.os_disk() == "ephemeral"  # work_disk() refuses both at once
+        sizes = self.config.get("sizes") or (LOCAL_SIZES if local else SIZES)
         fits = [s for s in sizes if s.get("arch", "x64") == arch and s["cpu"] >= cpu and s["mem_gib"] >= mem]
-        if eph:  # the OS disk lives on the size's local NVMe: only sizes with one big enough
+        if local:  # the OS disk or /work lives on the size's local NVMe: only sizes with one big enough
             fits = [s for s in fits if float(s.get("local_gib") or 0) >= max(disk, MIN_DISK)]
         if not fits:
-            what = f" with a local disk of {max(disk, MIN_DISK):g} GiB+ (os_disk ephemeral)" if eph else ""
+            what = f" with a local disk of {max(disk, MIN_DISK):g} GiB+ (os_disk / work_disk)" if local else ""
             raise ProviderError(f"no Azure size in the table fits {cpu:g} vCPU / {mem:g} GiB ({arch}){what}", "size")
         p = self.CAPS.price
         return min(
@@ -535,7 +567,7 @@ class AzureProvider(Provider):
                 "vm", "show", "-d", "-g", rg, "-n", rg, "--query", "publicIps", json_out=False
             )
             self._save(rg, ip=ip_box, region=region, size=size["name"])
-            self._save(rg, os_disk=self.os_disk())
+            self._save(rg, os_disk=self.os_disk(), work_disk=self.work_disk())
             self.set_shutdown(rg, life_s, create=True)
             ready = (
                 # the box's own name in /etc/hosts, so sudo never waits on a DNS lookup a none box cannot make
@@ -543,7 +575,7 @@ class AzureProvider(Provider):
                 '{ h=$(hostname); [ -z "$h" ] || awk -v h="$h" \'{ for (i = 2; i <= NF; i++) if ($i == h) f = 1 } '
                 'END { exit !f }\' /etc/hosts || echo "127.0.1.1 $h" | sudo -n tee -a /etc/hosts >/dev/null; }; '
                 "cloud-init status --wait >/dev/null 2>&1; "
-                "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + R.MKWORK
+                "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + self.work_cmd()
             )
             deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
             R.wait_ssh(self.ssh(rg), deadline, ready, sleep=self.sleep)
@@ -554,6 +586,12 @@ class AzureProvider(Provider):
             R.cleanup_failed_create(lambda: self.op_destroy({"id": rg}), rg, e, sleep=self.sleep)
             raise e from None
         return rg
+
+    def work_cmd(self, rg: str = "") -> str:
+        """Shell that makes /work: on the local NVMe (work_disk local: the box's own record when rg is given),
+        else a folder (R.MKWORK)."""
+        local = (self._info(rg).get("work_disk") if rg else self.work_disk()) == "local"
+        return MOUNT_LOCAL_WORK if local else R.MKWORK
 
     def disk_args(self) -> list[str]:
         """az vm create's OS disk flags: a managed disk of options.storage, or (os_disk ephemeral) the disk on the
@@ -681,7 +719,8 @@ class AzureProvider(Provider):
         except ProviderError as e:
             raise ProviderError(f"box {rg} is {st or 'stopped'} and could not be started: {e}", e.kind) from None
         deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
-        R.wait_ssh(self.ssh(rg), deadline, "true", sleep=self.sleep)
+        # a deallocate wiped the local NVMe: /work is made on it again (empty)
+        R.wait_ssh(self.ssh(rg), deadline, self.work_cmd(rg), sleep=self.sleep)
         return True
 
     def on_box(self, rg: str, fn):
