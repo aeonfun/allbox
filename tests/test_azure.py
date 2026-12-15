@@ -793,7 +793,9 @@ def test_snapshot_packs_work_snapshots_disk_and_makes_image(az):
     assert g["tags"]["allbox-state"] == "ready" and g["tags"]["allbox-security"] == "TrustedLaunch"
     # /work packed (and synced) before the disk is captured, the tar removed after
     cmds = [c[-1] for c in p.ssh_runner.calls]
-    assert cmds[0] == A.PACK_WORK and "sync" in A.PACK_WORK and cmds[-1] == f"sudo -n rm -f {A.WORK_TAR}"
+    # (the pack runs as an op: behind the /work mount guard; the cleanup after is plain)
+    assert cmds[0] == A.WORK_GUARD + A.PACK_WORK and "sync" in A.PACK_WORK
+    assert cmds[-1] == f"sudo -n rm -f {A.WORK_TAR}"
     order = [" ".join(c[:3]) for c in az.calls]
     assert order.index("snapshot create -g") < order.index("sig image-definition create")
     assert order.index("sig image-definition create") < order.index("sig image-version create")
@@ -858,6 +860,10 @@ def test_create_from_snapshot_new_key_only_work_restored_in_its_region(az):
     assert ready.startswith("printf '%s\\n' 'ssh-ed25519 AAAA test' > ~/.ssh/authorized_keys.new")
     assert "mv ~/.ssh/authorized_keys.new ~/.ssh/authorized_keys" in ready
     assert ready.index("NVMe Direct Disk") < ready.index(A.UNPACK_WORK)
+    # the restored /work is the new NVMe mount: the ready step (not guarded) mounts it, then ops pass the guard
+    assert A.WORK_GUARD not in ready and ready.index(A.MOUNT_LOCAL_WORK) < ready.index(A.UNPACK_WORK)
+    assert p.call("exec", {"id": new, "cmd": "ls /work"})["exit"] == 0
+    assert p.ssh_runner.calls[-1][-1].startswith(A.WORK_GUARD)
     # gone or not ready: kind image, no box made
     az.images[name]["provisioningState"] = "Creating"
     az.calls.clear()
