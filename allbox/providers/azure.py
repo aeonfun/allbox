@@ -25,6 +25,12 @@ Needs `az`, `ssh`, `ssh-keygen`.
   extend sets it again or turns it off. exec/put/get start a box found deallocated or stopped.
 - A failed create deletes its group (tried again); if that fails, the error carries the group name.
 - Per box SSH key under STATE/providers/azure/keys/<group>/; the box's IP is cached beside it.
+- exec/put/get skip az while the box's live check is fresh (LIVE_CHECK_S, options.live_check_s; 0 = every op):
+  the group's tags and state are read (az group show, ~0.7 s) at create and then at most once per window, and
+  at once when ssh cannot reach the box (that check also refuses a group no longer ours, raises "gone" for a
+  deleted one, moves the SSH rule, starts a stopped VM). Only a box this install made has the record (box.json
+  with its ip and the time of the last check), the host key is pinned and the key is per box, so a cached op
+  can only reach the VM made here; the core refuses a box not in this install's ledger before any call.
 - list reports a deallocated or stopped VM as state "stopped" with "stopped" = min(expiry, now); expiry is
   the group's `allbox-expires` tag (set at create, moved by extend).
 - Options beyond sizes/regions/image/storage: `prebuilt` (name -> image ref, used for a create's "prebuilt"
@@ -97,6 +103,8 @@ SECURITY_TAG = f"{LABEL}-security"  # the snapshotted VM's security type (Truste
 GALLERY_VERSION = ("sig", "image-version")
 GALLERY_IDS = ("-r", "allbox_snap", "-i", "image", "-e", "1.0.0")
 WORK_TAR = "/var/lib/allbox/work.tar"  # /work packed onto the OS disk for a snapshot (work_disk local)
+# exec/put/get trust the box's own record (ip, last live check) this long before reading the group again
+LIVE_CHECK_S = 300
 
 # Pay-as-you-go Linux list prices in eastus (USD per hour, retail prices API, 2026-12), a starting table:
 # options.sizes replaces it. Older families (F_v2, D_v5) are not offered to every subscription; arm64 sizes
@@ -503,12 +511,29 @@ class AzureProvider(Provider):
         g = WORK_GUARD if guard and info.get("work_disk") == "local" else ""
         return R.Ssh(USER, ip, R.box_key(self.name, rg), d / "known_hosts", runner=self.ssh_runner, guard=g)
 
-    def ready(self, rg: str) -> R.Ssh:
-        """The box's guarded ssh, with the SSH rule moved first when this machine's IP changed."""
+    def checked(self, rg: str) -> bool:
+        """True while the box's last live check (create, or a ready() that read the group) is fresh: within
+        LIVE_CHECK_S (options.live_check_s; 0 = never), on a box this install made (its record has the ip), with
+        no newer IP of this machine known in this process. Then an op goes straight to ssh, no az call."""
+        info = self._info(rg)
+        window = float(self.config.get("live_check_s", LIVE_CHECK_S) or 0)
+        at = info.get("live_at")
+        if window <= 0 or not info.get("ip") or not isinstance(at, (int, float)):
+            return False
+        if self._ip is not None and info.get("ssh_ip") != self._ip:
+            return False
+        return 0 <= time.time() - at < window
+
+    def ready(self, rg: str, fast: bool = False) -> R.Ssh:
+        """The box's guarded ssh, with the SSH rule moved first when this machine's IP changed. fast: no az call
+        while checked(rg) (on_box checks for real when ssh then fails)."""
+        if fast and self.checked(rg):
+            return self.ssh(rg, guard=True)
         self.live(rg)
         ip = self.my_ip()
         if self._info(rg).get("ssh_ip") != ip:
             self.ssh_rule(rg, ip)
+        self._save(rg, live_at=time.time())
         return self.ssh(rg, guard=True)
 
     # ------------------------------------------------------------ create
@@ -685,6 +710,7 @@ class AzureProvider(Provider):
                 )
             deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
             R.wait_ssh(self.ssh(rg), deadline, ready, sleep=self.sleep)
+            self._save(rg, live_at=time.time())  # the group was made here: ops skip az until LIVE_CHECK_S
         except BaseException as e:
             if isinstance(e, AzError) and DEPLOY_FAILED.search(str(e)):
                 e = self.with_deploy_details(rg, e)  # read before the group (and its deployments) is deleted
@@ -834,12 +860,23 @@ class AzureProvider(Provider):
         return True
 
     def on_box(self, rg: str, fn):
-        """fn(ssh); when ssh could not reach the box and the VM is found deallocated, start it, then once more."""
+        """fn(ssh); when ssh could not reach the box and the VM is found deallocated, start it, then once more.
+        A box checked lately (checked) is reached with no az call; when that ssh fails, the full check runs
+        before anything else: a group gone or no longer ours raises as with no cache, and fn runs once more
+        only when the VM was started or the SSH rule had to move (ssh could not have connected)."""
+        fast = self.checked(rg)
+        rule = self._info(rg).get("ssh_ip")
         try:
-            return fn(self.ready(rg))
+            return fn(self.ready(rg, fast=True))
         except ProviderError as e:
-            if e.kind not in ("outage", "transfer") or not self.start_if_stopped(rg):
+            if e.kind not in ("outage", "transfer"):
                 raise
+            err = e
+        if fast:
+            self._save(rg, live_at=None)
+            self.ready(rg)  # live check (gone, refused), SSH rule moved to this machine's IP
+        if not self.start_if_stopped(rg) and not (fast and self._info(rg).get("ssh_ip") != rule):
+            raise err
         return fn(self.ssh(rg, guard=True))
 
     # ------------------------------------------------------------ ops
