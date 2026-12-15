@@ -14,6 +14,7 @@ Options (`[providers.nirvana] options = {...}`):
 | `user` | `ubuntu` | SSH login of the image |
 | `ready_s` | 600 | how long create waits for the VM and SSH |
 | `vpc_wait_s` | 900 | how long create waits for the VPC |
+| `keep_vpc` | false | keep `allbox-vpc` when its last VM goes, so later creates skip the 1 to 10 min VPC build (the VPC bills about $5 a month while it stands) |
 
 How it works:
 
@@ -25,7 +26,7 @@ How it works:
   characters). Only VMs named `allbox-*` with the marker tag are ever acted on.
 - First create makes the VPC `allbox-vpc` and reuses it after. Each VM gets one firewall rule
   `<vm>-ssh`: TCP 22 from this machine's public IPv4 to the VM's private IP. If your IP changes, the next
-  exec/put/get re-points the rule. When the last VM in `allbox-vpc` is deleted, the VPC goes too.
+  exec/put/get re-points the rule. When the last VM in `allbox-vpc` is deleted, the VPC goes too, unless `keep_vpc` is set.
 - A file lock (`STATE/providers/nirvana/vpc.lock`) covers create's `VPC ready` to `VM sent` and destroy's
   re-check plus VPC delete, so two allbox processes on one machine never drop a VPC a create is about to
   use. Installs on other machines sharing the project are not covered by it.

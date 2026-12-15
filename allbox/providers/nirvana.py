@@ -15,7 +15,7 @@ Plain REST (stdlib urllib, no SDK) at https://api.nirvanalabs.io, key NIRVANA_AP
 - Inbound: one VPC `allbox-vpc` made on first use (it took 1 to 10 min live) and reused; per VM one
   firewall rule `<vm>-ssh`: TCP 22 from this machine's public IPv4 /32 to the VM's private IP /32.
   exec/put/get re-point that rule when this machine's IP changed. The VPC is deleted when the last VM
-  in it goes; other VPCs and rules are never touched. A file lock (STATE/providers/nirvana/vpc.lock)
+  in it goes (unless keep_vpc); other VPCs and rules are never touched. A file lock (STATE/providers/nirvana/vpc.lock)
   covers `VPC ready` to `VM POSTed` in create and the re-check plus delete in destroy, so two allbox
   processes on one machine never drop a VPC a create is using (not across machines sharing a project).
 - A failed create deletes its VM (tried again); if that fails too, the error carries the VM id so the
@@ -24,7 +24,7 @@ Plain REST (stdlib urllib, no SDK) at https://api.nirvanalabs.io, key NIRVANA_AP
 - Per box SSH key under STATE/providers/nirvana/keys/<vm name>/, dropped at destroy.
 - No provider-side lifetime (a VM bills until deleted): the allbox reaper deletes at TTL.
 - get with "file": true copies the one file with scp (SFTP; no shell or tar in the box).
-- Options: region, project_id, image, user, api_url, ip_urls, ready_s, vpc_wait_s, prebuilt (name -> OS
+- Options: region, project_id, image, user, api_url, ip_urls, ready_s, vpc_wait_s, keep_vpc, prebuilt (name -> OS
   image name for a create's "prebuilt"), put_never, reaper (true: create also starts a detached local
   process that deletes the box at create start + life_s, for a caller without the allbox reaper).
 - Price (cost quote API): $0.016 per vCPU hour + $0.004 per GB hour + $0.004 per public IP hour,
@@ -312,7 +312,10 @@ class NirvanaProvider(Provider):
 
     def maybe_drop_vpc(self) -> None:
         """Delete allbox-vpc once no VM (of anyone) is left in it, checked again under the VPC lock. Other
-        VPCs are never touched."""
+        VPCs are never touched. Option keep_vpc: never delete it, so the next create skips the 1 to 10 min
+        VPC build (about $5 a month while it stands)."""
+        if self.config.get("keep_vpc"):
+            return
         ops = []
         with self.vpc_lock():
             for v in self.our_vpcs():
