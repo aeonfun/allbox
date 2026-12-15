@@ -71,6 +71,8 @@ def make_sdk():
                 return Res(timed_out=True)
             if "test -e" in cmd and "/nope" in cmd:
                 return Res(3)
+            if "exec_code" in state:
+                return Res(state["exec_code"])
             return Res(0, b"ok\n", b"")
 
         def start(self, *argv, **kw):
@@ -190,6 +192,27 @@ def test_exec_stream_timeout_paused(fake):
     p.call("pause", {"id": sid})
     with pytest.raises(ProviderError, match="paused"):
         p.call("exec", {"id": sid, "cmd": "true"})
+
+
+def test_exec_timeout_kills_process_group(fake):
+    """A timed-out exec runs under `timeout -k`, so children it forked die too; Luxor's API timeout is later."""
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    p.call("exec", {"id": sid, "cmd": "true", "cwd": "/work", "timeout_s": 4.2})
+    p.call("exec", {"id": sid, "cmd": "true", "timeout_s": 5}, on_output=lambda s, d: None)
+    ex = [c for c in state["calls"] if c[0] == "exec"][-1]
+    assert ex[1] == ("timeout", "-k", "10", "5", "bash", "-lc", "cd /work && true") and ex[3] == 5 + 10 + 20
+    st = [c for c in state["calls"] if c[0] == "start"][-1]
+    assert st[1] == ("timeout", "-k", "10", "5", "bash", "-lc", "true") and st[2]["timeout"] == 35
+    # timeout's own 124 gets the same note as the API's; no timeout = plain bash, no API timeout
+    state["exec_code"] = 124
+    r = p.call("exec", {"id": sid, "cmd": "true", "timeout_s": 5})
+    assert r["exit"] == 124 and "timed out after 5s" in r["stderr"]
+    state.pop("exec_code")
+    p.call("exec", {"id": sid, "cmd": "true", "timeout_s": 0})
+    ex = [c for c in state["calls"] if c[0] == "exec"][-1]
+    assert ex[1] == ("bash", "-lc", "true") and ex[3] is None
 
 
 def test_put_get_under_home(fake, tmp_path):

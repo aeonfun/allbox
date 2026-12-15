@@ -8,7 +8,7 @@ Install: `pip install 'allbox[luxor]'` (SDK `luxor-ai` 1.7, re-exports `tenki_sa
 | op | how |
 |---|---|
 | create | `Client.create(cpu_cores, memory_mb, disk_size_gb (min 5), max_duration=life_s, pause_retention, metadata=labels, tags=["allbox"], allow_inbound, allow_outbound)`, then makes `/work` for user `tenki` |
-| exec | `bash -lc` (login shell), cwd as `cd DIR &&`; streamed through `start(stream_only=True)`; timeout = 124, a signal kill = 128+N |
+| exec | `bash -lc` (login shell), cwd as `cd DIR &&`; streamed through `start(stream_only=True)`; with timeout_s it runs under `timeout -k 10 N` so the whole process group (children started with `&` too) dies at the limit, exit 124 (Luxor's API timeout alone kills only the top process; it stays as a backstop 30 s later); a signal kill = 128+N |
 | put / get | tar staged under `/home/tenki` (the file API is rooted there), moved by a shell; `get` with `file: true` under home reads one file with no tar |
 | list | `list(tags=["allbox"])`, filtered on metadata here, terminated boxes left out |
 | destroy | `terminate` (already gone = success) |

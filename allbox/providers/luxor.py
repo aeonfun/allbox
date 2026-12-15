@@ -15,7 +15,9 @@ See docs/providers/luxor.md.
   lists enabled by Luxor support (options.egress_allowlist = true adds "package"); open = default.
   Inbound (public preview URLs) is on only when options.allow_inbound is true (needed for `url`).
 - exec runs `bash -lc` (login shell: nvm, uv, bun on PATH) as user tenki (passwordless sudo); cwd is applied as
-  `cd DIR &&` because a login profile can override the API cwd. Streams stdout/stderr live.
+  `cd DIR &&` because a login profile can override the API cwd. Streams stdout/stderr live. With timeout_s it runs
+  under `timeout -k 10 N`, so the whole process group (children started with `&` too) dies at the limit, exit 124;
+  Luxor's API timeout alone kills only the top process and left forked children running.
 - The file API is rooted in /home/tenki: put/get stage a tar there and move it with a shell. put takes the request's
   cache/cache_keep and options.put_never (_boxio.pack_req).
 - create with `prebuilt` uses the image options.prebuilt maps it to (a ref Luxor no longer has fails kind image);
@@ -28,6 +30,7 @@ See docs/providers/luxor.md.
 
 from __future__ import annotations
 
+import math
 import posixpath
 import shlex
 import threading
@@ -42,6 +45,8 @@ TAG = "allbox"  # options.tag overrides it (a caller that tagged its boxes other
 SAVING = {"CREATING", "PENDING"}  # a snapshot not done yet (list shows it as "saving")
 HOME = "/home/tenki"  # Luxor's file API only reads and writes under this
 PUT_CHUNK = 1 << 20
+KILL_GRACE_S = 10  # `timeout -k`: SIGTERM at the limit, SIGKILL to the group this much later (as _remote, dedalus)
+API_GRACE_S = 20  # Luxor's own exec timeout fires this long after that, only if the box side did not end it
 SIGNALS = {"hangup": 1, "interrupt": 2, "quit": 3, "aborted": 6, "killed": 9, "terminated": 15, "sigkill": 9}
 
 
@@ -132,15 +137,26 @@ class LuxorProvider(Provider):
         return sb
 
     def sh(self, sb, cmd: str, timeout: float = 600, env=None, on_output: OutputFn | None = None, login=False):
-        """(exit, stdout, stderr) of a bash string. Timeout = 124, a signal kill = 128+N."""
+        """(exit, stdout, stderr) of a bash string. Timeout = 124, a signal kill = 128+N.
+
+        With a timeout the command runs under `timeout -k KILL_GRACE_S N`: GNU timeout puts it in its own process
+        group and signals the whole group at N s, so children it forked (`cmd &` too) die with it. Luxor's own exec
+        timeout kills only the process it started (checked live: a forked busy loop kept a core after the 124), so
+        the API timeout is set later as a backstop. Jobs from `allbox start` detach with setsid and are not touched.
+        """
         shell = "-lc" if login else "-c"
-        t = timeout or None
+        argv: tuple = ("bash", shell, cmd)
+        t = None
+        if timeout and timeout > 0:
+            n = math.ceil(float(timeout))
+            argv = ("timeout", "-k", str(KILL_GRACE_S), str(n)) + argv
+            t = n + KILL_GRACE_S + API_GRACE_S
         if on_output is None:
-            r = sb.exec("bash", shell, cmd, env=env or None, timeout=t)
+            r = sb.exec(*argv, env=env or None, timeout=t)
             out, err = _text(r.stdout), _text(r.stderr)
         else:
             col = io.Collector(on_output)
-            proc = sb.start("bash", shell, cmd, env=env or None, timeout=t, stream_only=True)
+            proc = sb.start(*argv, env=env or None, timeout=t, stream_only=True)
             proc.close_stdin()
             ts = [
                 threading.Thread(target=_pump, args=(proc.stdout, col, "stdout"), daemon=True),
@@ -158,7 +174,10 @@ class LuxorProvider(Provider):
         if sig:
             n = SIGNALS.get(str(sig).strip().lower().removeprefix("signal: "), 0)
             return 128 + n, out, err + f"\n[killed by signal: {sig}]"
-        return int(r.exit_code or 0), out, err
+        code = int(r.exit_code or 0)
+        if t is not None and code == 124:
+            err += f"\n[timed out after {timeout}s]"
+        return code, out, err
 
     # ------------------------------------------------------------ ops
 
