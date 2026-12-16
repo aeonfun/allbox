@@ -32,6 +32,7 @@ class FakeCli:
     def __init__(self):
         self.calls: list[tuple[list[str], str | None]] = []
         self.boxes: dict[str, str] = {}  # id -> status
+        self.wf: dict[str, str] = {}  # id -> workflow it was warmed up from
         self.n = 0
         self.download_files = {"a.txt": b"hello", "sub/b.txt": b"deep"}
 
@@ -45,6 +46,7 @@ class FakeCli:
             self.n += 1
             bid = f"tbx_fake{self.n}"
             self.boxes[bid] = "in_progress"
+            self.wf[bid] = args[2]
             return 0, f"Dispatching workflow...\n{bid}\n", ""
         if args[:2] == ["testbox", "stop"]:
             bid = args[args.index("--id") + 1]
@@ -62,7 +64,7 @@ class FakeCli:
                 return 0, "No active testboxes (use --all to show all org testboxes)\n", ""
             rows = ["ID          STATUS       WORKFLOW               CREATED"]
             for bid, st in self.boxes.items():
-                rows.append(f"{bid}  {st}  blacksmith-testbox.yml  2026-12-09T10:00:00Z")
+                rows.append(f"{bid}  {st}  {self.wf.get(bid, 'blacksmith-testbox.yml')}  2026-12-09T10:00:00Z")
             rows.append("tbx_otherwf  in_progress  ci.yml  2026-12-09T10:00:00Z")
             return 0, "\n".join(rows) + "\n", ""
         if args[:2] == ["testbox", "download"]:
@@ -343,3 +345,74 @@ def test_list_snapshots_is_empty_and_prebuilt_is_plain_base(prov, cli):
     with pytest.raises(ProviderError) as ei:
         prov.call("create", {"cpu": 1, "mem_gib": 1, "from": "snap-1", "labels": LABELS})
     assert ei.value.kind == "image"
+
+
+def _warmups(cli):
+    return [a for a, _ in cli.calls if a[:2] == ["testbox", "warmup"]]
+
+
+def test_max_label_picks_the_smallest_runner_that_fits(cli):
+    p = B.BlacksmithProvider(config={**OPTS, "max_label": "blacksmith-16vcpu-ubuntu-2404"})
+    c = p.capabilities()
+    assert (c.max_cpu, c.max_mem_gib, c.max_disk_gib, c.arch) == (16, 59, 698, ["x64"])
+    small = p.call("create", {"labels": LABELS})
+    assert small["cpu"] == 2 and small["runner"] == "blacksmith-2vcpu-ubuntu-2404"
+    mid = p.call("create", {"cpu": 3, "mem_gib": 8, "labels": LABELS})
+    assert (mid["cpu"], mid["mem_gib"], mid["runner"]) == (4, 14, "blacksmith-4vcpu-ubuntu-2404")
+    ram = p.call("create", {"cpu": 2, "mem_gib": 40, "labels": LABELS})  # RAM alone moves it up
+    assert ram["runner"] == "blacksmith-16vcpu-ubuntu-2404"
+    assert [a[2] for a in _warmups(cli)] == [
+        "blacksmith-testbox-2vcpu.yml",
+        "blacksmith-testbox-4vcpu.yml",
+        "blacksmith-testbox-16vcpu.yml",
+    ]
+    assert p.records()[ram["id"]]["runner"] == "blacksmith-16vcpu-ubuntu-2404"
+    with pytest.raises(ProviderError) as e:
+        p.call("create", {"cpu": 32, "labels": LABELS})
+    assert e.value.kind == "size" and "blacksmith-16vcpu-ubuntu-2404" in str(e.value)
+    assert len(_warmups(cli)) == 3  # nothing dispatched for a refused size
+    # list shows the boxes of every label's workflow, still not other workflows
+    assert {b["id"] for b in p.call("list", {})["boxes"]} == {small["id"], mid["id"], ram["id"]}
+
+
+def test_workflows_map_limits_labels_and_names_files(cli):
+    wfs = {"blacksmith-2vcpu-ubuntu-2404": "blacksmith-testbox.yml", "blacksmith-16vcpu-ubuntu-2404": "big.yml"}
+    p = B.BlacksmithProvider(config={**OPTS, "workflows": wfs})
+    assert p.capabilities().max_cpu == 16
+    out = p.call("create", {"cpu": 4, "labels": LABELS})  # no 4 or 8 vCPU workflow: the 16 one
+    assert out["runner"] == "blacksmith-16vcpu-ubuntu-2404" and _warmups(cli)[-1][2] == "big.yml"
+    p.call("create", {"labels": LABELS})
+    assert _warmups(cli)[-1][2] == "blacksmith-testbox.yml"
+    # max_label caps a workflows map
+    q = B.BlacksmithProvider(config={**OPTS, "workflows": wfs, "max_label": "blacksmith-8vcpu-ubuntu-2404"})
+    assert q.capabilities().max_cpu == 2
+
+
+def test_max_label_arm64(cli):
+    p = B.BlacksmithProvider(config={**OPTS, "max_label": "blacksmith-32vcpu-ubuntu-2404-arm"})
+    c = p.capabilities()
+    assert (c.max_cpu, c.max_mem_gib, c.arch, c.price.vcpu_hour) == (32, 89, ["arm64"], 0.075)
+    out = p.call("create", {"cpu": 8, "labels": LABELS})
+    assert out["runner"] == "blacksmith-8vcpu-ubuntu-2404-arm"
+    assert _warmups(cli)[-1][2] == "blacksmith-testbox-8vcpu-arm.yml"
+    with pytest.raises(ProviderError) as e:
+        p.call("create", {"arch": "x64", "labels": LABELS})
+    assert e.value.kind == "unsupported"
+
+
+def test_bad_labels_refused(cli):
+    for cfg in (
+        {"max_label": "ubuntu-latest"},
+        {"max_label": "blacksmith-6vcpu-macos-15"},
+        {"workflows": {"blacksmith-2vcpu-ubuntu-2404": "a.yml", "blacksmith-4vcpu-ubuntu-2404-arm": "b.yml"}},
+        {"max_label": "blacksmith-8vcpu-ubuntu-2404", "arch": "arm64"},
+    ):
+        with pytest.raises(ProviderError) as e:
+            B.BlacksmithProvider(config={**OPTS, **cfg}).capabilities()
+        assert e.value.kind == "bad_request", cfg
+
+
+def test_one_label_mode_unchanged(prov, cli):
+    out = prov.call("create", {"labels": LABELS})
+    assert "runner" not in out and _warmups(cli)[-1][2] == "blacksmith-testbox.yml"
+    assert prov.capabilities() is B.BlacksmithProvider.CAPS

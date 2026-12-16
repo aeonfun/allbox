@@ -8,20 +8,30 @@ Options (`[providers.nirvana] options = {...}`):
 
 | option | default | meaning |
 |---|---|---|
-| `region` | `us-sva-2` | region for VMs and the VPC |
+| `region` | `us-sva-2` | region for VMs and the VPC (one region) |
+| `regions` | `[region]` | regions to try in order, e.g. `["us-sva-2", "us-wdc-1"]`: a create that finds no type on sale that fits, or whose VM request is refused for capacity or quota, tries the next one |
 | `project_id` | the key's only project, else `Default` | project to use |
 | `image` | newest `ubuntu-noble-*` | OS image name (`--image` wins) |
 | `user` | `ubuntu` | SSH login of the image |
-| `ready_s` | 600 | how long create waits for the VM and SSH |
+| `ready_s` | 600 | how long create waits for the VM and SSH (an SSH ready check that hits its own 240 s limit is tried again until then) |
 | `vpc_wait_s` | 900 | how long create waits for the VPC |
-| `keep_vpc` | false | keep `allbox-vpc` when its last VM goes, so later creates skip the 1 to 10 min VPC build (the VPC bills about $5 a month while it stands) |
+| `keep_vpc` | false | keep `allbox-vpc` when its last VM goes, so later creates skip the 1 to 10 min VPC build (the VPC bills about $5 a month while it stands); `true` keeps it in every region, a list such as `["us-sva-2"]` only in those regions |
 
 How it works:
 
 - Sizes are instance types (`n1-highcpu-N` 2 GB per vCPU, `n1-standard-N` 4 GB, `n1-highmem-N` 8 GB).
   create picks the cheapest type on sale with at least the asked vCPU and memory and reports the real size.
   Types marked `available: false` are skipped. Boot disk: 64 to 512 GB.
-  Biggest on sale in us-sva-2 (2026-12-11): `n1-highcpu-48` (48 vCPU / 96 GB), so the cap is 48 vCPU.
+  Biggest on sale in us-sva-2 (2026-12-16): `n1-highcpu-96` (96 vCPU / 192 GB), `n1-standard-128`
+  (128 vCPU / 512 GB) and `n1-highmem-64` (64 vCPU / 512 GB), so the caps are 128 vCPU and 512 GB. A
+  type listed but not on sale is never picked, and the org quota may still refuse a big one.
+- Regions: with `regions` set, create walks them in order. In each it reads the types on sale; no fit
+  means the next region. A VM request refused for capacity or quota also moves on; a lost answer
+  (timeout, 5xx) never does (that VM is looked up by name and deleted first). Each region has its own
+  `allbox-vpc`. `ls` lists every configured region; destroy uses the VM's own region.
+- SSH ready check: create runs `cloud-init status --wait` and makes `/work` over SSH, each try capped at
+  240 s. A try that hits that cap is tried again until `ready_s` runs out (seen live: VM ready at 94 s,
+  one check hung for 240 s, the next one passed).
 - Owner labels ride as VM tags (`allbox` marker, `al:KEY:VALUE`, or `alx:<hex>` for values with other
   characters). Only VMs named `allbox-*` with the marker tag are ever acted on.
 - First create makes the VPC `allbox-vpc` and reuses it after. Each VM gets one firewall rule

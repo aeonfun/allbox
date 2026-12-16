@@ -5,6 +5,12 @@ name: Blacksmith Testbox
 # `blacksmith testbox warmup`. A box may run untrusted code with open egress, so this job checks out
 # nothing and its token can read nothing. It keeps the runner alive for Testbox commands until the idle
 # timeout or `testbox stop`; timeout-minutes is the longest a busy box can live.
+#
+# One size per workflow: `testbox warmup` can not pass workflow inputs, so runs-on can not come from the
+# dispatch. For options.max_label (allbox picks the smallest runner that fits each create), copy this file
+# once per label as blacksmith-testbox-<N>vcpu.yml (blacksmith-testbox-<N>vcpu-arm.yml for arm64) and set
+# runs-on to that label, e.g. blacksmith-testbox-16vcpu.yml with runs-on: blacksmith-16vcpu-ubuntu-2404.
+# Other file names: map them in options.workflows.
 on:
   workflow_dispatch:
     inputs:
@@ -17,7 +23,7 @@ permissions: {}
 
 jobs:
   testbox:
-    runs-on: blacksmith-2vcpu-ubuntu-2404 # set options.size to this label's size
+    runs-on: blacksmith-2vcpu-ubuntu-2404 # one label: set options.size to its size; several: see above
     timeout-minutes: 120
     steps:
       - uses: useblacksmith/begin-testbox@22ff2ea5697369864347140857d218e42815b33c # v2

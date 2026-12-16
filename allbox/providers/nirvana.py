@@ -7,6 +7,9 @@ Plain REST (stdlib urllib, no SDK) at https://api.nirvanalabs.io, key NIRVANA_AP
 - Size: Nirvana sells instance types (n1-highcpu-N 2 GB/vCPU, n1-standard-N 4 GB, n1-highmem-N 8 GB).
   create reads the region's types live and takes the cheapest on sale with at least the asked vCPU and
   memory; the response is the size really given. Boot disk is ABS block storage, 64 to 512 GB.
+- Regions: options.regions (a list, tried in order; default [options.region], us-sva-2). A create that
+  finds no type on sale that fits, or whose VM POST is refused for capacity or quota, tries the next
+  region. list covers every region; destroy uses the VM's own region.
 - Labels = VM tags: a marker tag `allbox`, then one tag per label `al:KEY:VALUE` (tags take letters,
   digits, - _ :, at most 63 chars), else `alx:<hex of KEY=VALUE>`. Only VMs named `allbox-*` with the
   marker tag are ever touched; destroy refuses any other VM.
@@ -24,7 +27,7 @@ Plain REST (stdlib urllib, no SDK) at https://api.nirvanalabs.io, key NIRVANA_AP
 - Per box SSH key under STATE/providers/nirvana/keys/<vm name>/, dropped at destroy.
 - No provider-side lifetime (a VM bills until deleted): the allbox reaper deletes at TTL.
 - get with "file": true copies the one file with scp (SFTP; no shell or tar in the box).
-- Options: region, project_id, image, user, api_url, ip_urls, ready_s, vpc_wait_s, keep_vpc, prebuilt (name -> OS
+- Options: region, regions, project_id, image, user, api_url, ip_urls, ready_s, vpc_wait_s, keep_vpc, prebuilt (name -> OS
   image name for a create's "prebuilt"), put_never, reaper (true: create also starts a detached local
   process that deletes the box at create start + life_s, for a caller without the allbox reaper).
 - Price (cost quote API): $0.016 per vCPU hour + $0.004 per GB hour + $0.004 per public IP hour,
@@ -89,6 +92,18 @@ def labels_of(tags: list | None) -> dict:
     return out
 
 
+ROOM = re.compile(r"capacity|insufficient|quota|exhausted|sold out|out of stock|not available|unavailable", re.I)
+
+
+def no_room(e: BaseException) -> bool:
+    """A VM POST refused because the region has no room (capacity or quota), so another region may."""
+    if not isinstance(e, ProviderError):
+        return False
+    if e.kind in ("size", "quota"):
+        return True
+    return e.kind in ("bad_request", "other") and bool(ROOM.search(str(e)))
+
+
 def owned(v: dict) -> bool:
     return str(v.get("name", "")).startswith(PREFIX) and MARK in (v.get("tags") or [])
 
@@ -103,8 +118,10 @@ class NirvanaProvider(Provider):
         docker=True,
         labels=True,
         native_ttl=False,
-        max_cpu=48,  # n1-highcpu-48 on sale again in us-sva-2 (2026-12-11); 64s are not
-        max_mem_gib=128,
+        # biggest on sale in us-sva-2 (2026-12-16): n1-highcpu-96 (96/192), n1-standard-128 (128/512),
+        # n1-highmem-64 (64/512); create still takes only a type on sale now (pick_type reads them live)
+        max_cpu=128,
+        max_mem_gib=512,
         max_disk_gib=512,
         max_life_s=None,
         key_env=["NIRVANA_API_KEY"],
@@ -140,8 +157,25 @@ class NirvanaProvider(Provider):
 
     # ------------------------------------------------------------ REST
 
+    def regions(self) -> list[str]:
+        """options.regions in order (create tries each), else [options.region], else [us-sva-2]."""
+        rs = self.config.get("regions")
+        if isinstance(rs, str):
+            rs = [rs]
+        out = [str(r) for r in (rs or []) if str(r).strip()]
+        return out or [str(self.config.get("region") or "us-sva-2")]
+
     def region(self) -> str:
-        return str(self.config.get("region") or "us-sva-2")
+        return self.regions()[0]
+
+    def keep_vpc(self, region: str) -> bool:
+        """options.keep_vpc: true keeps the VPC in every region, a list keeps it in those regions only."""
+        k = self.config.get("keep_vpc")
+        if isinstance(k, (list, tuple)):
+            return region in [str(x) for x in k]
+        if isinstance(k, str):
+            return k == region or k.lower() in ("1", "true", "yes")
+        return bool(k)
 
     def api(self, method: str, path: str, body: object = None, tries: int = 3) -> dict:
         if not self.secret:
@@ -194,12 +228,16 @@ class NirvanaProvider(Provider):
             cursor = nxt
         raise ProviderError(f"nirvana list {path}: too many pages", "outage")
 
-    def vms(self) -> list[dict]:
-        return [
-            v
-            for v in self.paged("/v1/compute/vms", [("project_id", self.project()), ("region", self.region())])
-            if v.get("status") != "deleted"
-        ]
+    def vms(self, region: str | None = None) -> list[dict]:
+        """VMs of the project in region (every configured region when None)."""
+        out = []
+        for r in [region] if region else self.regions():
+            out += [
+                v
+                for v in self.paged("/v1/compute/vms", [("project_id", self.project()), ("region", r)])
+                if v.get("status") != "deleted"
+            ]
+        return out
 
     def get_vm(self, vid: str) -> dict:
         try:
@@ -228,10 +266,11 @@ class NirvanaProvider(Provider):
             raise ProviderError("no ubuntu-noble OS image listed: set options.image", "image")
         return noble[-1]  # ubuntu-noble-YYYY-MM-DD, newest last
 
-    def pick_type(self, cpu: float, mem: float) -> dict:
+    def pick_type(self, cpu: float, mem: float, region: str | None = None) -> dict:
+        region = region or self.region()
         q = urllib.parse.urlencode(
             {
-                "region": self.region(),
+                "region": region,
                 "limit": 100,
                 "vcpu_min": max(int(-(-cpu // 1)), 1),
                 "memory_gb_min": max(int(-(-mem // 1)), 1),
@@ -243,26 +282,27 @@ class NirvanaProvider(Provider):
             if t.get("available", True) and t.get("vcpu", 0) >= cpu and t.get("memory_gb", 0) >= mem
         ]
         if not rows:
-            raise ProviderError(f"no Nirvana instance type on sale has {cpu:g} vCPU and {mem:g} GB", "size")
+            raise ProviderError(f"no Nirvana instance type on sale in {region} has {cpu:g} vCPU and {mem:g} GB", "size")
         p = self.CAPS.price
         return min(rows, key=lambda t: (t["vcpu"] * p.vcpu_hour + t["memory_gb"] * p.gib_hour, t["name"]))
 
     # ------------------------------------------------------------ VPC + firewall
 
-    def our_vpcs(self) -> list[dict]:
-        q = [("project_id", self.project()), ("region", self.region())]
+    def our_vpcs(self, region: str | None = None) -> list[dict]:
+        q = [("project_id", self.project()), ("region", region or self.region())]
         return [
             v
             for v in self.paged("/v1/networking/vpcs", q)
             if v.get("name") == VPC_NAME and MARK in (v.get("tags") or []) and v.get("status") not in GONE
         ]
 
-    def ensure_vpc(self) -> dict:
-        """The one VPC `allbox-vpc` (tagged allbox), made on first use and reused. Never another VPC."""
+    def ensure_vpc(self, region: str | None = None) -> dict:
+        """The one VPC `allbox-vpc` (tagged allbox) of the region, made on first use and reused. Never another VPC."""
+        region = region or self.region()
         end = time.time() + float(self.config.get("vpc_wait_s") or 900)
         made = False
         while True:
-            vs = self.our_vpcs()
+            vs = self.our_vpcs(region)
             ready = sorted(
                 (v for v in vs if v.get("status") == "ready" and (v.get("subnet") or {}).get("id")),
                 key=lambda v: str(v.get("created_at", "")),
@@ -273,7 +313,7 @@ class NirvanaProvider(Provider):
                 body = {
                     "name": VPC_NAME,
                     "project_id": self.project(),
-                    "region": self.region(),
+                    "region": region,
                     "subnet_name": f"{LABEL}-subnet",
                     "tags": [MARK],
                 }
@@ -301,25 +341,27 @@ class NirvanaProvider(Provider):
                 self._locked = False
                 fcntl.flock(f, fcntl.LOCK_UN)
 
-    def busy(self, vpc_id: str) -> bool:
+    def busy(self, vpc_id: str, region: str | None = None) -> bool:
         """A VM (of anyone) is in the VPC, or one of ours is still being made and not placed yet."""
-        for v in self.vms():
+        for v in self.vms(region or self.region()):
             if v.get("status") in GONE:
                 continue
             if v.get("vpc_id") == vpc_id or (not v.get("vpc_id") and str(v.get("name", "")).startswith(PREFIX)):
                 return True
         return False
 
-    def maybe_drop_vpc(self) -> None:
+    def maybe_drop_vpc(self, regions: list[str] | None = None) -> None:
         """Delete allbox-vpc once no VM (of anyone) is left in it, checked again under the VPC lock. Other
-        VPCs are never touched. Option keep_vpc: never delete it, so the next create skips the 1 to 10 min
-        VPC build (about $5 a month while it stands)."""
-        if self.config.get("keep_vpc"):
+        VPCs are never touched. Option keep_vpc (true, or a list of regions): never delete it there, so the
+        next create skips the 1 to 10 min VPC build (about $5 a month while it stands)."""
+        regions = [r for r in (regions or self.regions()) if not self.keep_vpc(r)]
+        if not regions:
             return
         ops = []
         with self.vpc_lock():
-            for v in self.our_vpcs():
-                if self.busy(str(v["id"])):
+            for v in [(r, v) for r in regions for v in self.our_vpcs(r)]:
+                region, v = v
+                if self.busy(str(v["id"]), region):
                     continue
                 path = "/v1/networking/vpcs/" + urllib.parse.quote(str(v["id"]))
                 try:
@@ -420,33 +462,23 @@ class NirvanaProvider(Provider):
         tags = [MARK] + label_tags(labels)
         if len(tags) > 50:
             raise ProviderError("too many labels for Nirvana's 50 tags", "bad_request")
-        t = self.pick_type(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1))
+        cpu, mem = float(req.get("cpu") or 1), float(req.get("mem_gib") or 1)
         disk = min(max(int(-(-float(req.get("disk_gib") or 0) // 1)), MIN_DISK), MAX_DISK)
-        name = PREFIX + secrets.token_hex(6)
-        key = R.box_key(self.name, name)
-        proj = self.project()
         image = self.image(req)
+        name = PREFIX + secrets.token_hex(6)
         body = {
             "name": name,
-            "project_id": proj,
-            "region": self.region(),
-            "instance_type": t["name"],
+            "project_id": self.project(),
             "os_image_name": image,
             "boot_volume": {"size": disk, "type": "abs"},
             "public_ip_enabled": True,
-            "ssh_key": {"public_key": R.pub_key(key)},
             "tags": tags,
         }
-        with self.vpc_lock():  # a destroy here can not drop the VPC between ensure_vpc and the VM POST
-            try:
-                body["subnet_id"] = self.ensure_vpc()["subnet"]["id"]
-                op = self.api("POST", "/v1/compute/vms", body)
-            except BaseException as e:
-                lost = isinstance(e, ProviderError) and e.kind in ("outage", "rate")
-                if lost:  # the answer may be lost after the VM was made: find it by name, delete it
-                    self._drop_named(name, e)
-                R.drop_box_key(self.name, name)
-                raise
+        try:
+            t, op = self.place(body, cpu, mem)
+        except BaseException:
+            R.drop_box_key(self.name, name)
+            raise
         vid = str(op.get("resource_id") or "")
         if not vid:
             err = ProviderError("nirvana create answered no resource_id", "outage")
@@ -471,7 +503,7 @@ class NirvanaProvider(Provider):
                 "cloud-init status --wait >/dev/null 2>&1; "
                 "sudo -n systemctl stop unattended-upgrades >/dev/null 2>&1; " + R.MKWORK
             )
-            R.wait_ssh(self.ssh(v), end, ready, sleep=self.sleep)
+            R.wait_ssh(self.ssh(v), end, ready, sleep=self.sleep, retry_timeout=True)
             life_s = int(req.get("life_s") or 0)
             if self.config.get("reaper") and life_s > 0:
                 self.start_reaper(vid, t0 + life_s)
@@ -480,6 +512,38 @@ class NirvanaProvider(Provider):
             R.cleanup_failed_create(lambda: self.op_destroy({"id": vid}), vid, e, sleep=self.sleep)
             raise
         return {"id": vid, "cpu": t["vcpu"], "mem_gib": t["memory_gb"], "disk_gib": disk, "host": v["public_ip"]}
+
+    def place(self, body: dict, cpu: float, mem: float) -> tuple[dict, dict]:
+        """POST the VM in the first region (options.regions, in order) with a type on sale that fits and
+        room for it. No fitting type, or a POST refused for capacity or quota: the next region. A lost
+        answer (outage, rate) never moves on: the VM is looked up by name and deleted, the error raised."""
+        regions, missed = self.regions(), []
+        key = R.box_key(self.name, body["name"])
+        for i, region in enumerate(regions):
+            last = i == len(regions) - 1
+            try:
+                t = self.pick_type(cpu, mem, region)
+            except ProviderError as e:
+                if e.kind != "size":
+                    raise
+                missed.append(str(e))
+                if last:
+                    raise ProviderError("; ".join(missed), "size") from None
+                continue
+            body.update(region=region, instance_type=t["name"], ssh_key={"public_key": R.pub_key(key)})
+            with self.vpc_lock():  # a destroy here can not drop the VPC between ensure_vpc and the VM POST
+                try:
+                    body["subnet_id"] = self.ensure_vpc(region)["subnet"]["id"]
+                    return t, self.api("POST", "/v1/compute/vms", body)
+                except BaseException as e:
+                    if isinstance(e, ProviderError) and e.kind in ("outage", "rate"):
+                        self._drop_named(body["name"], e)  # the answer may be lost after the VM was made
+                        raise
+                    if last or not no_room(e):
+                        raise
+                    missed.append(f"{region}: {e}")
+                    body.pop("subnet_id", None)
+        raise ProviderError("; ".join(missed) or "no region to try", "size")
 
     def _drop_named(self, name: str, err: BaseException) -> None:
         """After a VM POST whose answer was lost: look for the VM by its name for a while (it can show up
@@ -551,6 +615,7 @@ class NirvanaProvider(Provider):
                 raise
             self.maybe_drop_vpc()
             return {}
+        here = [str(v["region"])] if v.get("region") else None  # the VM's own region (else every one)
         if not owned(v):
             raise ProviderError(f"VM {vid} was not made by {LABEL} (name {v.get('name')!r}): not deleting it")
         try:
@@ -572,7 +637,7 @@ class NirvanaProvider(Provider):
             self.sleep(self.POLL)
         self.drop_rules(v)
         R.drop_box_key(self.name, v["name"])
-        self.maybe_drop_vpc()
+        self.maybe_drop_vpc(here)
         return {}
 
     def op_list(self, req: dict) -> dict:

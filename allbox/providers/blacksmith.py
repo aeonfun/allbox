@@ -4,9 +4,17 @@ See docs/providers/blacksmith.md.
 Driven through the `blacksmith` CLI on your own login (`blacksmith auth login`; auth "cli", no key handled
 here). Needs `blacksmith` and `git`. Options: repo (owner/name, required), workflow (a Testbox workflow on
 that repo, default blacksmith-testbox.yml; template in docs/providers/blacksmith-testbox.yml), ref (main),
-org (the repo's owner), job, size {cpu, mem_gib, disk_gib} (the runner label's size; it sets the caps, so a
+org (the repo's owner), job, max_label, workflows, size {cpu, mem_gib, disk_gib} (the runner label's size; it sets the caps, so a
 bigger label raises them and config max can only lower them), arch (x64), wait (a command's wait for a fresh
 box, 15m), cli.
+
+Sizes per box: `testbox warmup` has no flag to pass workflow inputs (only --idle-timeout, --job, --ref,
+--ssh-public-key; CLI v0.7.169, docs.blacksmith.sh/blacksmith-cli/testbox, 2026-12-16), so runs-on can not
+be a dispatch input. Instead options.max_label (e.g. blacksmith-16vcpu-ubuntu-2404, -arm for arm64) turns on
+one Testbox workflow per runner label: create takes the smallest label of that family up to max_label that
+fits the asked vCPU, RAM and disk, and warms up that label's workflow (options.workflows = {label = file},
+default blacksmith-testbox-<N>vcpu.yml, -arm added for arm64). With options.workflows alone, only its labels
+are used. Caps follow the biggest label allowed; options.size and options.workflow are then not used.
 
 - create = `testbox warmup <workflow> --ref R --idle-timeout MIN` (prints a tbx_ id), then a setup run that
   makes /work. exec = `testbox run --id ID SCRIPT`; get = `testbox download`; destroy = `testbox stop`;
@@ -52,6 +60,27 @@ from . import _safe
 BOX_ID = re.compile(r"\btbx_[A-Za-z0-9_-]+\b")
 LIVE = {"queued", "pending", "starting", "in_progress", "ready", "running", "hydrating"}
 DEFAULT_SIZE = {"cpu": 2, "mem_gib": 7, "disk_gib": 74}  # blacksmith-2vcpu-ubuntu-2404
+RUNNER = re.compile(r"blacksmith-(2|4|8|16|32)vcpu-ubuntu-(\d{4})(-arm)?")
+# Runner sizes, docs.blacksmith.sh/blacksmith-runners/overview (checked 2026-12-16): vCPU, RAM GB, disk GB,
+# here in GiB rounded down like DEFAULT_SIZE (8 GB = 7 GiB, 80 GB = 74 GiB). Same for every Ubuntu version.
+RUNNER_SIZES = {
+    "x64": {2: (7, 74), 4: (14, 74), 8: (29, 149), 16: (59, 698), 32: (119, 1396)},
+    "arm64": {2: (5, 69), 4: (11, 69), 8: (22, 149), 16: (44, 698), 32: (89, 1396)},
+}
+
+
+def label_size(label: str) -> tuple[str, dict]:
+    """(arch, size) of a Blacksmith Ubuntu runner label; bad_request for any other label."""
+    m = RUNNER.fullmatch(label)
+    if not m:
+        raise ProviderError(
+            f"blacksmith: {label!r} is not a runner label like blacksmith-16vcpu-ubuntu-2404 (or -arm)", "bad_request"
+        )
+    arch, cpu = ("arm64" if m.group(3) else "x64"), int(m.group(1))
+    mem, disk = RUNNER_SIZES[arch][cpu]
+    return arch, {"cpu": cpu, "mem_gib": mem, "disk_gib": disk}
+
+
 # Per vCPU-hour, www.blacksmith.sh/pricing (checked 2026-12-09): x64 $0.004/min and arm64 $0.0025/min per 2 vCPU.
 VCPU_HOUR = {"x64": 0.12, "arm64": 0.075}
 NO_PATH = 3  # get: exit code of the box script when the path is missing
@@ -117,9 +146,13 @@ class BlacksmithProvider(Provider):
         """Caps from options.size and options.arch: a bigger runner label raises them, config max lowers them."""
         from dataclasses import replace
 
-        if not (self.config.get("size") or self.config.get("arch")):
+        labels = self.labels()
+        if labels:
+            arch, size = labels[-1][1], labels[-1][2]
+        elif not (self.config.get("size") or self.config.get("arch")):
             return self.CAPS
-        size, arch = self.size(), self.arch()
+        else:
+            size, arch = self.size(), self.arch()
         return replace(
             self.CAPS,
             arch=[arch],
@@ -163,6 +196,55 @@ class BlacksmithProvider(Provider):
         if a not in VCPU_HOUR:
             raise ProviderError(f"blacksmith: options.arch must be x64 or arm64, not {a!r}", "bad_request")
         return a
+
+    def labels(self) -> list[tuple[str, str, dict, str]]:
+        """options.max_label / options.workflows: the runner labels to pick from, smallest first, as
+        (label, arch, size, workflow). [] = the one-label mode (options.workflow, options.size)."""
+        top, wfs = self.config.get("max_label"), self.config.get("workflows") or {}
+        if not top and not wfs:
+            return []
+        if wfs:
+            names = [str(k) for k in wfs]
+        else:
+            m = RUNNER.fullmatch(str(top))
+            if not m:
+                label_size(str(top))  # raises the bad_request
+            names = [f"blacksmith-{n}vcpu-ubuntu-{m.group(2)}{m.group(3) or ''}" for n in RUNNER_SIZES["x64"]]
+        out = []
+        for name in names:
+            arch, size = label_size(name)
+            arm = "-arm" if arch == "arm64" else ""
+            out.append((name, arch, size, str(wfs.get(name) or f"blacksmith-testbox-{size['cpu']}vcpu{arm}.yml")))
+        if top:
+            top_arch, top_size = label_size(str(top))
+            out = [x for x in out if x[2]["cpu"] <= top_size["cpu"]]
+        if not out:
+            raise ProviderError("blacksmith: options.workflows has no label up to options.max_label", "bad_request")
+        arches = {x[1] for x in out} | ({top_arch} if top else set())
+        if len(arches) > 1:
+            raise ProviderError(
+                "blacksmith: the runner labels mix x64 and arm64 (use one arch per block)", "bad_request"
+            )
+        if self.config.get("arch") and str(self.config["arch"]) not in arches:
+            raise ProviderError(
+                f"blacksmith: options.arch {self.config['arch']!r} does not match the labels", "bad_request"
+            )
+        return sorted(out, key=lambda x: x[2]["cpu"])
+
+    def pick_label(self, req: dict) -> tuple[str, dict, str]:
+        """The smallest allowed label that fits the asked vCPU, RAM and disk: (label, size, workflow)."""
+        labels = self.labels()
+        for name, _, size, wf in labels:
+            if all(float(req.get(k) or 0) <= float(size[k]) for k in ("cpu", "mem_gib", "disk_gib")):
+                return name, size, wf
+        top = labels[-1]
+        ask = ", ".join(f"{k} {req.get(k) or 0:g}" for k in ("cpu", "mem_gib", "disk_gib"))
+        raise ProviderError(f"asked {ask}: over the biggest allowed runner {top[0]} {top[2]}", "size")
+
+    def workflows(self) -> set[str]:
+        """Basenames of every Testbox workflow this block dispatches (list shows boxes of these only)."""
+        labels = self.labels()
+        return {os.path.basename(x[3]) for x in labels} if labels else {os.path.basename(self.workflow())}
 
     def exe(self) -> str:
         return str(self.config.get("cli") or "blacksmith")
@@ -339,17 +421,23 @@ class BlacksmithProvider(Provider):
 
     def op_create(self, req: dict) -> dict:
         need_mode(self.CAPS, req.get("network") or "open")
-        arch = req.get("arch") or "x64"
-        if arch != self.arch():
+        labels = self.labels()
+        have = labels[0][1] if labels else self.arch()
+        arch = req.get("arch") or have
+        if arch != have:
             raise ProviderError(f"the Testbox workflow's runner is not {arch} (options.arch)", "unsupported")
         if req.get("image") or req.get("from"):
             raise ProviderError("a Testbox runs the workflow's runner image only (no image or snapshot)", "image")
-        size = self.size()
-        for k in ("cpu", "mem_gib", "disk_gib"):
-            if float(req.get(k) or 0) > float(size[k]):
-                raise ProviderError(f"asked {k} {req.get(k)} > the Testbox runner's {size[k]}", "size")
+        label = ""
+        if labels:
+            label, size, workflow = self.pick_label(req)
+        else:
+            size, workflow = self.size(), self.workflow()
+            for k in ("cpu", "mem_gib", "disk_gib"):
+                if float(req.get(k) or 0) > float(size[k]):
+                    raise ProviderError(f"asked {k} {req.get(k)} > the Testbox runner's {size[k]}", "size")
         idle = max(1, int(req.get("life_s") or 3600) // 60)  # backstop only: never past the TTL
-        args = ["testbox", "warmup", self.workflow(), "--ref", self.ref(), "--idle-timeout", str(idle)]
+        args = ["testbox", "warmup", workflow, "--ref", self.ref(), "--idle-timeout", str(idle)]
         if self.config.get("job"):
             args += ["--job", str(self.config["job"])]
         d = self.repo_dir()
@@ -369,7 +457,8 @@ class BlacksmithProvider(Provider):
         bid = m.group(0)
         created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
-        self._write_records(lambda r: r.__setitem__(bid, {"labels": labels, "created": created}))
+        rec = {"labels": labels, "created": created, "workflow": workflow, **({"runner": label} if label else {})}
+        self._write_records(lambda r: r.__setitem__(bid, rec))
         try:
             c, _, e = self.run_box(bid, f"set -e\n{R.MKWORK}\n", 300)
             if c:
@@ -377,7 +466,7 @@ class BlacksmithProvider(Provider):
         except BaseException as e:  # never leave a half made box: stop it, or hand its id back
             _safe.cleanup_or_raise(e, bid, lambda: self.op_destroy({"id": bid}))
             raise
-        return {"id": bid, **size}
+        return {"id": bid, **size, **({"runner": label} if label else {})}
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
         bid = self.check_id(str(req["id"]))
@@ -474,11 +563,11 @@ class BlacksmithProvider(Provider):
             return {"boxes": []}  # "No active testboxes"
         head = lines[0].split()
         rows = [dict(zip(head, ln.split(), strict=False)) for ln in lines[1:] if BOX_ID.match(ln.strip())]
-        wf = os.path.basename(self.workflow())
+        wfs = self.workflows()
         recs = self.records()
         boxes = []
         for r in rows:
-            if "WORKFLOW" in r and os.path.basename(r["WORKFLOW"]) != wf:
+            if "WORKFLOW" in r and os.path.basename(r["WORKFLOW"]) not in wfs:
                 continue
             st = r.get("STATUS", "").lower()
             if st and st not in LIVE:
