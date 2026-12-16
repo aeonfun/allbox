@@ -910,6 +910,8 @@ class DaytonaV2(DaytonaProvider):
         while True:
             info = sb.get_network_policy()
             got = getattr(info, "applied", None)
+            if got is None and want == self.policy("open", {}) and not getattr(info, "desired_revision", 0):
+                return  # no policy ever set: open
             if (
                 got is not None
                 and _policy_mode(got, want)
@@ -1073,7 +1075,7 @@ class DaytonaV2(DaytonaProvider):
                 raise ProviderError(
                     f"snapshot box is {_num(sb.cpu) * 2} vCPU / {_num(sb.memory)} GiB, asked {vcpu}/{mem}", "size"
                 )
-            if snap and mode != "open":
+            if snap:  # the snapshot may carry its box's policy: set the asked one whatever the mode
                 info = sb.get_network_policy()
                 sb.update_network_policy(network_policy=want, if_match=info.etag)
             if mode != "open" or snap:

@@ -87,6 +87,13 @@ The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewher
 - Right after create the network policy can say `pending` ("waiting for a live runner") for a second or two; allbox
   waits for `applied`, up to 60 s.
 - The platform adds its own `name` label to every box.
+- In `none` and `package` boxes a port 53 query to any IP (8.8.8.8, or TEST-NET 192.0.2.1 that routes nowhere) gets
+  an answer, always REFUSED with no records, and a TCP connect to any IP on 443 completes a TLS handshake that then
+  carries nothing: Daytona's own interceptor, not the internet (names do not resolve, HTTPS outside the list fails;
+  checked live 2026-12-16). An egress probe that counts any answer on port 53 as "reached" flags this.
+- A box made from a snapshot gets the asked policy set explicitly (the snapshot may hold its box's policy).
+- Live 2026-12-16: create 1.3 to 3 s, snapshot ready in under 10 s (memory 185 MB), create from snapshot 5.2 s with
+  files and running processes kept, pause 4 to 6 s, resume 2.4 to 2.9 s, registry import about 6 s.
 - A registry ref passed straight to `create` is refused (`ImageNotFoundError`): allbox imports it first.
 
 ## v1: what allbox does
