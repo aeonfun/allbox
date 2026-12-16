@@ -61,6 +61,8 @@ v1:
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import math
 import os
 import re
@@ -449,16 +451,25 @@ class DaytonaV1(DaytonaProvider):
         dc, dm, dd = DEFAULT_SNAPSHOT_SIZE
         if not image and not snap and (cpu > dc or mem > dm or disk > dd):
             image = DEFAULT_IMAGE  # the default snapshot is too small: build a sized box from an image
+        layer: list[str] = []
         if image and image in (self.config.get("root_images") or []):
             # an image whose user cannot make /work (no root, no sudo, os_user ignored): Daytona builds a thin layer once
-            image = sdk.Image.base(image).dockerfile_commands(["USER root", "RUN mkdir -p /work && chmod 1777 /work"])
-        if image:
-            params = sdk.CreateSandboxFromImageParams(
-                image=image,
+            layer = ["USER root", "RUN mkdir -p /work && chmod 1777 /work"]
+
+        def from_image():
+            # Daytona keeps one build per recipe (the Dockerfile text), a failed one too: a recipe that failed once
+            # carries a LABEL with its rebuild count, so the next create is a new recipe and builds afresh
+            gen = _rebuild_gen(image, layer)
+            cmds = layer + ([f"LABEL allbox.rebuild={gen}"] if gen else [])
+            return sdk.CreateSandboxFromImageParams(
+                image=sdk.Image.base(image).dockerfile_commands(cmds) if cmds else image,
                 os_user=self.config.get("image_user", "root"),
                 resources=sdk.Resources(cpu=cpu, memory=mem, disk=max(disk, dd)),
                 **common,
             )
+
+        if image:
+            params = from_image()
         elif req.get("from"):
             # checked before the create: no box is paid for or waits on a snapshot still saving, too small or another
             # install's; the saved box ran as image_user (its home holds the env), so this one does too
@@ -469,13 +480,27 @@ class DaytonaV1(DaytonaProvider):
         else:
             params = sdk.CreateSandboxFromSnapshotParams(snapshot=snap or None, **common)
         d = self.client()
-        try:
-            sb = d.create(params, timeout=float(self.config.get("create_timeout_s", 300)))
-        except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
-            made = self._find_ref(d, sdk, common["labels"]) or _made_by(d, e)
-            if made is not None:
-                _safe.cleanup_or_raise(e, made.id, lambda: d.delete(made, timeout=120))
-            raise
+        for attempt in (1, 2):
+            try:
+                sb = d.create(params, timeout=float(self.config.get("create_timeout_s", 300)))
+                break
+            except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
+                made = self._find_ref(d, sdk, common["labels"]) or _made_by(d, e)
+                if made is not None:
+                    _safe.cleanup_or_raise(e, made.id, lambda made=made: d.delete(made, timeout=120))
+                if not image or not _build_failed(e):
+                    raise
+                # a build_failed box may be Daytona's cached answer for this recipe (a registry login that has
+                # since been fixed, a tag that moved): count a rebuild, so this retry and later creates build anew
+                gen = _bump_rebuild(image, layer)
+                if attempt == 1:
+                    params = from_image()
+                    continue
+                raise ProviderError(
+                    f"image build failed for {image} twice (a fresh rebuild too; Daytona keeps a failed build per "
+                    f"recipe, so the next create builds again as rebuild {gen}): {e}",
+                    "image",
+                ) from None
         try:
             if not image and (sb.cpu < cpu or sb.memory < mem or sb.disk < disk):
                 raise ProviderError(
@@ -1151,6 +1176,57 @@ def _new_session(sb, sid: str) -> None:
 
 def _state(sb) -> str:
     return str(getattr(sb.state, "value", sb.state)).lower()
+
+
+def _build_failed(e: BaseException) -> bool:
+    """The create ended on a box in build_failed (the 0.x SDK's "entered error state: build_failed", the 2.x
+    SDK's IMAGE_BUILD_FAILED)."""
+    t = (type(e).__name__ + " " + str(e)).lower()
+    return "build_failed" in t or "buildfailed" in t
+
+
+def _rebuilds_path():
+    from .. import config
+
+    return config.state_dir() / "providers" / "daytona" / "rebuilds.json"
+
+
+def _recipe(image: str, layer: list[str]) -> str:
+    return hashlib.sha256(json.dumps([image, layer]).encode()).hexdigest()[:16]
+
+
+def _read_rebuilds() -> dict:
+    try:
+        got = json.loads(_rebuilds_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _rebuild_gen(image: str, layer: list[str]) -> int:
+    """How many times this recipe's build failed here (0 = never): the LABEL that makes its next build new."""
+    rec = _read_rebuilds().get(_recipe(image, layer))
+    try:
+        return max(0, int((rec or {}).get("gen") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _bump_rebuild(image: str, layer: list[str]) -> int:
+    """Count one more failed build of this recipe (written whole through a temp file); the new count."""
+    path = _rebuilds_path()
+    data = _read_rebuilds()
+    key = _recipe(image, layer)
+    gen = _rebuild_gen(image, layer) + 1
+    data[key] = {"image": image, "gen": gen, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:  # noqa: S110 - unsaved, the in-call retry still builds anew; the next create may hit the cache
+        pass
+    return gen
 
 
 def _split(v) -> list[str]:

@@ -240,3 +240,60 @@ def test_real_sdk_snapshot_shapes():
     from daytona.v0._sync.sandbox import Sandbox
 
     inspect.signature(Sandbox.create_snapshot).bind(None, "n", timeout=900.0)
+
+
+def test_build_failed_recipe_rebuilt_not_reused(fake, monkeypatch, tmp_path):
+    """Daytona keeps a failed build per recipe (#607 in nimrod's feedback): a build_failed create is retried once
+    as a new recipe, and later creates of that image use the new recipe, not the cached failure."""
+    sdk, state = fake
+    monkeypatch.setenv("ALLBOX_STATE_DIR", str(tmp_path))
+    failed = {
+        "reg.example/tool:latest",
+        ("layered", "reg.example/norooot:1", ("USER root", "RUN mkdir -p /work && chmod 1777 /work")),
+    }
+    real = sdk.Daytona.create
+
+    def cached(self, params, timeout=None):
+        if params.get("image") in failed:  # Daytona's cached answer for a recipe whose build once failed
+            state["calls"].append(("create", params))
+            state["boxes"]["bf1"] = {"labels": params["labels"], "state": "build_failed", "size": (1, 1, 3), "code": 0}
+            raise Exception(
+                "Failure during waiting for sandbox to start: Sandbox bf1 entered error state: "
+                "SandboxState.BUILD_FAILED, error reason: failed to fetch oauth token: denied"
+            )
+        return real(self, params, timeout)
+
+    sdk.Daytona.create = cached
+    p = prov(root_images=["reg.example/norooot:1"])
+    out = p.call("create", {"cpu": 1, "mem_gib": 1, "image": "reg.example/tool:latest", "labels": {"myapp": "1"}})
+    first, retry = creates(state)[-2:]
+    assert first["image"] == "reg.example/tool:latest"
+    assert retry["image"] == ("layered", "reg.example/tool:latest", ("LABEL allbox.rebuild=1",))
+    assert ("delete", "bf1") in state["calls"] and "bf1" not in state["boxes"] and out["id"] in state["boxes"]
+    n = len(creates(state))
+    p.call("create", {"cpu": 1, "mem_gib": 1, "image": "reg.example/tool:latest"})
+    assert len(creates(state)) == n + 1  # later creates go straight to the rebuilt recipe
+    assert creates(state)[-1]["image"][2] == ("LABEL allbox.rebuild=1",)
+    # a root image keeps its root layer, with the rebuild label after it
+    p.call("create", {"cpu": 1, "mem_gib": 1, "image": "reg.example/norooot:1"})
+    assert (
+        creates(state)[-1]["image"][2][-1] == "LABEL allbox.rebuild=1" and "USER root" in creates(state)[-1]["image"][2]
+    )
+    # an image that fails every build: two tries, kind image, and the next create builds as rebuild 3
+    failed.add(("layered", "reg.example/bad:1", ("LABEL allbox.rebuild=1",)))
+    failed.add("reg.example/bad:1")
+    with pytest.raises(ProviderError) as e:
+        p.call("create", {"cpu": 1, "mem_gib": 1, "image": "reg.example/bad:1"})
+    assert e.value.kind == "image" and "rebuild 2" in str(e.value) and "Daytona keeps a failed build" in str(e.value)
+    assert mod._rebuild_gen("reg.example/bad:1", []) == 2 and not [b for b in state["boxes"] if b == "bf1"]
+
+    # an error that is not a failed build is not retried
+    def down(self, params, timeout=None):
+        state["calls"].append(("create", params))
+        raise Exception("ServiceUnavailable 503")
+
+    sdk.Daytona.create = down
+    n = len(creates(state))
+    with pytest.raises(ProviderError):
+        p.call("create", {"cpu": 1, "mem_gib": 1, "image": "reg.example/other:2"})
+    assert len(creates(state)) == n + 1 and mod._rebuild_gen("reg.example/other:2", []) == 0
