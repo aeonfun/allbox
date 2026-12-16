@@ -107,6 +107,10 @@ the egress proxy re-signs HTTPS with Daytona's CA, which is in the box's CA bund
 
 - A snapshot box has the snapshot's size whatever you ask; allbox switches to an image build for bigger asks. The
   first build of an image takes minutes, later creates reuse the cache.
+- Daytona caches a failed build per recipe too. A create that ends in `build_failed` counts a rebuild for that image
+  (`providers/daytona/rebuilds.json` in the state folder) and retries once with `LABEL allbox.rebuild=N` added, which
+  is a new recipe, so it builds afresh; later creates of that image use the same label. Two failures in one create
+  fail with kind `image`, and the next create builds again with the next label.
 - Lower org tiers cap a box at 4 vCPU / 8 GiB / 10 GiB and limit even open boxes to Daytona's essential-services
   list. On a higher tier set `options.tier_max = { cpu = 16, mem_gib = 32, disk_gib = 50 }` (config `max` can only
   lower caps).
