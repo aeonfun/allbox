@@ -23,7 +23,8 @@ options = { platform = "v1" }   # only for the older platform
 
 | op | how |
 |---|---|
-| create | `v2.create(image, resources=Resources(cpu=cores, memory, disk), labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work`. With `from`: `create_from_snapshot` (it takes no network policy), then `update_network_policy` and a read back before anything runs. A create call that fails after the box was made finds it by its ref label and deletes it |
+| create | `v2.create(image, resources=Resources(cpu=cores, memory, disk), user, labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work`. A registry ref image is imported first (below). A create call that fails after the box was made finds it by its ref label and deletes it |
+| create from | checks first, before any box: prefix name, the create's `install` label matching the name's, snapshot `ready` (else kind `image`). Then `create_from_snapshot` (it takes no network policy, size or user: the snapshot's own), the size checked (a box smaller than the ask is deleted, kind `size`), then `update_network_policy` and a read back before anything runs |
 | exec | `process.start(argv, cwd, env)` (env through the API's env field) and its log stream followed live (resumed from the cursor if the stream drops); guest `timeout` gives exit 124 |
 | put / get | one tar.gz through `fs.write_bytes` / `fs.read_bytes`, unpacked by a shell; `get` with `file: true` reads one file with no tar |
 | list | the listing (`iter()`), filtered on labels here; destroyed boxes left out (search lags new boxes, so it is not used) |
@@ -31,14 +32,27 @@ options = { platform = "v1" }   # only for the older platform
 | extend | `update_lifecycle_policy(timeout_seconds=life_s)`, counted from now (checked live) |
 | network | `update_network_policy` with the etag, then read back until the applied policy holds the mode |
 | url | `ports.signed_preview_link(port)` (token in the URL, `options.url_ttl_s`, default 1 h) |
+| snapshot | `sandbox.create_snapshot(name)`: memory and disk, the box keeps running. `{"id","start":true,"labels","tail"}` answers `{"snapshot","ready":false}` at once; `{"id","snapshot"}` waits (`options.snapshot_wait_s`) until the snapshot is `ready`; `{"id"}` does both and drops the snapshot on a failed wait. Same names as v1 (box8 = 8 lowercase letters and digits of the `sbx_` id) |
+| drop_snapshot | prefix names only; refuses a snapshot still saving; `snapshots.delete`, then reads back that it is gone; already gone = success |
+| list snapshots | `{"snapshots":true,"labels"}`: `snapshots.iter()`, prefix names only, labels from the name |
+| pause / resume | only with `options.persistent = true` (boxes made `persistent`): `pause` keeps memory and processes, `resume` restores them. Not declared otherwise |
 
 Network (all three checked live): `none` = `block_all`; `package` = `block_all` plus `allow_domains` (Daytona refuses
 domains without `block_all`); `open` = no policy. Create with `none` or `package` reads the applied policy back
 before it returns; a policy with CIDRs counts as not applied (CIDRs would widen any mode).
 
 Sizes: Daytona counts cores, 1 core = 2 vCPU. allbox asks `ceil(vCPU / 2)` cores (so 1 vCPU gets 2) and reports
-vCPU back. Per box up to 16 cores (32 vCPU) / 32 GiB. Default image `python-3.12-slim` (`options.image` or `--image`
-for another; boxes run as root, no `curl` in the default image).
+vCPU back. Per box up to 16 cores (32 vCPU) / 32 GiB by default (`options.tier_max` for a bigger plan). The asked
+cores are a floor (reserved and billed), not a limit: without `cpu_max` a box boots with the deployment's CPU cap and
+`nproc` says 32 whatever was asked (checked live 2026-12-16 on 2, 4 and 16 vCPU asks). `options.cpu_max = "ask"`
+gives a fixed shape (nproc = the ask); a number caps it at that many vCPU.
+
+Images: `options.image` or `--image` takes a v2 image name (`python-3.12-slim`, the default) or an `img_` id as is.
+A registry ref (anything with `/`, `:` or `@`, e.g. `ghcr.io/foundry-rs/foundry:latest`) is imported with
+`images.pull` (about 6 s, the key needs `write:images`) and its `img_` id cached per ref in
+`providers/daytona/v2-images.json` in the state folder; a cached id is read first and imported again when it is gone
+or not `ready`, and a tag (not a `@sha256:` digest) after `options.image_refresh_s`. Boxes run as `root`
+(`options.image_user`), so an image whose own user cannot make `/work` works.
 
 ### v2 options
 
@@ -47,19 +61,33 @@ for another; boxes run as root, no `curl` in the default image).
 | `platform` | `v2` | `v1` for the older platform |
 | `region` | `us` | region (`earth` = anywhere) |
 | `image` | `python-3.12-slim` | image for every box |
+| `image_user` | `root` | user boxes run as (`""` = the image's own user); not for `from` boxes |
+| `import_images` | `true` | `false` passes registry refs through unimported |
+| `image_refresh_s` | `86400` | re-import a tag ref after this long |
+| `import_timeout_s` | `900` | import wait |
+| `cpu_max` | none | `"ask"` = nproc is the ask (fixed shape); a number = at most that many vCPU; none = burst to the deployment cap |
+| `persistent` | `false` | persistent boxes: declares and allows pause / resume |
+| `tier_max` | none | `{cpu, mem_gib, disk_gib}`: per-box caps of the org's plan |
+| `snapshot_prefix` | `allbox-snap-` | names of this install's snapshots |
+| `snapshot_wait_s` | `900` | the snapshot wait's deadline |
 | `create_timeout_s` | `300` | create wait |
 | `url_ttl_s` | `3600` | signed preview URL life |
 | `package_hosts` | built-in list | replaces the `package` allow list |
+
+Key scopes: boxes need `write:sandboxes` (plus read); snapshots also `write:snapshots` (and read); registry imports
+`write:images` (and read). A key without them fails those ops with kind `auth`.
 
 The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewhere (a test environment).
 
 ### v2 gotchas
 
-- Linux boxes are not persistent: no stop, start or pause (allbox declares none). The lifetime ceiling is 24 h.
+- Linux boxes are not persistent unless `options.persistent`: no pause otherwise (allbox declares none). The
+  lifetime ceiling is 24 h. allbox always sends its own lifecycle policy, so the platform's 300 s auto pause of
+  persistent boxes does not apply.
 - Right after create the network policy can say `pending` ("waiting for a live runner") for a second or two; allbox
   waits for `applied`, up to 60 s.
 - The platform adds its own `name` label to every box.
-- Snapshots (memory snapshots on v2) are not wired up yet; use v1 for snapshot and pause.
+- A registry ref passed straight to `create` is refused (`ImageNotFoundError`): allbox imports it first.
 
 ## v1: what allbox does
 

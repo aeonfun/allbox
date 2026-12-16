@@ -220,7 +220,8 @@ CAPS_V2 = Capabilities(
     name="daytona",
     network=["none", "package", "open"],
     arch=["x64"],
-    ops=["create", "exec", "put", "get", "destroy", "list", "extend", "network", "url"],
+    ops=["create", "exec", "put", "get", "destroy", "list", "extend", "snapshot", "drop_snapshot", "network", "url"],
+    snapshots=True,
     set_network=True,
     gpu=True,
     docker=True,
@@ -235,7 +236,11 @@ CAPS_V2 = Capabilities(
     key_env=["DAYTONA_API_KEY"],
     needs=["py:daytona"],
     extra="daytona",
-    notes="Current platform (api.daytona.com). options.platform = v1 for the older app.daytona.io API.",
+    notes=(
+        "Current platform (api.daytona.com). options.platform = v1 for the older app.daytona.io API. "
+        "Snapshots need a key with write:snapshots, registry image refs write:images. "
+        "pause/resume only with options.persistent = true."
+    ),
     # www.daytona.io/pricing, checked 2026-12-09: $0.0504/vCPU-h, $0.0162/GiB-h, disk $0.000108/GiB-h past 5 GiB free
     price=Price(vcpu_hour=0.0504, gib_hour=0.0162, disk_gib_hour=0.000108),
 )
@@ -264,6 +269,38 @@ class DaytonaProvider(Provider):
             return super().call(op, req, on_output)
         except Exception as e:  # noqa: BLE001
             raise io.wrap(op, _kinded(e), self.name) from None
+
+    def prefix(self) -> str:
+        p = str(self.config.get("snapshot_prefix") or SNAP_PREFIX)
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*-", p):
+            raise ProviderError(
+                f"daytona options.snapshot_prefix {p!r}: lowercase letters, digits, -, ending in -", "bad_request"
+            )
+        return p
+
+    def snap_name(self, req: dict, box_id: str) -> str:
+        """PREFIX + install8 + folder8 + box8 + tail: a list tells this install and folder's snapshots from any
+        other's, and a save Daytona made after the caller gave up is known by the tail the caller logged."""
+        lab = req.get("labels") or {}
+        tag = "".join(f"{(str(lab.get(k) or '') + '00000000')[:8]}-" for k in ("install", "folder"))
+        tail = str(req.get("tail") or "")
+        if not re.fullmatch(r"[0-9a-f]{8}", tail):
+            tail = secrets.token_hex(4)
+        return f"{self.prefix()}{tag}{self.box_tag(box_id)}-{tail}"
+
+    def box_tag(self, box_id: str) -> str:
+        """The 8 chars of a box id a snapshot name carries."""
+        return str(box_id)[:8]
+
+    def snap_labels(self, name: str) -> dict:
+        """The install, folder and tail a snap_name carries ({} for a name with none, or not ours)."""
+        p = self.prefix()
+        if not name.startswith(p):
+            return {}
+        parts = name[len(p) :].split("-")
+        if len(parts) != 4 or "" in parts:
+            return {}
+        return {"install": parts[0], "folder": parts[1], "tail": parts[3]}
 
 
 def platform(config: dict) -> str:
@@ -661,34 +698,6 @@ class DaytonaV1(DaytonaProvider):
         ref = (self.config.get("prebuilt") or {}).get(name, "")
         return ref.strip() if isinstance(ref, str) else ""
 
-    def prefix(self) -> str:
-        p = str(self.config.get("snapshot_prefix") or SNAP_PREFIX)
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*-", p):
-            raise ProviderError(
-                f"daytona options.snapshot_prefix {p!r}: lowercase letters, digits, -, ending in -", "bad_request"
-            )
-        return p
-
-    def snap_name(self, req: dict, box_id: str) -> str:
-        """PREFIX + install8 + folder8 + box8 + tail: a list tells this install and folder's snapshots from any
-        other's, and a save Daytona made after the caller gave up is known by the tail the caller logged."""
-        lab = req.get("labels") or {}
-        tag = "".join(f"{(str(lab.get(k) or '') + '00000000')[:8]}-" for k in ("install", "folder"))
-        tail = str(req.get("tail") or "")
-        if not re.fullmatch(r"[0-9a-f]{8}", tail):
-            tail = secrets.token_hex(4)
-        return f"{self.prefix()}{tag}{str(box_id)[:8]}-{tail}"
-
-    def snap_labels(self, name: str) -> dict:
-        """The install, folder and tail a snap_name carries ({} for a name with none, or not ours)."""
-        p = self.prefix()
-        if not name.startswith(p):
-            return {}
-        parts = name[len(p) :].split("-")
-        if len(parts) != 4 or "" in parts:
-            return {}
-        return {"install": parts[0], "folder": parts[1], "tail": parts[3]}
-
     def own_snapshot(self, name: str, cpu: int, mem: int, disk: int, labels: dict | None) -> str:
         if not name.startswith(self.prefix()):
             raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "image")
@@ -844,6 +853,32 @@ class DaytonaV2(DaytonaProvider):
 
     CAPS = CAPS_V2
 
+    @property
+    def persistent(self) -> bool:
+        return bool(self.config.get("persistent"))
+
+    def capabilities(self) -> Capabilities:
+        """options.persistent adds pause and resume (only a persistent V2 box can pause). options.tier_max =
+        {cpu, mem_gib, disk_gib} sets the per-box caps to the org's plan."""
+        from dataclasses import replace
+
+        caps = self.CAPS
+        if self.persistent:
+            caps = replace(caps, pause=True, ops=[*caps.ops, "pause", "resume"])
+        tm = self.config.get("tier_max") or {}
+        if not tm:
+            return caps
+        return replace(
+            caps,
+            max_cpu=float(tm.get("cpu") or caps.max_cpu),
+            max_mem_gib=float(tm.get("mem_gib") or caps.max_mem_gib),
+            max_disk_gib=float(tm.get("disk_gib") or caps.max_disk_gib),
+        )
+
+    def box_tag(self, box_id: str) -> str:
+        """8 lowercase letters and digits of a V2 id (sbx_AbCd... has an underscore and capitals)."""
+        return (re.sub(r"[^a-z0-9]", "", str(box_id).removeprefix("sbx_").lower()) + "00000000")[:8]
+
     def client(self):
         sdk2 = _sdk2()
         return sdk2.root.Daytona(sdk2.root.DaytonaConfig(api_key=self.secret)).v2
@@ -934,15 +969,67 @@ class DaytonaV2(DaytonaProvider):
 
     # ------------------------------------------------------------ ops
 
+    def resources(self, vcpu: int, mem: int, disk: int) -> dict:
+        """Cores and GiB for Resources. options.cpu_max caps the CPU the box boots with (nproc): "ask" = the asked
+        size (a fixed shape), a number = that many vCPU (never below the ask); unset = Daytona's deployment cap,
+        so a box bursts past its guaranteed cores."""
+        cores = max(1, math.ceil(vcpu / 2))  # 1 core = 2 vCPU
+        res: dict[str, Any] = {"cpu": cores, "memory": mem}
+        cap = self.config.get("cpu_max")
+        if cap == "ask":
+            res["cpu_max"] = cores
+        elif cap not in (None, "", 0):
+            try:
+                res["cpu_max"] = max(cores, math.ceil(float(cap)) / 2)
+            except (TypeError, ValueError):
+                raise ProviderError(
+                    f'daytona options.cpu_max {cap!r}: want "ask" or a vCPU count', "bad_request"
+                ) from None
+        if disk:
+            res["disk"] = disk
+        return res
+
+    def image_id(self, d, image: str) -> str:
+        """A V2 image name or img_ id as is; a registry ref (has / : or @) imported once and reused by its img_ id.
+        The cache (state dir, per ref; a digest-pinned ref never changes) is checked with a read, and a tag is
+        imported again after options.image_refresh_s (default 86400), so a moved tag is picked up."""
+        if not _registry_ref(image) or self.config.get("import_images") is False:
+            return image
+        cache = _read_json(_images_path())
+        rec = cache.get(image) or {}
+        fresh = "@sha256:" in image or time.time() - float(rec.get("at") or 0) < float(
+            self.config.get("image_refresh_s", 86400)
+        )
+        if rec.get("id") and fresh:
+            try:
+                if str(d.images.get(rec["id"]).status).lower() == "ready":
+                    return str(rec["id"])
+            except Exception as e:  # noqa: BLE001
+                if classify(_kinded(e)) not in ("gone", "image"):
+                    raise
+        try:
+            img = d.images.pull(
+                image,
+                region=self.config.get("region", "us"),
+                timeout=float(self.config.get("import_timeout_s", 900)),
+            )
+        except Exception as e:  # noqa: BLE001
+            k = classify(_kinded(e))
+            raise ProviderError(
+                f"import of {image} failed: {e}", k if k in ("auth", "quota", "credit") else "image"
+            ) from None
+        if str(img.status).lower() != "ready":
+            raise ProviderError(f"import of {image} ended {img.status}: {getattr(img, 'error', '')}", "image")
+        cache[image] = {"id": img.id, "at": time.time()}
+        _write_json(_images_path(), cache)
+        return str(img.id)
+
     def op_create(self, req: dict) -> dict:
         mode = req.get("network") or "open"
         need_mode(self.CAPS, mode)
         vcpu = max(1, math.ceil(float(req.get("cpu") or 1)))
         mem = max(1, math.ceil(float(req.get("mem_gib") or 1)))
         disk = math.ceil(float(req.get("disk_gib") or 0))
-        res: dict[str, Any] = {"cpu": max(1, math.ceil(vcpu / 2)), "memory": mem}  # cores; 1 core = 2 vCPU
-        if disk:
-            res["disk"] = disk
         labels = io.create_labels(req)
         from ..guard import REF_LABEL
 
@@ -957,15 +1044,23 @@ class DaytonaV2(DaytonaProvider):
         d = self.client()
         sdk2 = _sdk2()
         want = self.policy(mode, req)
+        snap = str(req.get("from") or "")
+        if snap:  # checked before the create: no box waits on a snapshot still saving or another install's
+            self.own_snapshot(d, snap, req.get("labels"))
+        else:
+            image = self.image_id(d, req.get("image") or self.config.get("image") or V2_IMAGE)
         try:
-            if req.get("from"):  # create_from_snapshot takes no network_policy: it is set right after, below
-                sb = d.create_from_snapshot(str(req["from"]), **kw)
+            if snap:  # create_from_snapshot takes no network_policy, size or user: the snapshot's own
+                sb = d.create_from_snapshot(snap, **kw)
             else:
                 if mode != "open":
                     kw["network_policy"] = want
-                sb = d.create(
-                    req.get("image") or self.config.get("image") or V2_IMAGE, resources=sdk2.v2.Resources(**res), **kw
-                )
+                user = self.config.get("image_user", "root")  # an image whose user cannot make /work runs as root
+                if user:
+                    kw["user"] = str(user)
+                if self.persistent:
+                    kw["persistent"] = True
+                sb = d.create(image, resources=sdk2.v2.Resources(**self.resources(vcpu, mem, disk)), **kw)
         except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
             made = self._find_ref(d, labels[REF_LABEL])
             if made is not None:
@@ -974,10 +1069,14 @@ class DaytonaV2(DaytonaProvider):
         try:
             sb.wait(until="started", timeout=120)
             sb.refresh_data()  # the create answer may lack the resources given
-            if req.get("from") and mode != "open":
+            if snap and (_num(sb.cpu) * 2 < vcpu or _num(sb.memory) < mem):
+                raise ProviderError(
+                    f"snapshot box is {_num(sb.cpu) * 2} vCPU / {_num(sb.memory)} GiB, asked {vcpu}/{mem}", "size"
+                )
+            if snap and mode != "open":
                 info = sb.get_network_policy()
                 sb.update_network_policy(network_policy=want, if_match=info.etag)
-            if mode != "open" or req.get("from"):
+            if mode != "open" or snap:
                 self.check_policy(sb, mode, want)
             code, _, err = self.sh(sb, io.MKWORK, 60)
             if code:
@@ -1059,6 +1158,8 @@ class DaytonaV2(DaytonaProvider):
         return {}
 
     def op_list(self, req: dict) -> dict:
+        if req.get("snapshots"):
+            return self.list_snapshots(io.labels_of(req))
         want = io.labels_of(req)
         boxes = []
         for sb in self.client().iter():  # the listing, not search (search lags new boxes)
@@ -1098,6 +1199,141 @@ class DaytonaV2(DaytonaProvider):
             int(req["port"]), expires_in_seconds=int(self.config.get("url_ttl_s", 3600))
         )
         return {"url": link.url}
+
+    # ------------------------------------------------------------ snapshots (memory and disk; key needs write:snapshots)
+
+    def own_snapshot(self, d, name: str, labels: dict | None) -> str:
+        if not name.startswith(self.prefix()):
+            raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "image")
+        want = str((labels or {}).get("install") or "")[:8]
+        if want and self.snap_labels(name).get("install") != want:
+            raise ProviderError(f"snapshot {name!r} is not this install's", "image")
+        st = self.snap_state(d, name)
+        if st != "ready":
+            raise ProviderError(f"snapshot {name} is {st}, not ready (still saving, or broken)", "image")
+        return name
+
+    def snap_state(self, d, name: str) -> str:
+        try:
+            return str(d.snapshots.get(name).status).lower()
+        except Exception as e:  # noqa: BLE001
+            if classify(_kinded(e)) not in ("outage", "rate", "gone"):
+                raise
+            return "not listed yet"
+
+    def op_snapshot(self, req: dict) -> dict:
+        """{"id", "start": true} asks and answers at once (ready false); {"id", "snapshot": NAME} waits; {"id"}
+        both, dropping the snapshot on a failed wait. The box keeps running."""
+        if req.get("snapshot"):
+            name = str(req["snapshot"])
+            if not name.startswith(self.prefix()):
+                raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "bad_request")
+            return self.save_wait(name)
+        sb = self.box(str(req["id"]))
+        name = self.snap_name(req, sb.id)
+        sb.create_snapshot(name)
+        if req.get("start"):
+            return {"snapshot": name, "ready": False}
+        try:
+            return self.save_wait(name)
+        except BaseException:
+            try:
+                self.op_drop_snapshot({"snapshot": name})
+            except Exception:  # noqa: BLE001 - best effort; a snapshot list finds it by its name
+                pass
+            raise
+
+    def save_wait(self, name: str) -> dict:
+        limit = float(self.config.get("snapshot_wait_s", 900))
+        d, deadline, last = self.client(), self.clock() + limit, ""
+        while self.clock() < deadline:
+            last = self.snap_state(d, name)
+            if last == "ready":
+                return {"snapshot": name, "ready": True}
+            if last in ("failed", "error"):
+                break
+            self.sleep(2)
+        raise ProviderError(f"snapshot {name} is {last or 'unknown'} after {int(limit)}s, not ready")
+
+    def op_drop_snapshot(self, req: dict) -> dict:
+        name = str(req.get("snapshot") or "")
+        if not name.startswith(self.prefix()):
+            raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "bad_request")
+        d = self.client()
+        st = self.snap_state(d, name)
+        if st == "not listed yet":
+            return {}
+        if st not in ("ready", "failed", "error"):
+            raise ProviderError(f"snapshot {name} is still saving ({st}); drop it once saved", "other")
+        try:
+            d.snapshots.delete(name)
+        except Exception as e:  # noqa: BLE001
+            if classify(_kinded(e)) != "gone":
+                raise
+        st = self.snap_state(d, name)
+        if st not in ("not listed yet", "deleting", "deleted", "destroying", "destroyed"):
+            raise ProviderError(f"snapshot {name} is still {st} after its delete", "other")
+        return {}
+
+    def list_snapshots(self, want: dict) -> dict:
+        keys_ = {k: v for k, v in want.items() if k in ("install", "folder", "tail")}
+        out = []
+        for s in self.client().snapshots.iter():
+            name = str(s.name)
+            if not name.startswith(self.prefix()):
+                continue
+            lab = self.snap_labels(name)
+            if any(lab.get(k) != str(v)[:8] for k, v in keys_.items()):
+                continue
+            out.append({"name": name, "created": _iso(s.created_at), "state": str(s.status).lower(), "labels": lab})
+        return {"snapshots": out}
+
+    # ------------------------------------------------------------ pause (persistent boxes only)
+
+    def op_pause(self, req: dict) -> dict:
+        self.need_persistent("pause")
+        self.box(str(req["id"])).pause(timeout=120)  # memory and processes kept
+        return {}
+
+    def op_resume(self, req: dict) -> dict:
+        self.need_persistent("resume")
+        self.box(str(req["id"])).resume(timeout=120)
+        return {}
+
+    def need_persistent(self, op: str) -> None:
+        if not self.persistent:
+            raise ProviderError(
+                f"daytona: {op} needs options.persistent = true (a V2 box must be persistent)", "unsupported"
+            )
+
+
+def _registry_ref(image: str) -> bool:
+    """A registry ref (python:3.12-slim, ghcr.io/x/y) rather than a V2 image name or img_ id."""
+    return not image.startswith("img_") and any(c in image for c in "/:@")
+
+
+def _images_path():
+    from .. import config
+
+    return config.state_dir() / "providers" / "daytona" / "v2-images.json"
+
+
+def _read_json(path) -> dict:
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _write_json(path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:  # noqa: S110 - unsaved, the next create imports again (Daytona dedupes nothing, ~6 s)
+        pass
 
 
 def _policy_mode(got, want: dict) -> bool:

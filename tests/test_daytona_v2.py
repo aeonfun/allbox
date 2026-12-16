@@ -40,6 +40,7 @@ def frame(channel, data):
 
 def make_sdk():
     state = {"boxes": {}, "calls": [], "files": {}, "n": 0, "answer": None, "policy_lag": 0, "drop_stream": 0}
+    state.update(snaps={}, snap_status="pending", snap_ready_after=1, images={}, pull_status="ready")
 
     class Handle:
         def __init__(self, argv, cwd, env):
@@ -112,12 +113,60 @@ def make_sdk():
             state["calls"].append(("policy", network_policy, if_match))
             self.rec["policy"] = types.SimpleNamespace(**network_policy)
 
+        def create_snapshot(self, name):
+            state["calls"].append(("create_snapshot", self.id, name))
+            state["snaps"][name] = {"status": state["snap_status"], "box": self.id}
+            return types.SimpleNamespace(name=name, status=state["snap_status"])
+
+        def pause(self, timeout=60):
+            state["calls"].append(("pause", self.id))
+            self.rec["state"] = "paused"
+
+        def resume(self, timeout=60):
+            state["calls"].append(("resume", self.id))
+            self.rec["state"] = "started"
+
         def update_lifecycle_policy(self, timeout_seconds=None, on_timeout=None):
             state["calls"].append(("lifecycle", timeout_seconds))
             at = datetime.fromisoformat(self.rec["created_at"]) + timedelta(seconds=timeout_seconds)
             return types.SimpleNamespace(timeout_at=at)
 
+    class Snapshots:
+        def get(self, name, wait=None, timeout=None):
+            if name not in state["snaps"]:
+                raise NotFoundError(f"snapshot {name} not found")
+            rec = state["snaps"][name]
+            if rec["status"] == "pending" and state["snap_ready_after"] is not None:
+                state["snap_ready_after"] -= 1
+                if state["snap_ready_after"] < 0:
+                    rec["status"] = "ready"
+            return types.SimpleNamespace(name=name, status=rec["status"], created_at="2026-12-16T00:00:00Z")
+
+        def delete(self, name):
+            state["calls"].append(("drop", name))
+            state["snaps"].pop(name, None)
+
+        def iter(self):
+            return iter(
+                [types.SimpleNamespace(name=n, status=r["status"], created_at="t") for n, r in state["snaps"].items()]
+            )
+
+    class Images:
+        def get(self, iid):
+            if iid not in state["images"]:
+                raise NotFoundError(f"image {iid} not found")
+            return types.SimpleNamespace(id=iid, status=state["images"][iid])
+
+        def pull(self, ref, region=None, timeout=None):
+            state["calls"].append(("pull", ref, region))
+            iid = f"img_{len(state['images']) + 1}"
+            state["images"][iid] = state["pull_status"]
+            return types.SimpleNamespace(id=iid, status=state["pull_status"], error="boom")
+
     class Client:
+        snapshots = Snapshots()
+        images = Images()
+
         def create(self, image=None, **kw):
             state["calls"].append(("create", image, kw))
             return self._add(kw)
@@ -232,9 +281,109 @@ def test_create_deletes_box_when_policy_not_applied(fake, monkeypatch):
     assert ("delete", "sb-1") in fake["calls"]
 
 
+SNAP = "allbox-snap-inst0001-fold0001-sb100000-0a1b2c3d"
+
+
 def test_create_from_snapshot(fake):
-    prov().call("create", create_req(**{"from": "snap-1"}))
-    assert fake["calls"][0][0] == "create_from_snapshot" and fake["calls"][0][1] == "snap-1"
+    fake["snaps"][SNAP] = {"status": "ready"}
+    prov().call("create", create_req(**{"from": SNAP}))
+    made = [c for c in fake["calls"] if c[0] == "create_from_snapshot"]
+    assert made[0][1] == SNAP and "user" not in made[0][2] and "resources" not in made[0][2]
+
+
+def test_create_from_snapshot_checks_first(fake):
+    fake["snaps"][SNAP] = {"status": "pending"}
+    for name, kind in (("snap-1", "image"), (SNAP, "image"), ("allbox-snap-nope", "image")):
+        with pytest.raises(ProviderError) as e:
+            prov().call("create", create_req(**{"from": name}))
+        assert e.value.kind == kind
+    fake["snaps"][SNAP] = {"status": "ready"}
+    with pytest.raises(ProviderError, match="not this install"):
+        prov().call("create", create_req(**{"from": SNAP}, labels={"install": "other123"}))
+    assert not [c for c in fake["calls"] if c[0].startswith("create")]  # no box made
+
+
+def test_create_from_snapshot_too_small_is_deleted(fake):
+    fake["snaps"][SNAP] = {"status": "ready"}
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", create_req(**{"from": SNAP}, cpu=8, mem_gib=16))
+    assert e.value.kind == "size" and ("delete", "sb-1") in fake["calls"]
+
+
+def test_create_user_persistent_cpu_max(fake):
+    prov().call("create", create_req(cpu=4))
+    kw = fake["calls"][0][2]
+    assert kw["user"] == "root" and "persistent" not in kw and "cpu_max" not in kw["resources"]
+    prov(image_user="", persistent=True, cpu_max="ask").call("create", create_req(cpu=4))
+    kw = [c for c in fake["calls"] if c[0] == "create"][1][2]
+    assert "user" not in kw and kw["persistent"] is True and kw["resources"]["cpu_max"] == 2
+    prov(cpu_max=16).call("create", create_req(cpu=4))
+    assert [c for c in fake["calls"] if c[0] == "create"][2][2]["resources"]["cpu_max"] == 8
+    with pytest.raises(ProviderError):
+        prov(cpu_max="lots").call("create", create_req())
+
+
+def test_registry_image_imported_once(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "_images_path", lambda: tmp_path / "v2-images.json")
+    prov().call("create", create_req(image="ghcr.io/foundry-rs/foundry:latest"))
+    prov().call("create", create_req(image="ghcr.io/foundry-rs/foundry:latest"))
+    pulls = [c for c in fake["calls"] if c[0] == "pull"]
+    creates = [c for c in fake["calls"] if c[0] == "create"]
+    assert len(pulls) == 1 and creates[0][1] == creates[1][1] == "img_1"
+    fake["images"]["img_1"] = "failed"  # the cached image is gone bad: imported again
+    prov().call("create", create_req(image="ghcr.io/foundry-rs/foundry:latest"))
+    assert len([c for c in fake["calls"] if c[0] == "pull"]) == 2
+    prov().call("create", create_req(image="python-3.12-slim"))  # a V2 name: no import
+    assert len([c for c in fake["calls"] if c[0] == "pull"]) == 2
+    fake["pull_status"] = "failed"
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", create_req(image="python:3.11-slim"))
+    assert e.value.kind == "image"
+
+
+def test_snapshot_start_wait_drop_list(fake):
+    p = prov()
+    sid = p.call("create", create_req())["id"]
+    lab = {"install": "inst0001", "folder": "fold0001"}
+    got = p.call("snapshot", {"id": sid, "start": True, "labels": lab, "tail": "0a1b2c3d"})
+    name = got["snapshot"]
+    assert got["ready"] is False and name == "allbox-snap-inst0001-fold0001-sb100000-0a1b2c3d"
+    with pytest.raises(ProviderError, match="still saving"):
+        p.call("drop_snapshot", {"snapshot": name})
+    assert p.call("snapshot", {"id": sid, "snapshot": name}) == {"snapshot": name, "ready": True}
+    listed = p.call("list", {"snapshots": True, "labels": {"install": "inst0001"}})["snapshots"]
+    assert [s["name"] for s in listed] == [name] and listed[0]["labels"]["tail"] == "0a1b2c3d"
+    assert p.call("list", {"snapshots": True, "labels": {"install": "zzzz"}})["snapshots"] == []
+    assert p.call("drop_snapshot", {"snapshot": name}) == {} and name not in fake["snaps"]
+    assert p.call("drop_snapshot", {"snapshot": name}) == {}  # already gone
+    with pytest.raises(ProviderError):
+        p.call("drop_snapshot", {"snapshot": "someone-elses"})
+
+
+def test_snapshot_one_call_drops_on_failure(fake):
+    p = prov(snapshot_wait_s=10)
+    p.clock = iter(range(0, 1000, 3)).__next__
+    sid = p.call("create", create_req())["id"]
+    assert p.call("snapshot", {"id": sid})["ready"] is True
+    fake["snap_status"], fake["snap_ready_after"] = "failed", None
+    with pytest.raises(ProviderError):
+        p.call("snapshot", {"id": sid})
+    assert [c for c in fake["calls"] if c[0] == "drop"]
+
+
+def test_pause_only_when_persistent(fake):
+    assert "snapshot" in prov().capabilities().ops and prov().capabilities().snapshots
+    assert "pause" not in prov().capabilities().ops
+    with pytest.raises(ProviderError) as e:
+        prov().call("pause", {"id": "sb-1"})
+    assert e.value.kind == "unsupported"
+    p = prov(persistent=True)
+    assert {"pause", "resume"} <= set(p.capabilities().ops) and p.capabilities().pause
+    sid = p.call("create", create_req())["id"]
+    p.call("pause", {"id": sid})
+    p.call("resume", {"id": sid})
+    assert ("pause", sid) in fake["calls"] and ("resume", sid) in fake["calls"]
+    assert prov(tier_max={"cpu": 64, "mem_gib": 32}).capabilities().max_cpu == 64
 
 
 def test_exec_stream_timeout_cwd_env(fake):
@@ -335,7 +484,8 @@ def test_errors_kinds_scrubbed(fake, monkeypatch):
 
 
 def test_create_from_snapshot_applies_closed_network(fake):
-    out = prov().call("create", create_req(network="none", **{"from": "snap-1"}))
+    fake["snaps"][SNAP] = {"status": "ready"}
+    out = prov().call("create", create_req(network="none", **{"from": SNAP}))
     pol = [c for c in fake["calls"] if c[0] == "policy"]
     assert pol and pol[0][1]["block_all"] is True and pol[0][2] == "e1"
     assert ("delete", out["id"]) not in fake["calls"]
@@ -399,7 +549,9 @@ def test_real_sdk_call_shapes(fake):
     from daytona.v2._sync.daytona import Daytona as RealClient
 
     prov().call("create", create_req(network="package", hosts=["a.example"], disk_gib=5))
-    prov().call("create", create_req(**{"from": "snap-1"}))
+    fake["snaps"][SNAP] = {"status": "ready"}
+    prov().call("create", create_req(**{"from": SNAP}))
+    prov(persistent=True, cpu_max="ask").call("create", create_req(cpu=4))
     p = prov()
     sid = p.call("create", create_req())["id"]
     p.call("exec", {"id": sid, "cmd": "true", "cwd": "/work", "env": {"A": "1"}, "timeout_s": 5})
@@ -426,7 +578,18 @@ def test_real_sdk_call_shapes(fake):
     inspect.signature(real.ProcessHandle.kill).bind(None, signal="KILL")
     inspect.signature(real.PortsService.signed_preview_link).bind(None, 8080, expires_in_seconds=3600)
     inspect.signature(real.Sandbox.wait).bind(None, until="started", timeout=120)
-    inspect.signature(real.Resources).bind(cpu=1, memory=1, disk=5)
+    inspect.signature(real.Resources).bind(cpu=1, cpu_max=2, memory=1, disk=5)
+    inspect.signature(real.Sandbox.create_snapshot).bind(None, "allbox-snap-x")
+    inspect.signature(real.Sandbox.pause).bind(None, timeout=120)
+    inspect.signature(real.Sandbox.resume).bind(None, timeout=120)
+    from daytona.v2._sync.services import ImagesService, SnapshotsService
+
+    inspect.signature(SnapshotsService.get).bind(None, "allbox-snap-x")
+    inspect.signature(SnapshotsService.delete).bind(None, "allbox-snap-x")
+    inspect.signature(SnapshotsService.iter).bind(None)
+    inspect.signature(ImagesService.get).bind(None, "img_1")
+    inspect.signature(ImagesService.pull).bind(None, "python:3.12-slim", region="us", timeout=900.0)
+    assert {"snapshots", "images"} <= set(dir(RealClient))
 
 
 def test_put_uses_cache_and_put_never(fake, tmp_path):
