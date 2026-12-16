@@ -330,11 +330,14 @@ def test_registry_image_imported_once(fake, tmp_path, monkeypatch):
     pulls = [c for c in fake["calls"] if c[0] == "pull"]
     creates = [c for c in fake["calls"] if c[0] == "create"]
     assert len(pulls) == 1 and creates[0][1] == creates[1][1] == "img_1"
+    assert pulls[0][2] is None  # a region group (`us`) is refused for an image: the server picks one
     fake["images"]["img_1"] = "failed"  # the cached image is gone bad: imported again
     prov().call("create", create_req(image="ghcr.io/foundry-rs/foundry:latest"))
     assert len([c for c in fake["calls"] if c[0] == "pull"]) == 2
     prov().call("create", create_req(image="python-3.12-slim"))  # a V2 name: no import
     assert len([c for c in fake["calls"] if c[0] == "pull"]) == 2
+    prov(image_region="us-east-ash-1").call("create", create_req(image="python:3.10-slim"))
+    assert [c for c in fake["calls"] if c[0] == "pull"][-1][2] == "us-east-ash-1"
     fake["pull_status"] = "failed"
     with pytest.raises(ProviderError) as e:
         prov().call("create", create_req(image="python:3.11-slim"))
@@ -588,7 +591,7 @@ def test_real_sdk_call_shapes(fake):
     inspect.signature(SnapshotsService.delete).bind(None, "allbox-snap-x")
     inspect.signature(SnapshotsService.iter).bind(None)
     inspect.signature(ImagesService.get).bind(None, "img_1")
-    inspect.signature(ImagesService.pull).bind(None, "python:3.12-slim", region="us", timeout=900.0)
+    inspect.signature(ImagesService.pull).bind(None, "python:3.12-slim", region=None, timeout=900.0)
     assert {"snapshots", "images"} <= set(dir(RealClient))
 
 

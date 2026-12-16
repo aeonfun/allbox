@@ -65,6 +65,7 @@ or not `ready`, and a tag (not a `@sha256:` digest) after `options.image_refresh
 | `import_images` | `true` | `false` passes registry refs through unimported |
 | `image_refresh_s` | `86400` | re-import a tag ref after this long |
 | `import_timeout_s` | `900` | import wait |
+| `image_region` | none | region an import lands in: one region such as `us-east-ash-1`, not a group like `us` (refused "too broad"); none = the server's pick |
 | `cpu_max` | none | `"ask"` = nproc is the ask (fixed shape); a number = at most that many vCPU; none = burst to the deployment cap |
 | `persistent` | `false` | persistent boxes: declares and allows pause / resume |
 | `tier_max` | none | `{cpu, mem_gib, disk_gib}`: per-box caps of the org's plan |
@@ -95,6 +96,11 @@ The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewher
 - Live 2026-12-16: create 1.3 to 3 s, snapshot ready in under 10 s (memory 185 MB), create from snapshot 5.2 s with
   files and running processes kept, pause 4 to 6 s, resume 2.4 to 2.9 s, registry import about 6 s.
 - A registry ref passed straight to `create` is refused (`ImageNotFoundError`): allbox imports it first.
+- An import with `region="us"` is refused "too broad for an image": allbox passes `image_region` (unset = the
+  server's pick, us-east-ash-1), and `us` boxes create from it. Re-importing a ref already held returns the same
+  anonymous image at once (idle expiry 1 h). Live 2026-12-16 with full-scope keys on both orgs: import + create 1.3
+  to 10 s (unblob by digest 9.6 to 10.3 s), snapshot ready 2.4 to 2.6 s, create from it 5.1 to 5.3 s with file and
+  process kept, snapshot and image drops gone on read back.
 
 ## v1: what allbox does
 

@@ -1010,9 +1010,11 @@ class DaytonaV2(DaytonaProvider):
                 if classify(_kinded(e)) not in ("gone", "image"):
                     raise
         try:
+            # an image takes one region, not a group: `us` is refused "too broad" (live 2026-12-16); unset = the
+            # server's pick (us-east-ash-1), which `us` boxes create from
             img = d.images.pull(
                 image,
-                region=self.config.get("region", "us"),
+                region=self.config.get("image_region") or None,
                 timeout=float(self.config.get("import_timeout_s", 900)),
             )
         except Exception as e:  # noqa: BLE001
