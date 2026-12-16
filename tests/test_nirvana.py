@@ -21,6 +21,8 @@ class Cloud:
         self.rules: dict[str, dict] = {}
         self.ids = itertools.count(1)
         self.fail_delete_vpc = 0
+        self.types: dict[str, list] = {}  # region -> instance types (default list when not set)
+        self.full: set[str] = set()  # regions whose VM POST answers 409 no capacity
 
     def op(self, rid, kind="vm"):
         return 200, {"id": f"op-{next(self.ids)}", "status": "done", "resource_id": rid, "kind": kind}
@@ -30,6 +32,8 @@ class Cloud:
         if p == "/projects":
             return 200, {"items": [{"id": "proj-1", "name": "Default"}]}
         if p == "/instance_types":
+            if q.get("region") in self.types:
+                return 200, {"items": self.types[q["region"]]}
             return 200, {
                 "items": [
                     {"name": "n1-highcpu-2", "vcpu": 2, "memory_gb": 4, "available": True},
@@ -40,13 +44,16 @@ class Cloud:
         if p == "/compute/vms/os_images":
             return 200, {"items": [{"name": "ubuntu-noble-2026-01-01"}, {"name": "ubuntu-noble-2026-06-01"}]}
         if p == "/networking/vpcs" and method == "GET":
-            return 200, {"items": list(self.vpcs.values())}
+            return 200, {
+                "items": [v for v in self.vpcs.values() if v.get("region", q.get("region")) == q.get("region")]
+            }
         if p == "/networking/vpcs" and method == "POST":
             vid = f"vpc-{next(self.ids)}"
             self.vpcs[vid] = {
                 "id": vid,
                 "name": body["name"],
                 "tags": body["tags"],
+                "region": body["region"],
                 "status": "ready",
                 "subnet": {"id": "sub-" + vid, "cidr": "10.0.0.0/24"},
             }
@@ -73,14 +80,18 @@ class Cloud:
                 self.rules.pop(parts[5], None)
                 return self.op(parts[5], "rule")
         if p == "/compute/vms" and method == "GET":
-            return 200, {"items": list(self.vms.values()), "pagination": {}}
+            rows = [v for v in self.vms.values() if v.get("region", q.get("region")) == q.get("region")]
+            return 200, {"items": rows, "pagination": {}}
         if p == "/compute/vms" and method == "POST":
+            if body["region"] in self.full:
+                return 409, {"message": f"insufficient capacity for {body['instance_type']} in {body['region']}"}
             vid = f"vm-{next(self.ids)}"
             vpc = next(v for v in self.vpcs.values() if v["subnet"].get("id") == body["subnet_id"])
             self.vms[vid] = {
                 "id": vid,
                 "name": body["name"],
                 "tags": body["tags"],
+                "region": body["region"],
                 "status": "ready",
                 "public_ip": "203.0.113.9",
                 "private_ip": "10.0.0.5",
@@ -387,7 +398,98 @@ def test_reaper_option_spawns_detached_reaper_and_reap_deletes(prov, monkeypatch
     assert out["id"] not in prov.cloud.vms
 
 
-def test_caps_allow_highcpu_48():
-    # n1-highcpu-48 (48 vCPU / 96 GB) is on sale in us-sva-2 since 2026-12-11
+def test_caps_follow_the_types_on_sale():
+    # biggest on sale in us-sva-2 (2026-12-16): n1-highcpu-96, n1-standard-128 (128/512), n1-highmem-64
     c = N.NirvanaProvider.CAPS
-    assert (c.max_cpu, c.max_mem_gib) == (48, 128)
+    assert (c.max_cpu, c.max_mem_gib) == (128, 512)
+
+
+def _t(name, cpu, mem, available=True):
+    return {"name": name, "vcpu": cpu, "memory_gb": mem, "available": available}
+
+
+SVA = [_t("n1-highcpu-2", 2, 4), _t("n1-highcpu-16", 16, 32, False)]
+WDC = [_t("n1-highcpu-2", 2, 4), _t("n1-highcpu-16", 16, 32)]
+
+
+def test_regions_next_region_when_no_type_fits(prov):
+    prov.config = {"regions": ["us-sva-2", "us-wdc-1"]}
+    prov.cloud.types = {"us-sva-2": SVA, "us-wdc-1": WDC}
+    out = prov.call("create", {"cpu": 16, "mem_gib": 32, "labels": LABELS})
+    post = prov.http.find("POST", "/compute/vms")[0]["body"]
+    assert post["region"] == "us-wdc-1" and post["instance_type"] == "n1-highcpu-16" and out["cpu"] == 16
+    assert [v["region"] for v in prov.cloud.vpcs.values()] == ["us-wdc-1"]  # VPC made in that region only
+    # a small ask stays in the first region; list covers both
+    small = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert prov.cloud.vms[small["id"]]["region"] == "us-sva-2"
+    assert {b["id"] for b in prov.call("list", {})["boxes"]} == {out["id"], small["id"]}
+    prov.call("destroy", {"id": out["id"]})
+    assert [v["region"] for v in prov.cloud.vpcs.values()] == ["us-sva-2"]  # wdc VPC went with its last VM
+
+
+def test_regions_next_region_on_capacity_refusal(prov):
+    prov.config = {"regions": ["us-sva-2", "us-wdc-1"]}
+    prov.cloud.full = {"us-sva-2"}
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert [c["body"]["region"] for c in prov.http.find("POST", "/compute/vms")] == ["us-sva-2", "us-wdc-1"]
+    assert prov.cloud.vms[out["id"]]["region"] == "us-wdc-1"
+
+
+def test_regions_none_fits_is_size_and_leaves_nothing(prov):
+    prov.config = {"regions": ["us-sva-2", "us-wdc-1"]}
+    prov.cloud.types = {"us-sva-2": SVA, "us-wdc-1": SVA}
+    with pytest.raises(ProviderError) as e:
+        prov.call("create", {"cpu": 16, "mem_gib": 32, "labels": LABELS})
+    assert e.value.kind == "size" and "us-sva-2" in str(e.value) and "us-wdc-1" in str(e.value)
+    assert prov.cloud.vms == {} and not prov.http.find("POST", "/compute/vms")
+    from allbox.providers._remote import state
+
+    assert not list((state("nirvana") / "keys").glob("*/id_ed25519"))  # no key left behind
+
+
+def test_last_region_capacity_refusal_raises(prov):
+    prov.cloud.full = {"us-sva-2"}
+    with pytest.raises(ProviderError):
+        prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert prov.cloud.vms == {}
+
+
+def test_keep_vpc_per_region(prov):
+    prov.config = {"regions": ["us-sva-2", "us-wdc-1"], "keep_vpc": ["us-sva-2"]}
+    prov.cloud.types = {"us-sva-2": SVA, "us-wdc-1": WDC}
+    a = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    b = prov.call("create", {"cpu": 16, "mem_gib": 32, "labels": LABELS})
+    prov.call("destroy", {"id": a["id"]})
+    prov.call("destroy", {"id": b["id"]})
+    assert [v["region"] for v in prov.cloud.vpcs.values()] == ["us-sva-2"]  # kept there, dropped in wdc
+
+
+def test_ready_check_timeout_is_retried_until_ready_s(prov):
+    tries = []
+
+    def slow_once(argv, timeout, on_output=None, stdin=None, stdout_file=None):
+        if "cloud-init status" in argv[-1]:
+            tries.append(timeout)
+            if len(tries) == 1:
+                return 124, b"", b"timed out"
+        return 0, b"", b""
+
+    prov.ssh_runner = staticmethod(slow_once)
+    out = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert len(tries) == 2 and out["id"] in prov.cloud.vms  # one 240 s try ran out: tried again, not failed
+    assert all(30 <= t <= 240 for t in tries)
+
+
+def test_ready_check_timeout_past_ready_s_fails_and_deletes(prov):
+    prov.config = {"ready_s": 1}
+
+    def always_slow(argv, timeout, on_output=None, stdin=None, stdout_file=None):
+        if "cloud-init status" in argv[-1]:
+            __import__("time").sleep(1.1)  # past the deadline
+            return 124, b"", b"timed out"
+        return 0, b"", b""
+
+    prov.ssh_runner = staticmethod(always_slow)
+    with pytest.raises(ProviderError) as e:
+        prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert "exit 124" in str(e.value) and prov.cloud.vms == {}

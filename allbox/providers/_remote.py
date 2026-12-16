@@ -398,15 +398,21 @@ class Ssh:
         return {}
 
 
-def wait_ssh(s: Ssh, deadline: float, ready_cmd: str, alive=None, sleep=time.sleep) -> None:
-    """Retry ready_cmd over ssh until it exits 0 (sshd comes up some seconds after the VM)."""
+def wait_ssh(
+    s: Ssh, deadline: float, ready_cmd: str, alive=None, sleep=time.sleep, retry_timeout: bool = False
+) -> None:
+    """Retry ready_cmd over ssh until it exits 0 (sshd comes up some seconds after the VM).
+    retry_timeout: a try that hits its own 240 s limit (exit 124) is tried again until the deadline too,
+    each try cut to the time left (at least 30 s), instead of failing the create."""
     last = b""
     while True:
-        code, _, err = s.run(ready_cmd, 240)
+        limit = max(30.0, min(240.0, deadline - time.time())) if retry_timeout else 240
+        code, _, err = s.run(ready_cmd, limit)
         if code == 0:
             return
         last = err
-        if code != 255 or time.time() > deadline:
+        again = code == 255 or (retry_timeout and code == 124)
+        if not again or time.time() > deadline:
             raise ProviderError(
                 keys.scrub(
                     f"box at {s.host} not usable over ssh (exit {code}): {last.decode('utf-8', 'replace')[-300:]}"
