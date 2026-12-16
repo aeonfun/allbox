@@ -42,7 +42,7 @@ allbox rm tb1                                             # stops the Testbox
 
 - Testboxes bill as normal runner minutes: $0.004 per minute for a 2 vCPU x64 runner (list), billed per minute
   rounded up. ARM about 0.625x, Windows 2x, macOS much more. 3,000 free 2 vCPU x64 minutes per org per month.
-- Size follows the workflow's runner label (allbox default cap 2 vCPU / 7 GiB; set config `max` to match).
+- Size follows the workflow's runner label (allbox default cap 2 vCPU / 7 GiB). For several sizes keep one Testbox workflow per label (`blacksmith-testbox-<N>vcpu.yml`) and set option `max_label` (e.g. `blacksmith-16vcpu-ubuntu-2404`): create picks the smallest label that fits. `testbox warmup` can not pass workflow inputs, so one workflow can not switch `runs-on`.
 - Life is the workflow's `timeout-minutes` (allbox caps it at 2 h).
 
 ## Gotchas

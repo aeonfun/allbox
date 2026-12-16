@@ -1339,5 +1339,14 @@
   ],
   "source": "live test 2026-12-16 (ready check hit its 240 s cap)",
   "status": "done"
+ },
+ {
+  "id": "blacksmith.labels",
+  "feature": "options.max_label / options.workflows: one Testbox workflow per runner label, create picks the smallest label that fits (x64 or arm64), caps follow the biggest label",
+  "providers": [
+   "blacksmith"
+  ],
+  "source": "docs.blacksmith.sh runner sizes + testbox CLI flags (2026-12-16)",
+  "status": "done"
  }
 ]
