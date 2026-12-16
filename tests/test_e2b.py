@@ -181,6 +181,7 @@ def fake(monkeypatch):
 
     sdk.Sandbox.get_info = get_info
     monkeypatch.setattr(mod, "_sdk", lambda: sdk)
+    monkeypatch.setattr(mod, "host_ipv4", lambda h: [] if h.startswith("nores") else ["203.0.113.7"])
     keys.remember(KEY)
     return sdk, state
 
@@ -212,6 +213,46 @@ def test_create_shapes_and_network(fake):
     assert "pypi.org" in net["allow_out"] and "example.org" in net["allow_out"] and net["deny_out"] == ["0.0.0.0/0"]
     p.call("create", {"cpu": 1, "mem_gib": 0.5, "network": "open"})
     assert "network" not in creates(state)[2] and "allow_internet_access" not in creates(state)[2]
+
+
+def test_package_closes_the_dns_server_path(fake):
+    """E2B allows all traffic to its DNS servers (8.8.8.8 by default) on a box whose allow_out names a domain:
+    package sends dns_servers [] and pins the allowed names in /etc/hosts as root instead."""
+    _, state = fake
+    p = prov(package_hosts=["pypi.org", "*.wild.example", "nores.example"])
+    p.call("create", {"cpu": 1, "mem_gib": 0.5, "network": "package"})
+    net = creates(state)[0]["network"]
+    assert net["dns_servers"] == [] and net["deny_out"] == ["0.0.0.0/0"]
+    pins = [c for c in state["calls"] if c[0] == "run" and "/etc/hosts" in c[1]]
+    assert len(pins) == 1 and pins[0][2]["user"] == "root"
+    cmd = pins[0][1]
+    assert "203.0.113.7 pypi.org # allbox-pin" in cmd and "wild.example" not in cmd and "nores.example" not in cmd
+    assert "nameserver 127.0.0.1" in cmd and "> /etc/resolv.conf" in cmd
+    # an own resolver: only it is allowed and resolv.conf points at it
+    prov(package_dns_servers=["10.9.8.7"]).call("create", {"cpu": 1, "mem_gib": 0.5, "network": "package"})
+    assert creates(state)[1]["network"]["dns_servers"] == ["10.9.8.7"]
+    assert "nameserver 10.9.8.7" in [c for c in state["calls"] if c[0] == "run" and "/etc/hosts" in c[1]][-1][1]
+    # none and open never pin
+    n = len([c for c in state["calls"] if c[0] == "run" and "/etc/hosts" in c[1]])
+    p.call("create", {"cpu": 1, "mem_gib": 0.5, "network": "open"})
+    p.call("create", {"cpu": 1, "mem_gib": 0.5, "network": "none"})
+    assert len([c for c in state["calls"] if c[0] == "run" and "/etc/hosts" in c[1]]) == n
+
+
+def test_package_pin_failure_kills_the_box(fake):
+    sdk, state = fake
+    run = sdk.Sandbox("x").commands.__class__.run
+
+    def failing(self, cmd, **kw):
+        if "/etc/hosts" in cmd:
+            raise sdk.CommandExitException(1, "", "read-only fs")
+        return run(self, cmd, **kw)
+
+    sdk.Sandbox("x").commands.__class__.run = failing
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", {"cpu": 1, "mem_gib": 0.5, "network": "package"})
+    assert "pinning package hosts failed" in str(e.value) and "read-only fs" in str(e.value)
+    assert any(c[0] == "kill" for c in state["calls"])
 
 
 def test_create_builds_sized_template_once(fake):
