@@ -20,6 +20,15 @@ Network: `none` = `allow_internet_access=False`; `package` = `network.allow_out`
 `deny_out 0.0.0.0/0` (E2B matches allowed names on TLS SNI or HTTP Host); `open` = default. Option
 `deny_hosts` puts the IPv4 addresses of those hosts in `deny_out` on an open box.
 
+`package` also closes E2B's DNS server path. Once `allow_out` names a domain, E2B allows all traffic (any port,
+not only DNS) to its DNS servers, 8.8.8.8 by default, and `deny_out` cannot remove it. So a `package` box is
+created with `network.dns_servers = []` (or `package_dns_servers`), and allbox resolves the allowed names on the
+host and writes their IPv4 addresses (up to 4 each) to the box's `/etc/hosts`, then points `/etc/resolv.conf` at
+`127.0.0.1` (or those servers) so other lookups fail at once. Registries still work: E2B matches allowed names on
+SNI or Host, not on the address. A `*.name` host cannot be pinned, so names under it resolve only when listed
+plainly too. E2B filters names only on HTTP port 80 (Host) and TLS 443 (SNI); other ports and QUIC see only the
+CIDR rules, which drop everything in `package`.
+
 ## Options
 
 | option | default | meaning |
@@ -31,6 +40,7 @@ Network: `none` = `allow_internet_access=False`; `package` = `network.allow_out`
 | `paused_retention_s` | `86400` | how long E2B keeps a paused box before deleting it (min 1 h) |
 | `api_url` | SDK default | API override |
 | `package_hosts` | built-in list | replaces the `package` allow list |
+| `package_dns_servers` | `[]` | IPv4 DNS servers a `package` box may reach (all traffic to them is allowed, so only resolvers you run); empty = none, names come from `/etc/hosts` |
 | `destroy_wait_s` | `20` | how long destroy waits for the listing to drop a killed box |
 
 ## Gotchas

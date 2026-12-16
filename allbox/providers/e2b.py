@@ -15,6 +15,9 @@ Python SDK `e2b` 2.67+ (extra `allbox[e2b]`), key E2B_API_KEY. See docs/provider
 - network none = allow_internet_access False; package = network.allow_out host names (matched on TLS SNI or
   HTTP Host) + deny_out 0.0.0.0/0; open = default. Deny hosts (the create's `deny` plus options.deny_hosts): package
   leaves them out of allow_out, open puts their IPv4 /32s in deny_out; a create with `deny` answers deny_ips.
+  package also sets dns_servers [] (options.package_dns_servers to allow your own resolvers): E2B otherwise allows
+  ALL traffic to 8.8.8.8 on a box whose allow_out names a domain, and deny_out cannot remove it. The allowed names
+  are resolved here and pinned in /etc/hosts at create; resolv.conf points at 127.0.0.1 (or those resolvers).
 - create with `prebuilt` uses the template options.prebuilt maps it to (a missing one fails kind image); `from`
   starts from a snapshot. put takes the request's cache/cache_keep and options.put_never (_boxio.pack_req); its
   upload timeout is options.upload_timeout_s (120) + upload_s_per_mib (2) per MiB, at most upload_timeout_max_s (900).
@@ -34,6 +37,7 @@ import shlex
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
@@ -212,11 +216,17 @@ class E2BProvider(Provider):
         # so deny_ips stays 0); open puts their IPv4 addresses, resolved here, in deny_out.
         deny = [str(h).strip().lower() for h in (req.get("deny") or []) + list(self.config.get("deny_hosts") or [])]
         denied: list[str] = []
+        pin = ""
         if mode == "none":
             args["allow_internet_access"] = False
         elif mode == "package":
             allow = [h for h in package_hosts(self.config, req) if h not in deny]
-            args["network"] = {"allow_out": allow, "deny_out": ["0.0.0.0/0"]}
+            # E2B allows all traffic to its DNS servers (8.8.8.8 unless dns_servers is set) once allow_out names a
+            # domain, and deny_out cannot take it back: an open path out on any port. dns_servers [] (or only
+            # options.package_dns_servers) closes it; the allowed names, resolved here, go in /etc/hosts instead.
+            dns = [str(s).strip() for s in self.config.get("package_dns_servers") or []]
+            args["network"] = {"allow_out": allow, "deny_out": ["0.0.0.0/0"], "dns_servers": dns}
+            pin = pin_script(allow, dns)
         elif deny:
             denied = deny_ipv4(deny)
             if denied:
@@ -236,6 +246,11 @@ class E2BProvider(Provider):
             code, _, err = self.run(sb, io.MKWORK, 60)
             if code:
                 raise ProviderError("mkdir /work failed: " + str(err)[-300:], "other")
+            if pin:  # as root: /etc/hosts and /etc/resolv.conf are root's
+                try:
+                    sb.commands.run(pin, timeout=60, user="root")
+                except e2b.CommandExitException as e:
+                    raise ProviderError("pinning package hosts failed: " + str(e.stderr)[-300:], "other") from None
             info = sb.get_info()
         except BaseException as e:  # never leave a half made box billing
             _safe.cleanup_or_raise(e, sb.sandbox_id, lambda: e2b.Sandbox.kill(sb.sandbox_id, **self.kw()))
@@ -517,6 +532,34 @@ def upload_timeout(config: dict, size: int) -> float:
 
 def _iso(t: Any) -> str:
     return t.isoformat() if hasattr(t, "isoformat") else str(t or "")
+
+
+PIN_TAG = "# allbox-pin"
+
+
+def host_ipv4(host: str) -> list[str]:
+    """The public IPv4 addresses one host resolves to here, sorted."""
+    try:
+        infos = socket.getaddrinfo(str(host), 443, socket.AF_INET, socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    return sorted({str(ip) for ip in (ipaddress.ip_address(i[4][0]) for i in infos) if ip.is_global})
+
+
+def pin_script(hosts, dns_servers) -> str:
+    """Root shell script for a package box: the hosts' addresses (resolved here, at most 4 each) in /etc/hosts and
+    resolv.conf on the allowed servers (none = 127.0.0.1, so other lookups fail at once, not after a timeout).
+    A *.name host cannot be pinned: only names it covers that are also listed plainly resolve."""
+    names = [str(h) for h in hosts or [] if not str(h).startswith("*")]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        found = list(pool.map(host_ipv4, names))
+    lines = [f"{ip} {h} {PIN_TAG}" for h, ips in zip(names, found, strict=True) for ip in ips[:4]]
+    ns = [f"nameserver {s}" for s in dns_servers or []] or ["nameserver 127.0.0.1"]
+    hosts_txt = "".join(line + "\n" for line in lines)
+    return (
+        f"sed -i '/{PIN_TAG}$/d' /etc/hosts && printf %s {shlex.quote(hosts_txt)} >> /etc/hosts && "
+        f"printf %s {shlex.quote(''.join(n + chr(10) for n in ns))} > /etc/resolv.conf"
+    )
 
 
 def deny_ipv4(hosts) -> list[str]:
