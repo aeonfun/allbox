@@ -35,7 +35,7 @@ options = { platform = "v1" }   # only for the older platform
 | snapshot | `sandbox.create_snapshot(name)`: memory and disk, the box keeps running. `{"id","start":true,"labels","tail"}` answers `{"snapshot","ready":false}` at once; `{"id","snapshot"}` waits (`options.snapshot_wait_s`) until the snapshot is `ready`; `{"id"}` does both and drops the snapshot on a failed wait. Same names as v1 (box8 = 8 lowercase letters and digits of the `sbx_` id) |
 | drop_snapshot | prefix names only; refuses a snapshot still saving; `snapshots.delete`, then reads back that it is gone; already gone = success |
 | list snapshots | `{"snapshots":true,"labels"}`: `snapshots.iter()`, prefix names only, labels from the name |
-| pause / resume | only with `options.persistent = true` (boxes made `persistent`): `pause` keeps memory and processes, `resume` restores them. Not declared otherwise |
+| pause / resume | only with `options.persistent = true` (boxes made `persistent`): `pause` keeps memory and processes, `resume` restores them (a running box is no error; `life_s` = the life left, the delete timeout is set to it, else to the deadline the box had). Pausing a paused box is no error. Not declared otherwise |
 
 Network (all three checked live): `none` = `block_all`; `package` = `block_all` plus `allow_domains` (Daytona refuses
 domains without `block_all`); `open` = no policy. Create with `none` or `package` reads the applied policy back
@@ -67,7 +67,7 @@ or not `ready`, and a tag (not a `@sha256:` digest) after `options.image_refresh
 | `import_timeout_s` | `900` | import wait |
 | `image_region` | none | region an import lands in: one region such as `us-east-ash-1`, not a group like `us` (refused "too broad"); none = the server's pick |
 | `cpu_max` | none | `"ask"` = nproc is the ask (fixed shape); a number = at most that many vCPU; none = burst to the deployment cap |
-| `persistent` | `false` | persistent boxes: declares and allows pause / resume |
+| `persistent` | `false` | persistent boxes: declares and allows pause / resume; create opts out of any project idle timeout; ops wake a sleeping box |
 | `tier_max` | none | `{cpu, mem_gib, disk_gib}`: per-box caps of the org's plan |
 | `snapshot_prefix` | `allbox-snap-` | names of this install's snapshots |
 | `snapshot_wait_s` | `900` | the snapshot wait's deadline |
@@ -83,8 +83,13 @@ The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewher
 ### v2 gotchas
 
 - Linux boxes are not persistent unless `options.persistent`: no pause otherwise (allbox declares none). The
-  lifetime ceiling is 24 h. allbox always sends its own lifecycle policy, so the platform's 300 s auto pause of
-  persistent boxes does not apply.
+  lifetime ceiling is 24 h. A persistent create sends `idle_expiry_seconds = DISABLED` (-1), so no idle pause or stop
+  handed down from the project's lifecycle defaults applies: Daytona never pauses a box on its own, the host does.
+- Daytona re-arms the full `timeout_seconds` on every start and resume (SDK 2.16 docs). So a resume (the op, or the
+  wake below) sets the delete timeout back to the life left: the op's `life_s`, else the `timeout_at` read before it.
+- exec, put, get, snapshot, network and url wake a persistent box found `paused`/`pausing` (resume, memory kept) or
+  `stopped`/`stopping` (start, disk only) before they run. A box whose delete deadline came while it slept is deleted
+  and the op fails kind `gone`, so the caller takes a fresh box. extend leaves a paused box paused.
 - Right after create the network policy can say `pending` ("waiting for a live runner") for a second or two; allbox
   waits for `applied`, up to 60 s.
 - The platform adds its own `name` label to every box.
