@@ -22,8 +22,9 @@ How it works:
 - Sizes are instance types (`n1-highcpu-N` 2 GB per vCPU, `n1-standard-N` 4 GB, `n1-highmem-N` 8 GB).
   create picks the cheapest type on sale with at least the asked vCPU and memory and reports the real size.
   Types marked `available: false` are skipped. Boot disk: 64 to 512 GB.
-  Biggest on sale in us-sva-2 (2026-12-16): `n1-highcpu-96` (96 vCPU / 192 GB), `n1-standard-128`
-  (128 vCPU / 512 GB) and `n1-highmem-64` (64 vCPU / 512 GB), so the caps are 128 vCPU and 512 GB. A
+  Biggest on sale in us-sva-2 (2026-12-17): `n1-highcpu-64` (64 vCPU / 128 GB), `n1-standard-64`
+  (64 vCPU / 256 GB) and `n1-highmem-48` (48 vCPU / 384 GB), so the caps are 64 vCPU and 384 GB (the 96 and
+  128 vCPU types are listed but not on sale; what is on sale changes). A
   type listed but not on sale is never picked, and the org quota may still refuse a big one.
 - Regions: with `regions` set, create walks them in order. In each it reads the types on sale; no fit
   means the next region. A VM request refused for capacity or quota also moves on; a lost answer

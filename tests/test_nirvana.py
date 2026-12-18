@@ -399,9 +399,9 @@ def test_reaper_option_spawns_detached_reaper_and_reap_deletes(prov, monkeypatch
 
 
 def test_caps_follow_the_types_on_sale():
-    # biggest on sale in us-sva-2 (2026-12-16): n1-highcpu-96, n1-standard-128 (128/512), n1-highmem-64
+    # biggest on sale in us-sva-2 (2026-12-17): n1-highcpu-64, n1-standard-64 (64/256), n1-highmem-48 (48/384)
     c = N.NirvanaProvider.CAPS
-    assert (c.max_cpu, c.max_mem_gib) == (128, 512)
+    assert (c.max_cpu, c.max_mem_gib) == (64, 384)
 
 
 def _t(name, cpu, mem, available=True):

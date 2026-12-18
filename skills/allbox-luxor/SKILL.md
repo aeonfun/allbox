@@ -14,7 +14,7 @@ for the shared commands and safety rules.
 
 - 8 to 32 vCPU / up to 128 GiB boxes, sized freely per box.
 - Many boxes at once; pause/resume with memory (about 1 s each); snapshots and restore.
-- `--network none` (enforced); `package` only once the workspace has egress allow lists turned on.
+- `--network none` (enforced); `package` with the `egress_allowlist` option (allow lists are on in every workspace).
 
 Not for: GPUs, Docker without setup, Windows/macOS, nested virtualization, over 32 vCPU (azure).
 
@@ -35,8 +35,8 @@ allbox extend big1 60          # new end = now + 60 min
 allbox rm big1
 ```
 
-Config option: `[providers.luxor] options = { egress_allowlist = true }` adds `package` mode once Luxor has
-enabled egress allow lists for your workspace.
+Config option: `[providers.luxor] options = { egress_allowlist = true }` adds `package` mode. Egress allow lists
+are on in every workspace (Luxor support can only turn them off for one).
 
 ## Limits and prices (as of 2026-12-09, from the Luxor pricing docs, offline copy of 2026-11-24)
 

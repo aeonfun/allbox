@@ -118,10 +118,11 @@ class NirvanaProvider(Provider):
         docker=True,
         labels=True,
         native_ttl=False,
-        # biggest on sale in us-sva-2 (2026-12-16): n1-highcpu-96 (96/192), n1-standard-128 (128/512),
-        # n1-highmem-64 (64/512); create still takes only a type on sale now (pick_type reads them live)
-        max_cpu=128,
-        max_mem_gib=512,
+        # biggest on sale in us-sva-2 (2026-12-17): n1-highcpu-64 (64/128), n1-standard-64 (64/256),
+        # n1-highmem-48 (48/384); the 96 and 128 vCPU types are listed but not on sale. What is on sale changes:
+        # create still takes only a type on sale now (pick_type reads them live)
+        max_cpu=64,
+        max_mem_gib=384,
         max_disk_gib=512,
         max_life_s=None,
         key_env=["NIRVANA_API_KEY"],

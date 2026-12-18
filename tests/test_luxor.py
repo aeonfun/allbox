@@ -61,7 +61,13 @@ def make_sdk():
         def info(self):
             r = self.rec
             return types.SimpleNamespace(
-                state=r["state"], metadata=r["metadata"], cpu_cores=r["cpu"], memory_mb=r["mem"], disk_size_gb=r["disk"]
+                state=r["state"],
+                metadata=r["metadata"],
+                cpu_cores=r["cpu"],
+                memory_mb=r["mem"],
+                disk_size_gb=r["disk"],
+                timeout_at=r.get("timeout_at"),
+                paused_at=r.get("paused_at"),
             )
 
         def exec(self, *argv, env=None, timeout=None):
@@ -275,6 +281,50 @@ def test_destroy_terminates_a_box_paused_at_max_duration(fake):
     state["boxes"][sid]["state"] = "PAUSED"
     assert p.call("destroy", {"id": sid}) == {}
     assert state["boxes"][sid]["state"] == "TERMINATED"
+
+
+def test_paused_past_life_is_gone_inside_life_is_other(fake):
+    """Luxor pauses a box at max_duration: past its life that is an expired box (gone), not a provider fault."""
+    from datetime import datetime, timedelta, timezone
+
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1, "life_s": 1200})["id"]
+    md = state["boxes"][sid]["metadata"]
+    assert md["allbox-life"] == "1200" and creates(state)[0]["max_duration"] == 1200
+    assert p.call("list", {})["boxes"][0]["labels"].get("allbox-life") is None
+    rec = state["boxes"][sid]
+    now = datetime.now(timezone.utc)
+
+    # the SDK's timeout_at: paused at (or after) it = Luxor's own pause at max_duration
+    rec.update(state="PAUSED", timeout_at=now - timedelta(seconds=60), paused_at=now - timedelta(seconds=60))
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": sid, "cmd": "true"})
+    assert e.value.kind == "gone" and "life ended" in str(e.value)
+
+    # a user pause well inside the life stays other
+    rec.update(timeout_at=now + timedelta(seconds=600), paused_at=now - timedelta(seconds=30))
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": sid, "cmd": "true"})
+    assert e.value.kind == "other" and "resume it first" in str(e.value)
+
+    # no timeout_at: the create time and life_s labels decide (born 1201 s ago with a 1200 s life)
+    rec.update(timeout_at=None, paused_at=None)
+    md["allbox-created"] = (now - timedelta(seconds=1201)).isoformat(timespec="seconds")
+    with pytest.raises(ProviderError) as e:
+        p.call("put", {"id": sid, "path": "/work/x", "data": ""})
+    assert e.value.kind == "gone"
+    md["allbox-created"] = (now - timedelta(seconds=300)).isoformat(timespec="seconds")
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": sid, "cmd": "true"})
+    assert e.value.kind == "other"
+
+    # a box with no life label and no timeout_at (made before this change) stays other
+    del md["allbox-life"]
+    md["allbox-created"] = (now - timedelta(days=1)).isoformat(timespec="seconds")
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": sid, "cmd": "true"})
+    assert e.value.kind == "other"
 
 
 def test_failed_create_cleanup_keeps_box_id(fake, monkeypatch):
