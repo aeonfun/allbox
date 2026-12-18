@@ -11,6 +11,13 @@ Key DAYTONA_API_KEY. See docs/providers/daytona.md.
 v2:
 - Labels = Daytona labels; list walks the listing (search lags new boxes) and filters here.
 - life_s = lifecycle timeout with on_timeout delete (native TTL). Linux boxes are not persistent: no pause.
+- options.persistent = true: boxes are persistent and can pause (memory and processes kept). Such a create opts out
+  of any idle timeout the project would hand down (idle_expiry_seconds = DISABLED), so Daytona never pauses or stops
+  a box on its own. Daytona re-arms the full life_s on every start and resume, so a resume (the op, or the wake below)
+  sets the delete timeout back to the life the box has left: the op's life_s, else the timeout_at read before it.
+  exec, put, get, snapshot, network, url and extend wake a box found paused or stopped (resume or start) first. A
+  box whose life ended while it slept is deleted and the op fails kind gone, so the caller takes a fresh box.
+  pause on a paused box and resume on a running box are no error.
 - network none = block_all; package = allow_domains; open = default. The applied policy is read back (create and the
   network op) and the op fails unless it holds the asked mode with no CIDRs.
 - exec starts a process and follows its log stream (resumed from the cursor when a long stream drops); the guest's
@@ -93,6 +100,9 @@ CHUNK = 256 * 1024  # bytes of new output fetched per poll and stream
 V2_API_URL = "https://api.daytona.com"
 V2_IMAGE = "python-3.12-slim"  # a platform image every project can boot
 DONE_V2 = {"destroyed", "destroying"}
+ASLEEP_V2 = {"pausing", "paused", "stopping", "stopped"}  # a persistent box an op wakes first
+IDLE_DISABLED = -1  # the SDK's DISABLED: idle_expiry_seconds opting out of a project's idle timeout
+LIFE_SLACK_S = 5  # a box this close to the end of its life when found asleep counts as past it
 SIGNALS = {"HUP": 1, "INT": 2, "QUIT": 3, "ABRT": 6, "KILL": 9, "TERM": 15}
 V2_ERROR_KINDS = (
     ("auth", ("AuthenticationError", "ForbiddenError")),
@@ -894,6 +904,49 @@ class DaytonaV2(DaytonaProvider):
             raise ProviderError(f"box {sid} is gone ({_state(sb)})", "gone")
         return sb
 
+    def awake(self, sid: str):
+        """The box, running: a persistent box found paused or stopped (by a pause, or by Daytona) is woken first."""
+        sb = self.box(sid)
+        if self.persistent and _state(sb) in ASLEEP_V2:
+            self.wake(sb, 0)
+        return sb
+
+    def wake(self, sb, life_s: int) -> None:
+        """Resume a paused box (start a stopped one) and set its delete timeout to the life it has left: life_s when
+        given, else the timeout_at read before the resume (Daytona re-arms the full budget on every start and resume).
+        A box past the end of its life is deleted and fails kind gone."""
+        st = _state(sb)
+        if st in ("pausing", "stopping"):
+            sb.wait(until=["paused", "stopped"], timeout=120)
+            st = _state(sb)
+        now = time.time()
+        end = now + life_s if life_s > 0 else _life_end(sb)
+        if end is not None and end <= now + LIFE_SLACK_S:
+            try:
+                self.client().delete(sb.id, timeout=120)
+            except Exception:  # noqa: BLE001 - its delete timeout or the host's reaper still ends it
+                pass
+            raise ProviderError(f"box {sb.id} is gone: its life ended while it was {st}", "gone")
+        if st == "paused":
+            sb.resume(timeout=120)  # memory and processes kept
+        elif st == "stopped":
+            sb.start(timeout=120)  # disk kept, processes lost
+        elif not life_s:
+            return  # already running: its timeout was not re-armed
+        if end is not None:
+            self.arm(sb, max(60, math.ceil(end - time.time())))
+
+    def arm(self, sb, life: int) -> None:
+        """Delete the box life seconds from now (the timeout re-anchors from now; older servers counted it from
+        create, so the box's age is added when the deadline read back is short)."""
+        want = datetime.now(timezone.utc).timestamp() + life
+        lc = sb.update_lifecycle_policy(timeout_seconds=life, on_timeout="delete")
+        at = _parse(getattr(lc, "timeout_at", None))
+        if at and at.timestamp() < want - 120:
+            created = _parse(sb.created_at)
+            age = (datetime.now(timezone.utc) - created).total_seconds() if created else 0
+            sb.update_lifecycle_policy(timeout_seconds=int(age + life), on_timeout="delete")
+
     def policy(self, mode: str, req: dict) -> dict:
         if mode == "none":
             return {"block_all": True, "allow_cidrs": [], "allow_domains": []}
@@ -1045,6 +1098,8 @@ class DaytonaV2(DaytonaProvider):
             idempotency_key=labels[REF_LABEL],  # a create retried after a lost answer is not made twice
             wait_seconds=int(self.config.get("create_timeout_s", 300)),
         )
+        if self.persistent:  # no idle pause or stop handed down by the project: the host pauses its boxes itself
+            kw["lifecycle_policy"]["idle_expiry_seconds"] = IDLE_DISABLED
         d = self.client()
         sdk2 = _sdk2()
         want = self.policy(mode, req)
@@ -1109,7 +1164,7 @@ class DaytonaV2(DaytonaProvider):
         return None
 
     def op_exec(self, req: dict, on_output: OutputFn | None = None) -> dict:
-        sb = self.box(str(req["id"]))
+        sb = self.awake(str(req["id"]))
         timeout = req.get("timeout_s") or 0
         env = _safe.check_env(req.get("env"))
         code, out, err = self.sh(sb, str(req["cmd"]), timeout, on_output, req.get("cwd"), env)
@@ -1118,7 +1173,7 @@ class DaytonaV2(DaytonaProvider):
         return {"exit": int(code), "stdout": out[-CAP:], "stderr": err[-CAP:]}
 
     def op_put(self, req: dict) -> dict:
-        sb = self.box(str(req["id"]))
+        sb = self.awake(str(req["id"]))
         data, is_dir = io.pack_req(req, self.config)
         tgz = io.tmp_name()
         io.retry(lambda: sb.fs.write_bytes(tgz, data), sleep=self.sleep)
@@ -1130,7 +1185,7 @@ class DaytonaV2(DaytonaProvider):
         return {}
 
     def op_get(self, req: dict) -> dict:
-        sb = self.box(str(req["id"]))
+        sb = self.awake(str(req["id"]))
         remote = str(req["remote"])
         if req.get("file"):
             io.write_file(bytes(_path_read(remote, lambda: sb.fs.read_bytes(remote))), str(req["local"]))
@@ -1178,20 +1233,13 @@ class DaytonaV2(DaytonaProvider):
         life = int(req.get("life_s") or 0)
         if life <= 0:
             raise ProviderError("daytona boxes end after at most 24 h: extend needs a life_s", "unsupported")
-        sb = self.box(str(req["id"]))
-        want = datetime.now(timezone.utc).timestamp() + life
-        lc = sb.update_lifecycle_policy(timeout_seconds=life, on_timeout="delete")
-        at = _parse(getattr(lc, "timeout_at", None))
-        if at and at.timestamp() < want - 120:  # the timeout counts from create: add the box's age
-            created = _parse(sb.created_at)
-            age = (datetime.now(timezone.utc) - created).total_seconds() if created else 0
-            sb.update_lifecycle_policy(timeout_seconds=int(age + life), on_timeout="delete")
+        self.arm(self.box(str(req["id"])), life)  # a paused box keeps sleeping: its wake reads this deadline
         return {}
 
     def op_network(self, req: dict) -> dict:
         mode = req.get("network") or "open"
         need_mode(self.CAPS, mode)
-        sb = self.box(str(req["id"]))
+        sb = self.awake(str(req["id"]))
         want = self.policy(mode, req)
         info = sb.get_network_policy()
         sb.update_network_policy(network_policy=want, if_match=info.etag)
@@ -1199,7 +1247,7 @@ class DaytonaV2(DaytonaProvider):
         return {}
 
     def op_url(self, req: dict) -> dict:
-        sb = self.box(str(req["id"]))
+        sb = self.awake(str(req["id"]))
         link = sb.ports.signed_preview_link(
             int(req["port"]), expires_in_seconds=int(self.config.get("url_ttl_s", 3600))
         )
@@ -1234,7 +1282,7 @@ class DaytonaV2(DaytonaProvider):
             if not name.startswith(self.prefix()):
                 raise ProviderError(f"snapshot {name!r} is not a {self.prefix()}* snapshot", "bad_request")
             return self.save_wait(name)
-        sb = self.box(str(req["id"]))
+        sb = self.awake(str(req["id"]))
         name = self.snap_name(req, sb.id)
         sb.create_snapshot(name)
         if req.get("start"):
@@ -1296,13 +1344,21 @@ class DaytonaV2(DaytonaProvider):
     # ------------------------------------------------------------ pause (persistent boxes only)
 
     def op_pause(self, req: dict) -> dict:
+        """Pause (memory and processes kept); a box already paused or pausing is no error."""
         self.need_persistent("pause")
-        self.box(str(req["id"])).pause(timeout=120)  # memory and processes kept
+        sb = self.box(str(req["id"]))
+        st = _state(sb)
+        if st == "pausing":
+            sb.wait(until="paused", timeout=120)
+        elif st != "paused":
+            sb.pause(timeout=120)
         return {}
 
     def op_resume(self, req: dict) -> dict:
+        """Resume a paused box (start a stopped one) with its delete timeout set to the life it has left (life_s,
+        else the deadline it had); a running box is no error."""
         self.need_persistent("resume")
-        self.box(str(req["id"])).resume(timeout=120)
+        self.wake(self.box(str(req["id"])), int(req.get("life_s") or 0))
         return {}
 
     def need_persistent(self, op: str) -> None:
@@ -1418,6 +1474,19 @@ def _new_session(sb, sid: str) -> None:
     except Exception as e:  # noqa: BLE001
         if "already exist" not in str(e).lower():  # a retry after a dropped answer finds it made: fine
             raise
+
+
+def _life_end(sb) -> float | None:
+    """When a V2 box's delete timeout falls due (epoch seconds), from its lifecycle policy; None when it has none."""
+    try:
+        lc = sb.lifecycle_policy
+    except Exception:  # noqa: BLE001 - a handle without the field
+        return None
+    act = getattr(lc, "on_timeout", None) if lc is not None else None
+    if str(getattr(act, "value", act) or "") != "delete":
+        return None
+    at = _parse(getattr(lc, "timeout_at", None))
+    return at.timestamp() if at else None
 
 
 def _state(sb) -> str:

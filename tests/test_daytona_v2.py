@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io as stdio
 import tarfile
 import types
@@ -93,7 +94,13 @@ def make_sdk():
             pass
 
         def wait(self, until="started", timeout=60):
-            self.rec["state"] = "started"
+            state["calls"].append(("wait", until))
+            if isinstance(until, list):  # a pause or stop under way settles
+                self.rec["state"] = {"pausing": "paused", "stopping": "stopped"}.get(
+                    self.rec["state"], self.rec["state"]
+                )
+            else:
+                self.rec["state"] = until
             return self
 
         def get_network_policy(self):
@@ -127,9 +134,17 @@ def make_sdk():
             state["calls"].append(("resume", self.id))
             self.rec["state"] = "started"
 
+        def start(self, timeout=60):
+            state["calls"].append(("start_box", self.id))
+            self.rec["state"] = "started"
+
         def update_lifecycle_policy(self, timeout_seconds=None, on_timeout=None):
             state["calls"].append(("lifecycle", timeout_seconds))
-            at = datetime.fromisoformat(self.rec["created_at"]) + timedelta(seconds=timeout_seconds)
+            if state.get("arm_from_now"):
+                at = datetime.now(timezone.utc) + timedelta(seconds=timeout_seconds)
+            else:  # an older server: counted from create
+                at = datetime.fromisoformat(self.rec["created_at"]) + timedelta(seconds=timeout_seconds)
+            self.rec["lifecycle_policy"] = types.SimpleNamespace(on_timeout=on_timeout, timeout_at=at)
             return types.SimpleNamespace(timeout_at=at)
 
     class Snapshots:
@@ -181,7 +196,11 @@ def make_sdk():
             sid = f"sb-{state['n']}"
             res = kw.get("resources") or {"cpu": 1, "memory_mib": 1024}
             pol = kw.get("network_policy") or {}
+            life = (kw.get("lifecycle_policy") or {}).get("timeout_seconds") or 3600
             state["boxes"][sid] = {
+                "lifecycle_policy": types.SimpleNamespace(
+                    on_timeout="delete", timeout_at=datetime.now(timezone.utc) + timedelta(seconds=life)
+                ),
                 "labels": dict(kw.get("labels") or {}),
                 "state": "creating",
                 "cpu": res["cpu"],
@@ -664,3 +683,96 @@ def test_create_error_without_ref_still_deletes_box(fake, monkeypatch):
     with pytest.raises(ProviderError):
         prov().call("create", create_req(labels={"myapp": "1", "case": "c1"}))
     assert ("delete", "sb-1") in fake["calls"]
+
+
+def lifecycle_calls(fake):
+    return [c[1] for c in fake["calls"] if c[0] == "lifecycle"]
+
+
+def test_persistent_create_opts_out_of_idle_timeout(fake):
+    prov().call("create", create_req())
+    kw = [c for c in fake["calls"] if c[0] == "create"][-1][2]
+    assert kw["lifecycle_policy"] == {"timeout_seconds": 1800, "on_timeout": "delete"}
+    prov(persistent=True).call("create", create_req())
+    kw = [c for c in fake["calls"] if c[0] == "create"][-1][2]
+    assert kw["lifecycle_policy"] == {"timeout_seconds": 1800, "on_timeout": "delete", "idle_expiry_seconds": -1}
+
+
+@pytest.mark.parametrize("asleep,woke", [("paused", "resume"), ("pausing", "resume"), ("stopped", "start_box")])
+def test_op_wakes_a_box_daytona_paused_and_rearms_its_life(fake, asleep, woke):
+    fake["arm_from_now"] = True
+    p = prov(persistent=True)
+    sid = p.call("create", create_req())["id"]  # life 1800 s from now
+    fake["boxes"][sid]["state"] = asleep
+    fake["calls"].clear()
+    assert p.call("exec", {"id": sid, "cmd": "true"})["exit"] == 0
+    names = [c[0] for c in fake["calls"]]
+    assert (woke, sid) in fake["calls"] and names.index(woke) < names.index("start")  # woken before the command
+    assert 1790 <= lifecycle_calls(fake)[0] <= 1800  # the life left, not a fresh full budget
+    assert fake["boxes"][sid]["state"] == "started"
+
+
+@pytest.mark.parametrize("op", ["exec", "get", "snapshot"])
+def test_box_asleep_past_its_life_is_deleted_and_gone(fake, op):
+    p = prov(persistent=True)
+    sid = p.call("create", create_req())["id"]
+    rec = fake["boxes"][sid]
+    rec["state"] = "paused"
+    rec["lifecycle_policy"] = types.SimpleNamespace(on_timeout="delete", timeout_at=datetime.now(timezone.utc))
+    fake["calls"].clear()
+    req = {"id": sid, "cmd": "true", "remote": "/work/x", "local": "/tmp/x"}
+    with pytest.raises(ProviderError) as e:
+        p.call(op, req)
+    assert e.value.kind == "gone"
+    assert ("delete", sid) in fake["calls"] and ("resume", sid) not in fake["calls"]
+    assert not [c for c in fake["calls"] if c[0] == "start"]
+
+
+def test_not_persistent_never_wakes(fake):
+    p = prov()
+    sid = p.call("create", create_req())["id"]
+    fake["boxes"][sid]["state"] = "paused"
+    fake["calls"].clear()
+    p.call("exec", {"id": sid, "cmd": "true"})
+    assert not [c for c in fake["calls"] if c[0] in ("resume", "start_box", "lifecycle")]
+
+
+def test_pause_resume_idempotent_and_resume_takes_life(fake):
+    fake["arm_from_now"] = True
+    p = prov(persistent=True)
+    sid = p.call("create", create_req())["id"]
+    p.call("pause", {"id": sid})
+    p.call("pause", {"id": sid})  # already paused: no error, no second call
+    assert [c for c in fake["calls"] if c[0] == "pause"] == [("pause", sid)]
+    fake["calls"].clear()
+    p.call("resume", {"id": sid, "life_s": 600})
+    assert ("resume", sid) in fake["calls"] and 595 <= lifecycle_calls(fake)[0] <= 600
+    fake["calls"].clear()
+    p.call("resume", {"id": sid})  # running, no life_s: nothing to do
+    assert fake["calls"] == []
+    p.call("resume", {"id": sid, "life_s": 300})  # running with life_s: the timeout is set
+    assert ("resume", sid) not in fake["calls"] and 295 <= lifecycle_calls(fake)[0] <= 300
+    fake["boxes"][sid]["state"] = "pausing"
+    p.call("pause", {"id": sid})
+    assert fake["boxes"][sid]["state"] == "paused" and ("pause", sid) not in fake["calls"]
+
+
+def test_extend_on_a_paused_box_keeps_it_paused(fake):
+    p = prov(persistent=True)
+    sid = p.call("create", create_req())["id"]
+    p.call("pause", {"id": sid})
+    p.call("extend", {"id": sid, "life_s": 3600})
+    assert fake["boxes"][sid]["state"] == "paused" and ("resume", sid) not in fake["calls"]
+
+
+def test_real_sdk_wake_shapes():
+    import inspect
+
+    pytest.importorskip("daytona")
+    real = pytest.importorskip("daytona.v2")
+    assert real.DISABLED == mod.IDLE_DISABLED
+    inspect.signature(real.Sandbox.start).bind(None, timeout=120)
+    inspect.signature(real.Sandbox.wait).bind(None, until=["paused", "stopped"], timeout=120)
+    inspect.signature(real.Sandbox.wait).bind(None, until="paused", timeout=120)
+    assert "lifecycle_policy" in dir(real.Sandbox)
+    assert {"on_timeout", "timeout_at"} <= {f.name for f in dataclasses.fields(real.SandboxLifecycle)}
