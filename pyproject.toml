@@ -27,9 +27,9 @@ Documentation = "https://github.com/aeonfun/allbox/blob/main/docs/connect.md"
 Issues = "https://github.com/aeonfun/allbox/issues"
 
 [project.optional-dependencies]
-e2b = ["e2b>=2.67; python_version >= '3.11'"]
-daytona = ["daytona[v0-sdk]>=2.8,<3"]
-luxor = ["luxor-ai>=1.7,<2"]
+e2b = ["e2b>=2.68; python_version >= '3.11'"]
+daytona = ["daytona[v0-sdk]>=2.16,<3"]
+luxor = ["luxor-ai>=1.12.3,<2"]
 depot = []
 nirvana = []
 dedalus = []
@@ -37,7 +37,7 @@ azure = []
 blacksmith = []
 ssh = []
 mcp = ["mcp>=1.7"]
-all = ["e2b>=2.67; python_version >= '3.11'", "daytona[v0-sdk]>=2.8,<3", "luxor-ai>=1.7,<2", "mcp>=1.7"]
+all = ["e2b>=2.68; python_version >= '3.11'", "daytona[v0-sdk]>=2.16,<3", "luxor-ai>=1.12.3,<2", "mcp>=1.7"]
 dev = ["pytest>=7", "ruff==0.17.6", "mcp>=1.7"]
 
 [project.scripts]

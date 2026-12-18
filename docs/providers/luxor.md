@@ -1,7 +1,7 @@
 # luxor
 
 Luxor Agent Cloud (ex-Tenki): Ubuntu 24.04 VMs, 1 to 32 vCPU, up to 128 GiB, pause with memory kept.
-Install: `pip install 'allbox[luxor]'` (SDK `luxor-ai` 1.7, re-exports `tenki_sandbox`). Key: `LUXOR_API_KEY` (`lx_...`).
+Install: `pip install 'allbox[luxor]'` (SDK `luxor-ai` 1.12.3+, re-exports `tenki_sandbox`). Key: `LUXOR_API_KEY` (`lx_...`).
 
 ## What allbox does
 

@@ -1,7 +1,7 @@
 # daytona
 
 Daytona sandboxes on either of Daytona's two platforms. Install: `pip install 'allbox[daytona]'` (SDK `daytona`
-2.x with its `v0-sdk` extra, which carries both clients). Key: `DAYTONA_API_KEY`.
+2.16+ with its `v0-sdk` extra, which carries both clients). Key: `DAYTONA_API_KEY`.
 
 | platform | API | keys | pick it with |
 |---|---|---|---|
@@ -23,7 +23,7 @@ options = { platform = "v1" }   # only for the older platform
 
 | op | how |
 |---|---|
-| create | `v2.create(image, resources=Resources(cpu=cores, memory, disk), user, labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work`. A registry ref image is imported first (below). A create call that fails after the box was made finds it by its ref label and deletes it |
+| create | `v2.create(image, resources=Resources(cpu=cores, memory_mib, disk_mib), user, labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work`. A registry ref image is imported first (below). A create call that fails after the box was made deletes it: the box the error names (`sandbox_id`, a create that ended in error), else the one with its ref label; one already gone is fine |
 | create from | checks first, before any box: prefix name, the create's `install` label matching the name's, snapshot `ready` (else kind `image`). Then `create_from_snapshot` (it takes no network policy, size or user: the snapshot's own), the size checked (a box smaller than the ask is deleted, kind `size`), then `update_network_policy` and a read back before anything runs |
 | exec | `process.start(argv, cwd, env)` (env through the API's env field) and its log stream followed live (resumed from the cursor if the stream drops); guest `timeout` gives exit 124 |
 | put / get | one tar.gz through `fs.write_bytes` / `fs.read_bytes`, unpacked by a shell; `get` with `file: true` reads one file with no tar |

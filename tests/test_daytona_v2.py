@@ -5,6 +5,7 @@ from __future__ import annotations
 import io as stdio
 import tarfile
 import types
+import warnings
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -178,14 +179,14 @@ def make_sdk():
         def _add(self, kw):
             state["n"] += 1
             sid = f"sb-{state['n']}"
-            res = kw.get("resources") or {"cpu": 1, "memory": 1}
+            res = kw.get("resources") or {"cpu": 1, "memory_mib": 1024}
             pol = kw.get("network_policy") or {}
             state["boxes"][sid] = {
                 "labels": dict(kw.get("labels") or {}),
                 "state": "creating",
                 "cpu": res["cpu"],
-                "memory": res["memory"],
-                "disk": res.get("disk", 10),
+                "memory_mib": res["memory_mib"],
+                "disk_mib": res.get("disk_mib", 10240),
                 "created_at": (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
                 "policy": types.SimpleNamespace(
                     block_all=pol.get("block_all", False),
@@ -254,7 +255,7 @@ def test_create_shape(fake):
     out = prov().call("create", create_req(cpu=3, mem_gib=2, disk_gib=8))
     _, image, kw = fake["calls"][0]
     assert image == "python-3.12-slim"
-    assert kw["resources"] == {"cpu": 2, "memory": 2, "disk": 8}  # cores
+    assert kw["resources"] == {"cpu": 2, "memory_mib": 2048, "disk_mib": 8192}  # cores, MiB
     assert kw["lifecycle_policy"] == {"timeout_seconds": 1800, "on_timeout": "delete"}
     assert kw["labels"][REF_LABEL] == REF and kw["idempotency_key"] == REF
     assert kw["region"] == "us" and "network_policy" not in kw
@@ -529,6 +530,34 @@ def test_create_cleanup_failure_keeps_box_id(fake, monkeypatch):
     assert e.value.box_id == "sb-1" and "cleanup of box sb-1 failed" in str(e.value)
 
 
+def test_create_terminal_error_deletes_named_box(fake, monkeypatch):
+    """SDK 2.16: a create that ends in error raises with the box's sandbox_id; that box is deleted, a gone one is fine."""
+    import allbox.providers.daytona as m
+
+    cls = type(m._sdk2().root.Daytona({"api_key": KEY}).v2)
+    real_create = cls.create
+
+    class SandboxTerminalStateError(Exception):
+        def __init__(self, msg, sandbox_id):
+            super().__init__(msg)
+            self.sandbox_id = sandbox_id
+
+    def failing(self, image=None, **kw):
+        sb = real_create(self, image, **kw)
+        sb.rec["labels"] = {}  # not findable by ref: only sandbox_id names it
+        sb.rec["state"] = gone_state.pop(0)
+        raise SandboxTerminalStateError("entered error", sb.id)
+
+    gone_state = ["error", "destroyed"]
+    monkeypatch.setattr(cls, "create", failing)
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", create_req())
+    assert ("delete", "sb-1") in fake["calls"] and "entered error" in str(e.value)
+    with pytest.raises(ProviderError) as e:  # already destroyed: not turned into an orphan error
+        prov().call("create", create_req())
+    assert ("delete", "sb-2") not in fake["calls"] and "cleanup" not in str(e.value)
+
+
 def test_put_5mb_round_trip(fake, tmp_path):
     import io as _io
     import os
@@ -581,7 +610,11 @@ def test_real_sdk_call_shapes(fake):
     inspect.signature(real.ProcessHandle.kill).bind(None, signal="KILL")
     inspect.signature(real.PortsService.signed_preview_link).bind(None, 8080, expires_in_seconds=3600)
     inspect.signature(real.Sandbox.wait).bind(None, until="started", timeout=120)
-    inspect.signature(real.Resources).bind(cpu=1, cpu_max=2, memory=1, disk=5)
+    inspect.signature(real.Resources).bind(cpu=1, cpu_max=2, memory_mib=1024, disk_mib=5120)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)  # MiB fields, not the GiB ones 2.16 deprecates
+        real.Resources(**prov(cpu_max="ask").resources(2, 1, 5))
+    assert {"memory_mib", "disk_mib"} <= set(dir(real.Sandbox))
     inspect.signature(real.Sandbox.create_snapshot).bind(None, "allbox-snap-x")
     inspect.signature(real.Sandbox.pause).bind(None, timeout=120)
     inspect.signature(real.Sandbox.resume).bind(None, timeout=120)
