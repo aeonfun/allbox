@@ -162,8 +162,14 @@ class FakeAz:
         if head == "vm run-command invoke":
             self.vms[_opt(args, "-g")]["setup"] = _opt(args, "--scripts")
             out = self.win_setup_out if self.win_setup_out is not None else A.WIN_READY + "\n"
-            return ok({"value": [{"code": "ComponentStatus/StdOut/succeeded", "message": out},
-                                 {"code": "ComponentStatus/StdErr/succeeded", "message": self.win_setup_err}]})
+            return ok(
+                {
+                    "value": [
+                        {"code": "ComponentStatus/StdOut/succeeded", "message": out},
+                        {"code": "ComponentStatus/StdErr/succeeded", "message": self.win_setup_err},
+                    ]
+                }
+            )
         if head.startswith("vm start"):
             self.vms[_opt(args, "-g")]["power"] = "VM running"
             return ok(tsv="")
