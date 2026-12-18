@@ -24,6 +24,10 @@ Options (`[providers.azure] options = {...}`):
 | `live_check_s` | 300 | exec/put/get read the group (az) at most once per this many seconds per box; 0 = every op |
 | `az` | `az` | path to the az CLI |
 | `ip_urls` | ipify, AWS, ifconfig.me | where to read this machine's public IPv4 |
+| `os` | `linux` | `windows` = Windows Server boxes (see Windows boxes below) |
+| `win_usd_vcpu_h` | 0.046 | Windows license added to a size's price, per vCPU hour (`os` windows) |
+| `git_url`, `git_sha256` | Git for Windows 2.56.1.2 | the Git installer a Windows box gets its bash, tar and coreutils from; set both |
+| `win_setup_s` | 1800 | how long the Windows setup (az run-command) may take |
 
 How it works:
 
@@ -142,3 +146,25 @@ Gotchas:
   also answers the chosen size's own rate as `rate_usd_h`.
 - `az vm create` in a new VNet can make Azure create `NetworkWatcherRG` / `NetworkWatcher_<region>` in
   the subscription (Azure's own, free). allbox did not ask for it and never deletes it.
+
+## Windows boxes (`os = "windows"`)
+
+Windows Server 2025 Datacenter Azure Edition, x64 only (`image` replaces it). Checked live 2026-12-18.
+
+- The VM is made with a random admin password (kept only in the box's key folder, mode 600; RDP is never
+  opened) and a computer name of `ab-<10 hex>` (Windows allows 15 characters).
+- One `az vm run-command` (PowerShell, as SYSTEM) then sets the box up: OpenSSH server on, Git for Windows
+  installed (its sha256 checked in the box) with Git Bash as the ssh login shell, the box key in
+  `administrators_authorized_keys`, `C:\work` mounted at `/work`, Defender kept off `C:\work` and
+  `C:\Users`, automatic updates off (no reboot mid-run). Create fails, and the group is deleted, unless the
+  script ends with its ready mark.
+- From then on exec, put and get are the same ssh, bash and tar calls as on Linux: `bash -lc`, `timeout`
+  (exit 124), tar.gz put/get, `/work` as the working folder. Windows programs run from bash
+  (`powershell -NoProfile -Command ...`, `./app.exe`). Git Bash turns `/x` arguments into paths: write
+  `cmd //c ver`, not `cmd /c ver`, or set `MSYS_NO_PATHCONV=1`.
+- Network `none`: setup needs the internet (the OpenSSH feature, the Git installer), so the deny rules are
+  added right after setup, before create returns: nothing of yours is on the box before they are in place.
+- Disk at least 128 GB (the image's own disk is 127 GB). Prices add `win_usd_vcpu_h` per vCPU (the license).
+- A box takes about 5 minutes to make (VM 1-2 min, setup about 3 min).
+- Not with `os_disk` ephemeral, `work_disk` local, snapshots or `from` (refused before any call). No Docker.
+

@@ -53,7 +53,9 @@ class FakeAz:
         self.disk_arch = "x64"
         self.fail_image = False
         self.packed = True
-        self.fail_vm_list_d = False  # region -> failed operations' statusMessage (None: unreadable)
+        self.fail_vm_list_d = False
+        self.win_setup_out = None  # vm run-command stdout (None: WIN_READY)
+        self.win_setup_err = ""  # region -> failed operations' statusMessage (None: unreadable)
 
     def add_group(self, name, tags=None, state="Succeeded"):
         self.groups[name] = {"name": name, "tags": tags or {}, "properties": {"provisioningState": state}}
@@ -157,6 +159,17 @@ class FakeAz:
             if "powerState" in args:
                 return ok(tsv=self.vms[_opt(args, "-g")].get("power", "VM running"))
             return ok(tsv="203.0.113.5")
+        if head == "vm run-command invoke":
+            self.vms[_opt(args, "-g")]["setup"] = _opt(args, "--scripts")
+            out = self.win_setup_out if self.win_setup_out is not None else A.WIN_READY + "\n"
+            return ok(
+                {
+                    "value": [
+                        {"code": "ComponentStatus/StdOut/succeeded", "message": out},
+                        {"code": "ComponentStatus/StdErr/succeeded", "message": self.win_setup_err},
+                    ]
+                }
+            )
         if head.startswith("vm start"):
             self.vms[_opt(args, "-g")]["power"] = "VM running"
             return ok(tsv="")
@@ -1066,3 +1079,79 @@ def test_list_survives_vm_list_d_failing(prov, az):
     az.fail_vm_list_d = True
     (b,) = prov.call("list", {"labels": {"team": "x"}})["boxes"]
     assert b["id"] == rg and b["state"] == "ready"
+
+
+# ------------------------------------------------------------------ Windows (options.os = windows)
+
+
+def test_windows_box_password_setup_then_ssh_ready(az):
+    prov = A.AzureProvider(config={"os": "windows"})
+    out = prov.call("create", {"cpu": 2, "mem_gib": 8, "network": "open", "life_s": 1800, "labels": LABELS})
+    rg = out["id"]
+    vm = az.vms[rg]["args"]
+    assert _opt(vm, "--image") == A.WIN_IMAGE
+    assert "--ssh-key-values" not in vm and len(_opt(vm, "--admin-password")) >= 24
+    assert _opt(vm, "--computer-name") == "ab-" + rg[len("allbox-") :] and len(_opt(vm, "--computer-name")) <= 15
+    assert _opt(vm, "--os-disk-size-gb") == str(A.WIN_MIN_DISK) and out["disk_gib"] == A.WIN_MIN_DISK
+    pw = A.R.box_key("azure", rg).parent / "admin_password"
+    assert pw.read_text() == _opt(vm, "--admin-password") and oct(pw.stat().st_mode)[-3:] == "600"
+    script = az.vms[rg]["setup"]
+    assert "ssh-ed25519 AAAA test" in script and A.GIT_SHA256.upper() in script and A.WIN_READY in script
+    assert "DefaultShell" in script and "C:/work /work" in script
+    # Linux price + the Windows license per vCPU
+    assert out["rate_usd_h"] == round(0.0908 + 2 * A.WIN_USD_VCPU_H, 4)
+    # ready over ssh is a plain /work check (no cloud-init, sudo or /etc/hosts on Windows)
+    ready = A.AzureProvider.ssh_runner.calls[-1][-1]
+    assert ready == A.R.MKWORK and "cloud-init" not in ready
+    assert prov._info(rg)["os"] == "windows"
+
+
+def test_windows_network_none_denies_after_setup_before_ready(az):
+    prov = A.AzureProvider(config={"os": "windows"})
+    rg = prov.call("create", {"cpu": 2, "mem_gib": 4, "network": "none", "labels": LABELS})["id"]
+    at = lambda pred: next(i for i, c in enumerate(az.calls) if pred(c))  # noqa: E731
+    setup = at(lambda c: c[:3] == ["vm", "run-command", "invoke"])
+    deny = at(lambda c: c[:4] == ["network", "nsg", "rule", "create"] and "no-internet-out" in c)
+    assert at(lambda c: c[:2] == ["vm", "create"]) < setup < deny
+    rules = {r["name"] for r in az.rules[rg + "NSG"]}
+    assert {"no-dns-out", "no-internet-out"} <= rules
+
+
+def test_windows_setup_without_ready_mark_fails_and_cleans_up(az):
+    az.win_setup_out = ""
+    az.win_setup_err = "Git installer sha256 mismatch"
+    prov = A.AzureProvider(config={"os": "windows"})
+    with pytest.raises(ProviderError) as ei:
+        prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})
+    assert "sha256 mismatch" in str(ei.value)
+    (rg,) = az.groups
+    assert az.groups[rg]["properties"]["provisioningState"] == "Deleting"
+
+
+def test_windows_refusals_before_any_az_call(az):
+    for cfg, req, kind in (
+        ({"os": "windows"}, {"arch": "arm64"}, "unsupported"),
+        ({"os": "windows", "os_disk": "ephemeral"}, {}, "bad_request"),
+        ({"os": "windows", "work_disk": "local"}, {}, "bad_request"),
+        ({"os": "windows"}, {"from": "snap"}, "unsupported"),
+        ({"os": "macos"}, {}, "bad_request"),
+        ({"os": "windows", "git_url": "https://example.test/git.exe"}, {}, "bad_request"),
+    ):
+        with pytest.raises(ProviderError) as ei:
+            A.AzureProvider(config=cfg).call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS, **req})
+        assert ei.value.kind == kind, (cfg, req)
+    assert not az.cmds("vm", "create")
+
+
+def test_windows_box_snapshot_refused(az):
+    prov = A.AzureProvider(config={"os": "windows"})
+    rg = prov.call("create", {"cpu": 2, "mem_gib": 4, "labels": LABELS})["id"]
+    with pytest.raises(ProviderError) as ei:
+        prov.call("snapshot", {"id": rg, "labels": LABELS})
+    assert ei.value.kind == "unsupported"
+
+
+def test_linux_default_unchanged_no_run_command(prov, az):
+    rg = prov.call("create", {"cpu": 1, "mem_gib": 1, "labels": LABELS})["id"]
+    assert not az.cmds("vm", "run-command") and "--ssh-key-values" in az.vms[rg]["args"]
+    assert prov._info(rg)["os"] == "linux"
