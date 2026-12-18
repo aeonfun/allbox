@@ -1,6 +1,6 @@
 """E2B (Firecracker microVMs). Default small throwaway box.
 
-Python SDK `e2b` 2.67+ (extra `allbox[e2b]`), key E2B_API_KEY. See docs/providers/e2b.md.
+Python SDK `e2b` 2.68+ (extra `allbox[e2b]`), key E2B_API_KEY. See docs/providers/e2b.md.
 
 - Size comes from the TEMPLATE, not the create call. The `base` template is 2 vCPU / 512 MiB. create picks the
   smallest template in options.templates ([{name, cpu, mem_gib, disk_gib}], default: base only) that fits.
@@ -53,7 +53,7 @@ def _sdk():
         import e2b
     except ImportError as e:  # pragma: no cover - depends on the extra
         if sys.version_info < (3, 11):
-            raise ProviderError("the e2b SDK (2.67+) needs Python 3.11 or newer", "unsupported") from e
+            raise ProviderError("the e2b SDK (2.68+) needs Python 3.11 or newer", "unsupported") from e
         raise ProviderError("e2b SDK missing: pip install 'allbox[e2b]'", "unsupported") from e
     return e2b
 

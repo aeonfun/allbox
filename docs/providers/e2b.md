@@ -1,6 +1,6 @@
 # e2b
 
-Firecracker microVMs from E2B. Install: `pip install 'allbox[e2b]'` (SDK `e2b` 2.67+, Python 3.11+). Key: `E2B_API_KEY`.
+Firecracker microVMs from E2B. Install: `pip install 'allbox[e2b]'` (SDK `e2b` 2.68+, Python 3.11+). Key: `E2B_API_KEY`.
 
 ## What allbox does
 
@@ -66,5 +66,5 @@ CIDR rules, which drop everything in `package`.
   or to the request's `life_s`, and reads it back. A box paused outside allbox resumes with 300 s.
 - create sends the box's ref as the idempotency key; a create that fails after the box was made finds it by ref and
   kills it. With `from`, no sized template is built.
-- The e2b SDK 2.67+ needs Python 3.11 or newer; on 3.10 the provider says so instead of pointing at the extra.
+- The e2b SDK 2.68+ needs Python 3.11 or newer; on 3.10 the provider says so instead of pointing at the extra.
 - `get` of a missing path fails with kind `bad_request` (`gone` means the box is gone).

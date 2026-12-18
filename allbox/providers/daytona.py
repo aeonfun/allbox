@@ -168,7 +168,7 @@ def _sdk2():
         raise ProviderError("daytona SDK missing: pip install 'allbox[daytona]'", "unsupported") from e
     if not hasattr(daytona.Daytona, "v2"):
         raise ProviderError(
-            "the current Daytona platform needs the 2.x SDK: pip install 'daytona>=2.8,<3'", "unsupported"
+            "the current Daytona platform needs the 2.x SDK: pip install 'daytona>=2.16,<3'", "unsupported"
         )
     import daytona.v2 as v2
 
@@ -972,11 +972,11 @@ class DaytonaV2(DaytonaProvider):
     # ------------------------------------------------------------ ops
 
     def resources(self, vcpu: int, mem: int, disk: int) -> dict:
-        """Cores and GiB for Resources. options.cpu_max caps the CPU the box boots with (nproc): "ask" = the asked
+        """Cores and MiB for Resources (SDK 2.16 deprecates the GiB fields). options.cpu_max caps the CPU the box boots with (nproc): "ask" = the asked
         size (a fixed shape), a number = that many vCPU (never below the ask); unset = Daytona's deployment cap,
         so a box bursts past its guaranteed cores."""
         cores = max(1, math.ceil(vcpu / 2))  # 1 core = 2 vCPU
-        res: dict[str, Any] = {"cpu": cores, "memory": mem}
+        res: dict[str, Any] = {"cpu": cores, "memory_mib": mem * 1024}
         cap = self.config.get("cpu_max")
         if cap == "ask":
             res["cpu_max"] = cores
@@ -988,7 +988,7 @@ class DaytonaV2(DaytonaProvider):
                     f'daytona options.cpu_max {cap!r}: want "ask" or a vCPU count', "bad_request"
                 ) from None
         if disk:
-            res["disk"] = disk
+            res["disk_mib"] = disk * 1024
         return res
 
     def image_id(self, d, image: str) -> str:
@@ -1066,16 +1066,17 @@ class DaytonaV2(DaytonaProvider):
                     kw["persistent"] = True
                 sb = d.create(image, resources=sdk2.v2.Resources(**self.resources(vcpu, mem, disk)), **kw)
         except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
-            made = self._find_ref(d, labels[REF_LABEL])
-            if made is not None:
-                _safe.cleanup_or_raise(e, made.id, lambda: d.delete(made.id, timeout=120))
+            # a terminal create names its box (sandbox_id); else find it by its ref label
+            made_id = str(getattr(e, "sandbox_id", "") or "") or getattr(self._find_ref(d, labels[REF_LABEL]), "id", "")
+            if made_id:
+                _safe.cleanup_or_raise(e, made_id, lambda: self.op_destroy({"id": made_id}))  # a gone box is fine
             raise
         try:
             sb.wait(until="started", timeout=120)
             sb.refresh_data()  # the create answer may lack the resources given
-            if snap and (_num(sb.cpu) * 2 < vcpu or _num(sb.memory) < mem):
+            if snap and (_num(sb.cpu) * 2 < vcpu or _gib(sb.memory_mib) < mem):
                 raise ProviderError(
-                    f"snapshot box is {_num(sb.cpu) * 2} vCPU / {_num(sb.memory)} GiB, asked {vcpu}/{mem}", "size"
+                    f"snapshot box is {_num(sb.cpu) * 2} vCPU / {_gib(sb.memory_mib)} GiB, asked {vcpu}/{mem}", "size"
                 )
             if snap:  # the snapshot may carry its box's policy: set the asked one whatever the mode
                 info = sb.get_network_policy()
@@ -1091,8 +1092,8 @@ class DaytonaV2(DaytonaProvider):
         return {
             "id": sb.id,
             "cpu": _num(sb.cpu) * 2 or vcpu,
-            "mem_gib": _num(sb.memory) or mem,
-            "disk_gib": _num(sb.disk),
+            "mem_gib": _gib(sb.memory_mib) or mem,
+            "disk_gib": _gib(sb.disk_mib),
         }
 
     def _find_ref(self, d, ref: str):
@@ -1394,6 +1395,11 @@ def _num(v) -> float | int:
     except (TypeError, ValueError):
         return 0
     return int(f) if f == int(f) else f
+
+
+def _gib(mib) -> float | int:
+    """A V2 MiB size as GiB (0 when not reported)."""
+    return _num(round(_num(mib) / 1024, 2))
 
 
 def _kinded(e: BaseException) -> BaseException:
