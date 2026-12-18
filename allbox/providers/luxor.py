@@ -3,16 +3,19 @@
 Python SDK `luxor-ai` (extra `allbox[luxor]`; it re-exports `tenki_sandbox`), key LUXOR_API_KEY (`lx_...`).
 See docs/providers/luxor.md.
 
-- Labels = session metadata plus the tag "allbox" (options.tag), and "<tag>-created" holds the create time; list
-  filters on metadata here. Metadata keys that look like
+- Labels = session metadata plus the tag "allbox" (options.tag), "<tag>-created" holds the create time and
+  "<tag>-life" the life_s given at create; list filters on metadata here. Metadata keys that look like
   secrets ("token") are rejected by Luxor, so the ref label is never called a token.
 - TTL: at max_duration Luxor PAUSES a box (it never terminates it), a resume gives it a fresh window and a user pause
   stops its clock. So allbox does not count on it: native_ttl is off and the host's reaper terminates the box at its
   TTL. max_duration = life_s stays as a backstop (compute stops then even with no reaper), and the paused box is
-  dropped after options.pause_retention_s (default 600, clamped to 60 s .. 24 h).
+  dropped after options.pause_retention_s (default 600, clamped to 60 s .. 24 h). An exec, put or get on a box
+  paused past its life (timeout_at, else the create time plus "<tag>-life", at or before paused_at) fails kind gone:
+  the box expired, take a fresh one. A box paused while its life still runs fails kind other (resume it).
 - extend = update(max_duration=life_s), which counts from now (checked live).
-- network none = allow_outbound False; package = per-box allow_domains, only when the workspace has egress allow
-  lists enabled by Luxor support (options.egress_allowlist = true adds "package"); open = default.
+- network none = allow_outbound False; package = per-box allow_domains; open = default. Egress allow lists are on
+  in every workspace (Luxor support can only turn them off for one), but package is declared only with
+  options.egress_allowlist = true, so a host opts in once it has checked its workspace.
   Inbound (public preview URLs) is on only when options.allow_inbound is true (needed for `url`).
 - exec runs `bash -lc` (login shell: nvm, uv, bun on PATH) as user tenki (passwordless sudo); cwd is applied as
   `cd DIR &&` because a login profile can override the API cwd. Streams stdout/stderr live. With timeout_s it runs
@@ -34,6 +37,7 @@ import math
 import posixpath
 import shlex
 import threading
+import time
 from datetime import datetime, timezone
 
 from ..contract import CAP, Capabilities, OutputFn, Price, Provider, ProviderError, classify, need_mode, package_hosts
@@ -47,6 +51,7 @@ HOME = "/home/tenki"  # Luxor's file API only reads and writes under this
 PUT_CHUNK = 1 << 20
 KILL_GRACE_S = 10  # `timeout -k`: SIGTERM at the limit, SIGKILL to the group this much later (as _remote, dedalus)
 API_GRACE_S = 20  # Luxor's own exec timeout fires this long after that, only if the box side did not end it
+LIFE_SLACK_S = 5  # past_life: a pause this close to the end of the box's life counts as Luxor's max_duration pause
 SIGNALS = {"hangup": 1, "interrupt": 2, "quit": 3, "aborted": 6, "killed": 9, "terminated": 15, "sigkill": 9}
 
 
@@ -92,7 +97,7 @@ class LuxorProvider(Provider):
         needs=["py:luxor_ai"],
         extra="luxor",
         notes=(
-            "package mode only once the workspace has egress allow lists (options.egress_allowlist). create takes "
+            "package mode only with options.egress_allowlist (allow lists are on in every workspace). create takes "
             "prebuilt (options.prebuilt) and from; snapshot takes start/tail and the wait form; list takes "
             "snapshots; get takes file (under /home/tenki only, else tar)."
         ),
@@ -133,8 +138,32 @@ class LuxorProvider(Provider):
         if st in TERMINAL:
             raise ProviderError(f"box {sid} is gone ({st})", "gone")
         if running and st in ("PAUSED", "PAUSING"):
+            if self.past_life(sb.info):
+                raise ProviderError(f"box {sid} is gone: its life ended and Luxor paused it (max_duration)", "gone")
             raise ProviderError(f"box {sid} is paused: resume it first (billing restarts)", "other")
         return sb
+
+    def past_life(self, info) -> bool:
+        """True when a paused box was paused by Luxor at its max_duration, not by a user pause inside its life.
+
+        The end of its life is the SDK's timeout_at; a box that does not carry it falls back to the create time and
+        life_s labels set at create. It is past its life when that end came at or before the pause (paused_at, else
+        now), with LIFE_SLACK_S for clock skew. Such a box is an expired box (kind gone), so the caller takes a fresh
+        one; a box paused while its life still runs stays kind other (resume it).
+        """
+        end = _when(getattr(info, "timeout_at", None))
+        if end is None:
+            md = dict(getattr(info, "metadata", None) or {})
+            born = _when(md.get(self.created_key))
+            try:
+                life = int(md.get(self.life_key) or 0)
+            except ValueError:
+                life = 0
+            if born is None or life <= 0:
+                return False
+            end = born + life
+        at = _when(getattr(info, "paused_at", None))
+        return end <= (at if at is not None else time.time()) + LIFE_SLACK_S
 
     def sh(self, sb, cmd: str, timeout: float = 600, env=None, on_output: OutputFn | None = None, login=False):
         """(exit, stdout, stderr) of a bash string. Timeout = 124, a signal kill = 128+N.
@@ -189,6 +218,7 @@ class LuxorProvider(Provider):
         disk = max(5, int(-(-float(req.get("disk_gib") or 5) // 1)))
         md = io.create_labels(req)
         md[self.created_key] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        md[self.life_key] = str(int(req.get("life_s") or 3600))
         kw = dict(
             name=req.get("name") or None,
             cpu_cores=cpu,
@@ -198,7 +228,7 @@ class LuxorProvider(Provider):
             allow_outbound=mode != "none",
             metadata=md,
             tags=[self.tag],
-            max_duration=int(req.get("life_s") or 3600),
+            max_duration=int(md[self.life_key]),
             pause_retention=retention(self.config),
             disable_tailnet=True,
         )
@@ -246,6 +276,11 @@ class LuxorProvider(Provider):
     def created_key(self) -> str:
         """Extra metadata key: when the box was made (not a label; list drops it)."""
         return f"{self.tag}-created"
+
+    @property
+    def life_key(self) -> str:
+        """Metadata key holding the life_s given at create (max_duration), read back by past_life."""
+        return f"{self.tag}-life"
 
     def _ready_snapshot(self, c, sid: str) -> str:
         """sid once Luxor shows it READY; else kind image, before any box is made or paid for."""
@@ -351,6 +386,7 @@ class LuxorProvider(Provider):
             if st in TERMINAL or not io.matches(md, want):
                 continue
             created = md.pop(self.created_key, "")
+            md.pop(self.life_key, None)
             boxes.append({"id": sb.id, "labels": md, "created": created, "state": st.lower()})
         return {"boxes": boxes}
 
@@ -476,3 +512,18 @@ def _text(b) -> str:
     if isinstance(b, bytes):
         return b.decode("utf-8", "replace")
     return str(b or "")
+
+
+def _when(v) -> float | None:
+    """Epoch seconds of a datetime, an ISO string or a number; None when missing or unreadable."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, datetime):
+        return (v if v.tzinfo else v.replace(tzinfo=timezone.utc)).timestamp()
+    try:
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()

@@ -18,13 +18,14 @@ Install: `pip install 'allbox[luxor]'` (SDK `luxor-ai` 1.7, re-exports `tenki_sa
 | url | `expose_port(port)` (needs `options.allow_inbound = true`); public with no auth |
 
 Network: `none` = `allow_outbound=False`; `open` = default; `package` = per-box `allow_domains` and is declared
-only with `options.egress_allowlist = true`, once Luxor support has enabled egress allow lists for the workspace.
+only with `options.egress_allowlist = true`. Egress allow lists are on in every workspace (Luxor support can only
+turn them off for one), so the option is an opt in, not a support ask.
 
 ## Options
 
 | option | default | meaning |
 |---|---|---|
-| `egress_allowlist` | `false` | the workspace has egress allow lists: adds `package` |
+| `egress_allowlist` | `false` | adds `package` (allow lists are on in every workspace unless support turned them off) |
 | `allow_inbound` | `false` | let `url` expose ports |
 | `pause_retention_s` | `600` | how long a box Luxor paused at max duration is kept before Luxor drops it (clamped to 60 s .. 24 h) |
 | `image` | Luxor base | a Luxor registry image (no Docker Hub refs) |
@@ -48,5 +49,7 @@ only with `options.egress_allowlist = true`, once Luxor support has enabled egre
 - The 5 GB default disk has only about 2 GB free; ask `--disk 20` or more for repos and installs.
 - No Docker in the base image: `sudo apt-get install -y docker.io && sudo systemctl start docker`.
 - Prebuilt images have a minimum size (for example 2 vCPU / 4 GiB); a smaller ask is refused and no box is made.
-- exec refuses a paused box: resume restarts billing, so it is never done implicitly.
+- exec refuses a paused box: resume restarts billing, so it is never done implicitly. A box paused past its life
+  (Luxor's max_duration pause: `timeout_at`, else the create time plus the `allbox-life` label, at or before
+  `paused_at`) fails kind `gone`, so a caller takes a fresh box; one paused inside its life fails kind `other`.
 - Never use the CLI's bulk terminate forms (`--tags`, `--paused`): they hit the whole workspace.

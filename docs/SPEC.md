@@ -170,7 +170,7 @@ Built-in table (defaults; plan limits vary, lower them in config):
 | daytona | none, package, open | x64 | 32 / 32 / 0 (current platform, the default); 4 / 8 / 10 on the older platform (`options.tier_max`) | 24 h | yes | snapshots on both (v2 key needs write:snapshots); pause on v2 only with `options.persistent`; `options.platform = "v1"` or an older `api_url` picks the older platform; Docker, GPU, any image, set_network |
 | depot | open (none, package, open with `options.lockdown`) | x64, arm64 | 64 / 256 / 500 | 24 h | yes (in the box name) | Docker (not with lockdown), snapshots, per vCPU billing; labels ride in the name `<name>--<owner>--<ref>`; lockdown enforces the mode in the box (nftables, no root for runner) and adds set_network |
 | luxor | none, open (+package with allow lists) | x64 | 32 / 128 / 100 | 24 h | yes | memory pause, snapshots; no native TTL: the reaper ends boxes |
-| nirvana | open | x64 | 32 / 128 / 512 | none | yes (tags) | SSH, own IP; reaper ends boxes |
+| nirvana | open | x64 | 64 / 384 / 512 | none | yes (tags) | SSH, own IP; reaper ends boxes |
 | dedalus | open | x64 | 16 / 64 / 20 | none | no | persistent disk, sleep/wake |
 | azure | none, open | x64, arm64 | 64 / 512 / 1024 | none | yes (tags) | `az` login; reaper ends boxes; snapshots (managed OS disk, x64; `/work` kept) |
 | blacksmith | open | x64, arm64 | 2 / 7 / 74 (runner label) | 2 h | no | CI Testbox only (`general = false`) |

@@ -25,7 +25,7 @@ Not needed for reading files, small scripts you trust, or work the local machine
 2. **daytona**: Docker in Docker or compose, GPUs, any OCI image, bench boxes.
 3. **depot**: native arm64, fast Docker builds, snapshot/restore, under 24 h.
 4. **luxor**: 8 to 32 vCPU / up to 128 GiB, many boxes at once, memory-keeping pause.
-5. **Big CPU or RAM box, cheapest first**: nirvana (up to 32 vCPU, SSH, own IP) > azure (up to 64 vCPU / 512 GB, runs over 24 h) > depot (most expensive per vCPU).
+5. **Big CPU or RAM box, cheapest first**: nirvana (up to 64 vCPU, SSH, own IP) > azure (up to 64 vCPU / 512 GB, runs over 24 h) > depot (most expensive per vCPU).
 6. **dedalus**: persistent disk that survives sleep, no 24 h cap.
 7. **blacksmith**: CI runners (Testboxes) only, never a general box (route skips it unless allowed).
 
