@@ -65,6 +65,15 @@ Needs `az`, `ssh`, `ssh-keygen`.
   instance and provisions again (new host keys, the new box's own SSH key); the ready step then makes the new
   key the only one in authorized_keys and unpacks WORK_TAR back into /work. A snapshot of a box whose /work was a
   plain folder, restored with work_disk local: the folder is moved aside before the NVMe mount and copied onto it.
+- options.os "windows": Windows Server boxes (WIN_IMAGE, x64 only, OS disk at least WIN_MIN_DISK). The VM is made
+  with a random admin password (kept only in the box's key folder, 0600; RDP is never opened), then one az
+  run-command (PowerShell, WIN_SETUP) turns on OpenSSH with Git Bash as its login shell, puts the box key in
+  administrators_authorized_keys, mounts C:\\work at /work, keeps Defender off /work and turns automatic
+  updates off (no reboot mid-run). From then on exec, put and get are the same ssh, bash and tar calls as on
+  Linux. network none: setup needs the internet (the OpenSSH feature, the Git installer, checked against
+  options.git_sha256), so the deny rules land right after setup, before create returns and before any put or
+  exec can bring code in. Prices add options.win_usd_vcpu_h per vCPU (the Windows license). Not with
+  os_disk ephemeral, work_disk local, snapshots or "from".
 """
 
 from __future__ import annotations
@@ -94,6 +103,56 @@ IMAGES = {
     "arm64": "Canonical:ubuntu-24_04-lts:server-arm64:latest",
 }
 MIN_DISK = 32  # the Ubuntu image's own disk is 30 GiB
+OSES = ("linux", "windows")
+# options.os "windows": Windows Server 2025 Azure Edition (Gen2; OpenSSH server ships in the image, NVMe ready)
+WIN_IMAGE = "MicrosoftWindowsServer:WindowsServer:2025-datacenter-azure-edition:latest"
+WIN_MIN_DISK = 128  # the Windows image's own disk is 127 GiB
+# The Windows license on top of the Linux size price: eastus pay-as-you-go, retail prices API 2026-11
+# (D4s_v4 Windows $0.376/h vs Linux $0.192/h = $0.046 per vCPU hour); options.win_usd_vcpu_h replaces it
+WIN_USD_VCPU_H = 0.046
+# Git for Windows (bash, coreutils, tar, gzip: the shell every ssh op runs in), checked by sha256 in the box;
+# options.git_url and options.git_sha256 replace them together
+GIT_URL = "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe"
+GIT_SHA256 = "4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f"
+WIN_READY = "ALLBOX-WINDOWS-READY"
+# Run once by az run-command (as SYSTEM) on a new Windows box; {key}, {git_url} and {git_sha256} filled in.
+# Prints WIN_READY last: anything else (an error stops the script) fails the create.
+WIN_SETUP = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {{
+  Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
+}}
+$gi = Join-Path $env:TEMP 'allbox-git.exe'
+Invoke-WebRequest -UseBasicParsing -Uri '{git_url}' -OutFile $gi
+if ((Get-FileHash -Algorithm SHA256 $gi).Hash -ne '{git_sha256}') {{ throw 'Git installer sha256 mismatch' }}
+$p = Start-Process -Wait -PassThru -FilePath $gi -ArgumentList '/VERYSILENT','/NORESTART','/NOCANCEL','/SP-','/SUPPRESSMSGBOXES'
+if ($p.ExitCode -ne 0) {{ throw "Git installer exit $($p.ExitCode)" }}
+Remove-Item -Force $gi
+$bash = 'C:\Program Files\Git\bin\bash.exe'
+if (-not (Test-Path $bash)) {{ throw 'no Git Bash after install' }}
+New-Item -Force -Path 'HKLM:\SOFTWARE\OpenSSH' | Out-Null
+New-ItemProperty -Force -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value $bash -PropertyType String | Out-Null
+$ak = 'C:\ProgramData\ssh\administrators_authorized_keys'
+New-Item -Force -ItemType Directory -Path 'C:\ProgramData\ssh' | Out-Null
+Set-Content -Path $ak -Value '{key}' -Encoding ascii
+icacls $ak /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+New-Item -Force -ItemType Directory -Path 'C:\work' | Out-Null
+$fstab = 'C:\Program Files\Git\etc\fstab'
+if (-not (Select-String -Quiet -SimpleMatch -Path $fstab -Pattern 'C:/work /work ')) {{
+  Add-Content -Path $fstab -Value 'C:/work /work ntfs binary,noacl 0 0'
+}}
+try {{ Add-MpPreference -ExclusionPath 'C:\work','C:\Users' }} catch {{ }}
+$au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+New-Item -Force -Path $au | Out-Null
+New-ItemProperty -Force -Path $au -Name NoAutoUpdate -Value 1 -PropertyType DWord | Out-Null
+Set-Service sshd -StartupType Automatic
+Restart-Service sshd
+if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {{
+  New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+}}
+Write-Output '{ready}'
+"""
 DAY_S = 24 * 3600
 EXPIRES_TAG = f"{LABEL}-expires"
 KIND_TAG = f"{LABEL}-kind"  # "snapshot" on a snapshot group: never a box
@@ -538,6 +597,33 @@ class AzureProvider(Provider):
 
     # ------------------------------------------------------------ create
 
+    def os(self) -> str:
+        """options.os: "linux" (default, Ubuntu) or "windows" (Windows Server over OpenSSH + Git Bash)."""
+        v = str(self.config.get("os") or "linux").strip().lower()
+        if v not in OSES:
+            raise ProviderError(f"azure options.os: {v!r} is not one of {', '.join(OSES)}", "bad_request")
+        return v
+
+    def windows_checks(self, req: dict, arch: str) -> None:
+        """What a Windows box cannot do, refused before any az call."""
+        if arch != "x64":
+            raise ProviderError("azure: Windows boxes are x64 only", "unsupported")
+        if req.get("from"):
+            raise ProviderError("azure: Windows boxes cannot start from a snapshot", "unsupported")
+        if self.os_disk() == "ephemeral" or self.work_disk() == "local":
+            raise ProviderError("azure: os_disk ephemeral and work_disk local are Linux only", "bad_request")
+        self.git_pin()
+
+    def git_pin(self) -> tuple[str, str]:
+        """(url, sha256) of the Git for Windows installer: options.git_url needs its own options.git_sha256."""
+        url = str(self.config.get("git_url") or GIT_URL)
+        sha = str(self.config.get("git_sha256") or (GIT_SHA256 if url == GIT_URL else ""))
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            raise ProviderError("azure options.git_url needs options.git_sha256 (64 hex)", "bad_request")
+        if not url.startswith("https://") or "'" in url or "\n" in url:
+            raise ProviderError("azure options.git_url must be an https URL with no quote", "bad_request")
+        return url, sha.upper()
+
     def os_disk(self) -> str:
         """options.os_disk: "managed" (default, a managed disk of options.storage) or "ephemeral" (local NVMe)."""
         v = str(self.config.get("os_disk") or "managed").strip().lower()
@@ -575,9 +661,16 @@ class AzureProvider(Provider):
         arch = req.get("arch") or "x64"
         if arch not in self.CAPS.arch:
             raise ProviderError(f"azure has no {arch} boxes", "unsupported")
+        win = self.os() == "windows"
+        if win:
+            self.windows_checks(req, arch)
         src = self.snap_source(str(req["from"])) if req.get("from") else None
-        disk = max(MIN_DISK, int(-(-float(req.get("disk_gib") or 0) // 1)), src["disk_gib"] if src else 0)
+        floor = WIN_MIN_DISK if win else MIN_DISK
+        disk = max(floor, int(-(-float(req.get("disk_gib") or 0) // 1)), src["disk_gib"] if src else 0)
         size = self.pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 1), arch, disk)
+        rate = size.get("usd_h")
+        if win and rate is not None:  # the Windows license, per vCPU
+            rate = round(float(rate) + size["cpu"] * float(self.config.get("win_usd_vcpu_h", WIN_USD_VCPU_H)), 4)
         life_s = int(req["life_s"] if req.get("life_s") is not None else 3600)  # 0 = kept: no auto-shutdown
         ip = self.my_ip()
         labels = {str(k): str(v) for k, v in (req.get("labels") or {}).items()}
@@ -585,7 +678,12 @@ class AzureProvider(Provider):
             image, regions = src["image"], [src["region"]]
             labels[f"{LABEL}-from"] = str(req["from"])
         else:
-            image = req.get("image") or R.prebuilt_ref(self.config, req) or self.config.get("image") or IMAGES[arch]
+            image = (
+                req.get("image")
+                or R.prebuilt_ref(self.config, req)
+                or self.config.get("image")
+                or (WIN_IMAGE if win else IMAGES[arch])
+            )
             regions = self.config.get("regions") or ["eastus"]
         refused = []
         for region in regions:
@@ -602,7 +700,7 @@ class AzureProvider(Provider):
                 "mem_gib": size["mem_gib"],
                 "disk_gib": disk,
                 "host": self._info(rg)["ip"],
-                "rate_usd_h": size.get("usd_h"),  # the size's own list price (CAPS.price is a rough fit)
+                "rate_usd_h": rate,  # the size's own list price (CAPS.price is a rough fit), Windows license added
             }
         kinds = [az_kind(r) for r in refused]
         kind = "quota" if "quota" in kinds else "size" if kinds and all(k == "size" for k in kinds) else "outage"
@@ -624,39 +722,14 @@ class AzureProvider(Provider):
         try:
             self.grant_cleaner(rg)
             nsg = rg + "NSG"
-            # The VM is made on an NSG that already holds its rules: a none box never boots with a way out.
+            # The VM is made on an NSG that already holds its rules: a none box never boots with a way out (a
+            # Windows box gets its deny rules right after setup, before create returns: nothing of the caller is
+            # on it yet).
             self.az("network", "nsg", "create", "-g", rg, "-n", nsg, "-l", region, "--tags", *tags, json_out=False)
             self.ssh_rule(rg, ip)
-            if mode == "none":
-                for rule, prio, dest in (
-                    ("no-dns-out", "3990", "AzurePlatformDNS"),
-                    ("no-internet-out", "4000", "Internet"),
-                ):
-                    self.az(
-                        "network",
-                        "nsg",
-                        "rule",
-                        "create",
-                        "-g",
-                        rg,
-                        "--nsg-name",
-                        nsg,
-                        "-n",
-                        rule,
-                        "--priority",
-                        prio,
-                        "--direction",
-                        "Outbound",
-                        "--destination-address-prefixes",
-                        dest,
-                        "--destination-port-ranges",
-                        "*",
-                        "--access",
-                        "Deny",
-                        "--protocol",
-                        "*",
-                        json_out=False,
-                    )
+            win = self.os() == "windows"
+            if mode == "none" and not win:  # a Windows box gets them right after its setup (WIN_SETUP)
+                self.deny_out(rg, nsg)
             vm = self.az(
                 "vm",
                 "create",
@@ -672,8 +745,9 @@ class AzureProvider(Provider):
                 image,
                 "--admin-username",
                 USER,
-                "--ssh-key-values",
-                str(key) + ".pub",
+                *(["--admin-password", self.win_password(rg)] if win else ["--ssh-key-values", str(key) + ".pub"]),
+                # a Windows computer name is at most 15 characters: "ab-" + the group's 10 hex
+                *(["--computer-name", "ab-" + rg[len(PREFIX) :]] if win else []),
                 "--os-disk-size-gb",
                 str(disk),
                 *self.disk_args(),
@@ -690,8 +764,16 @@ class AzureProvider(Provider):
                 "vm", "show", "-d", "-g", rg, "-n", rg, "--query", "publicIps", json_out=False
             )
             self._save(rg, ip=ip_box, region=region, size=size["name"])
-            self._save(rg, os_disk=self.os_disk(), work_disk=self.work_disk())
+            self._save(rg, os_disk=self.os_disk(), work_disk=self.work_disk(), os=self.os())
             self.set_shutdown(rg, life_s, create=True)
+            if win:
+                self.win_setup(rg, key)
+                if mode == "none":
+                    self.deny_out(rg, nsg)
+                deadline = time.time() + float(self.config.get("ready_wait_s") or 420)
+                R.wait_ssh(self.ssh(rg), deadline, R.MKWORK, sleep=self.sleep)
+                self._save(rg, live_at=time.time())
+                return rg
             ready = (
                 # the box's own name in /etc/hosts, so sudo never waits on a DNS lookup a none box cannot make
                 # (a whole field match: grep -w would take allbox-ab for allbox-abc)
@@ -718,6 +800,75 @@ class AzureProvider(Provider):
             R.cleanup_failed_create(lambda: self.op_destroy({"id": rg}), rg, e, sleep=self.sleep)
             raise e from None
         return rg
+
+    def deny_out(self, rg: str, nsg: str) -> None:
+        """network none: deny outbound to the Internet service tag and to Azure's DNS resolver."""
+        for rule, prio, dest in (
+            ("no-dns-out", "3990", "AzurePlatformDNS"),
+            ("no-internet-out", "4000", "Internet"),
+        ):
+            self.az(
+                "network",
+                "nsg",
+                "rule",
+                "create",
+                "-g",
+                rg,
+                "--nsg-name",
+                nsg,
+                "-n",
+                rule,
+                "--priority",
+                prio,
+                "--direction",
+                "Outbound",
+                "--destination-address-prefixes",
+                dest,
+                "--destination-port-ranges",
+                "*",
+                "--access",
+                "Deny",
+                "--protocol",
+                "*",
+                json_out=False,
+            )
+
+    def win_password(self, rg: str) -> str:
+        """A random admin password for a Windows box (Azure needs one), kept only in the box's key folder."""
+        pw = "Ab1!" + secrets.token_urlsafe(24)
+        d = R.box_key(self.name, rg).parent
+        f = d / "admin_password"
+        f.write_text(pw)
+        f.chmod(0o600)
+        return pw
+
+    def win_setup(self, rg: str, key: Path) -> None:
+        """WIN_SETUP through az run-command: OpenSSH + Git Bash + the box key + /work. Fails the create unless
+        the script printed WIN_READY."""
+        git_url, git_sha = self.git_pin()
+        pub = R.pub_key(key).strip()
+        if "'" in pub or "\n" in pub:
+            raise ProviderError("azure: a quote or newline in the box key", "bad_request")
+        script = WIN_SETUP.format(key=pub, git_url=git_url, git_sha256=git_sha, ready=WIN_READY)
+        out = self.az(
+            "vm",
+            "run-command",
+            "invoke",
+            "-g",
+            rg,
+            "-n",
+            rg,
+            "--command-id",
+            "RunPowerShellScript",
+            "--scripts",
+            script,
+            timeout=float(self.config.get("win_setup_s") or 1800),
+        )
+        msgs = {str(v.get("code") or ""): str(v.get("message") or "") for v in (out or {}).get("value") or []}
+        stdout = "".join(m for c, m in msgs.items() if "StdOut" in c)
+        if WIN_READY not in stdout:
+            err = "".join(m for c, m in msgs.items() if "StdErr" in c).strip() or stdout.strip()
+            raise ProviderError(keys.scrub(f"azure {rg}: Windows setup failed: {err[-600:]}"), "other")
 
     def work_cmd(self, rg: str = "") -> str:
         """Shell that makes /work: on the local NVMe (work_disk local: the box's own record when rg is given),
@@ -1003,6 +1154,8 @@ class AzureProvider(Provider):
         if req.get("snapshot") and not req.get("start"):
             return self.wait_snapshot(str(req["snapshot"]))
         rg = str(req["id"])
+        if self._info(rg).get("os") == "windows":
+            raise ProviderError(f"azure: box {rg} is a Windows box; snapshots are Linux only", "unsupported")
         self.live(rg)
         vm = self.az("vm", "show", "-g", rg, "-n", rg) or {}
         osd = (vm.get("storageProfile") or {}).get("osDisk") or {}
