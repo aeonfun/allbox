@@ -68,8 +68,29 @@ def test_create_prebuilt_image(fake):  # noqa: F811
     assert creates(state)[-1]["image"] == "ws/myapp-lean-janus@sha256:ab"
     p.call("create", {"cpu": 2, "mem_gib": 2, "prebuilt": "nope"})
     assert creates(state)[-1]["image"] == "ws/base"
-    p.call("create", {"cpu": 2, "mem_gib": 2, "prebuilt": "lean-janus", "image": "ws/own"})
-    assert creates(state)[-1]["image"] == "ws/own"
+    # a request's own image is any OCI ref: the SDK's container_image, with the image-preparation wait
+    p.call("create", {"cpu": 2, "mem_gib": 2, "prebuilt": "lean-janus", "image": "python:3.12-slim"})
+    kw = creates(state)[-1]
+    assert kw["container_image"] == "python:3.12-slim" and "image" not in kw and kw["timeout"] == 900
+    p2 = prov(image_timeout_s=120)
+    p2.call("create", {"cpu": 2, "mem_gib": 2, "image": "ghcr.io/o/r:1.2"})
+    assert creates(state)[-1]["container_image"] == "ghcr.io/o/r:1.2" and creates(state)[-1]["timeout"] == 120
+    # Luxor refuses digest refs: refused before any create, kind image
+    n = len(creates(state))
+    for ref in ("ghcr.io/o/r@sha256:ab", "python:3.12@sha256:ab"):
+        with pytest.raises(ProviderError) as e:
+            p2.call("create", {"cpu": 2, "mem_gib": 2, "image": ref})
+        assert e.value.kind == "image" and "digest" in str(e.value)
+    assert len(creates(state)) == n
+
+
+def test_container_image_failure_is_kind_image(fake):  # noqa: F811
+    (_, lx), _ = fake
+    from allbox.providers.luxor import _kinded
+
+    e = _kinded(lx.ContainerImageError("IMAGE_PULL_FAILED: not found"))
+    assert isinstance(e, ProviderError) and e.kind == "image"
+    assert mod.LuxorProvider.CAPS.images
 
 
 def test_options_tag_names_the_tag_and_created_key(fake):  # noqa: F811
