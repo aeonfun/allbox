@@ -148,6 +148,7 @@ def make_sdk():
         RegistryImageNotFoundError=type("I", (SandboxError,), {}),
         TemplateNotFoundError=type("T", (SandboxError,), {}),
         SnapshotNotFoundError=type("N", (SandboxError,), {}),
+        ContainerImageError=type("O", (SandboxError,), {}),
     )
     return (types.SimpleNamespace(Client=Client), errors), state
 

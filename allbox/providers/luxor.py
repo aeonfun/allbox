@@ -23,7 +23,11 @@ See docs/providers/luxor.md.
   Luxor's API timeout alone kills only the top process and left forked children running.
 - The file API is rooted in /home/tenki: put/get stage a tar there and move it with a shell. put takes the request's
   cache/cache_keep and options.put_never (_boxio.pack_req).
-- create with `prebuilt` uses the image options.prebuilt maps it to (a ref Luxor no longer has fails kind image);
+- create with `image` (an OCI ref by tag: Docker Hub, ghcr.io; Luxor refuses digest refs, so allbox refuses them
+  before any call, kind image) uses the SDK's container_image: Luxor pulls and
+  converts it (the first create per image and size waits ~20-30 s, options.image_timeout_s caps it, 900); the box runs
+  as root in /root, /home/tenki still exists for the file API. Pull, unsupported (no shell, not amd64) and too-large
+  failures are kind image. create with `prebuilt` uses the Luxor registry image options.prebuilt maps it to (a ref Luxor no longer has fails kind image);
   `from` starts from a snapshot, checked READY first (else kind image, no box made).
 - snapshot: `start` asks for the save and answers at once (ready false while it saves); the wait form
   ({"id","snapshot"}) waits up to options.snapshot_wait_s (900) for READY. Names carry install, folder, time and the
@@ -51,6 +55,7 @@ HOME = "/home/tenki"  # Luxor's file API only reads and writes under this
 PUT_CHUNK = 1 << 20
 KILL_GRACE_S = 10  # `timeout -k`: SIGTERM at the limit, SIGKILL to the group this much later (as _remote, dedalus)
 API_GRACE_S = 20  # Luxor's own exec timeout fires this long after that, only if the box side did not end it
+IMAGE_TIMEOUT_S = 900  # first create of a container image (and size) waits while Luxor pulls and converts it
 LIFE_SLACK_S = 5  # past_life: a pause this close to the end of the box's life counts as Luxor's max_duration pause
 SIGNALS = {"hangup": 1, "interrupt": 2, "quit": 3, "aborted": 6, "killed": 9, "terminated": 15, "sigkill": 9}
 
@@ -87,6 +92,7 @@ class LuxorProvider(Provider):
         snapshots=True,
         pause=True,
         public_url=True,
+        images=True,  # any OCI ref through the SDK's container_image (luxor-ai 1.13.0+)
         labels=True,
         native_ttl=False,  # max_duration pauses, never terminates: the reaper ends the box at its TTL
         max_cpu=32,
@@ -98,7 +104,8 @@ class LuxorProvider(Provider):
         extra="luxor",
         notes=(
             "package mode only with options.egress_allowlist (allow lists are on in every workspace). create takes "
-            "prebuilt (options.prebuilt) and from; snapshot takes start/tail and the wait form; list takes "
+            "image (an OCI ref by tag, no digests; the box runs as root, first create per image and size waits ~20-30 s while Luxor "
+            "converts it), prebuilt (options.prebuilt) and from; snapshot takes start/tail and the wait form; list takes "
             "snapshots; get takes file (under /home/tenki only, else tar)."
         ),
         # luxor.ai/docs/pricing, checked 2026-12-09: $0.000014/vCPU-s, $0.0000045/GiB-s, disk $0.00000003/GiB-s
@@ -242,8 +249,13 @@ class LuxorProvider(Provider):
         pre = io.prebuilt_ref(self.config, req)
         if req.get("from"):
             kw["snapshot_id"] = self._ready_snapshot(c, str(req["from"]))
-        elif req.get("image") or pre or self.config.get("image"):
-            kw["image"] = req.get("image") or pre or self.config["image"]
+        elif req.get("image"):  # a registry ref by tag (Docker Hub, ghcr.io, ...): Luxor pulls and converts it
+            if "@" in str(req["image"]):  # live 2026-12-23: "a reference without a digest is required"
+                raise ProviderError(f"luxor takes image refs by tag only, not by digest: {req['image']}", "image")
+            kw["container_image"] = str(req["image"])
+            kw["timeout"] = float(self.config.get("image_timeout_s") or IMAGE_TIMEOUT_S)
+        elif pre or self.config.get("image"):  # a Luxor registry ref (prebuilt map, options.image)
+            kw["image"] = pre or self.config["image"]
         try:
             sb = c.create(**kw)
         except BaseException as e:  # the box may exist although the call failed (a wait that ran out)
@@ -484,7 +496,10 @@ def _kinded(e: BaseException) -> BaseException:
         ("rate", (lx.RateLimitedError,)),
         ("size", (lx.InvalidResourceConfigError,)),
         ("outage", (lx.CapacityUnavailableError,)),
-        ("image", (lx.RegistryImageNotFoundError, lx.TemplateNotFoundError, lx.SnapshotNotFoundError)),
+        (
+            "image",
+            (lx.RegistryImageNotFoundError, lx.TemplateNotFoundError, lx.SnapshotNotFoundError, lx.ContainerImageError),
+        ),
         ("gone", (lx.SessionNotFoundError, lx.SessionTerminatedError)),
     ):
         if isinstance(e, types):

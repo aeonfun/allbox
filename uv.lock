@@ -273,8 +273,8 @@ requires-dist = [
     { name = "daytona", extras = ["v0-sdk"], marker = "extra == 'daytona'", specifier = ">=2.16,<3" },
     { name = "e2b", marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=2.68" },
     { name = "e2b", marker = "python_full_version >= '3.11' and extra == 'e2b'", specifier = ">=2.68" },
-    { name = "luxor-ai", marker = "extra == 'all'", specifier = ">=1.12.3,<2" },
-    { name = "luxor-ai", marker = "extra == 'luxor'", specifier = ">=1.12.3,<2" },
+    { name = "luxor-ai", marker = "extra == 'all'", specifier = ">=1.13.0,<2" },
+    { name = "luxor-ai", marker = "extra == 'luxor'", specifier = ">=1.13.0,<2" },
     { name = "mcp", marker = "extra == 'all'", specifier = ">=1.7" },
     { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.7" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.7" },
@@ -1432,16 +1432,16 @@ wheels = [
 
 [[package]]
 name = "luxor-ai"
-version = "1.12.3"
+version = "1.14.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf" },
     { name = "websocket-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/22/2a/eed5c80313a37bd842bec7b64aafd2eaf5fbe8949cb52baca80bf1c1930b/luxor_ai-1.12.3.tar.gz", hash = "sha256:bf8ea9ba4d3f6445ad16910a51c9e2662dbc641b2d7a1c37fca05b5b50118393", size = 461989, upload-time = "2026-12-17T08:27:36.27Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5d/b5/8b319ac67c6c4f42d5cb605944073a3b065c46c9573aec0555b7c605f6bb/luxor_ai-1.14.1.tar.gz", hash = "sha256:81356261950beb4bb8c809962aba779acf3f8a498c06b4e4c0eee8da0c34aaf7", size = 510191, upload-time = "2026-12-23T08:31:33.156Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8c/ef/3176fa73d595ed7854b3eba76825ae21764064f53a17d4f17486dbd620b0/luxor_ai-1.12.3-py3-none-any.whl", hash = "sha256:bd3779848fc220b0bb224cc0b69ca64238c40d1d36fe9352ae35bb8c4c8ddf31", size = 283022, upload-time = "2026-12-17T08:27:33.609Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/60/12d39ec3dd9454d6d8ed1aefe53d9c75f1683d6a75c2ef0631e53e9b528b/luxor_ai-1.14.1-py3-none-any.whl", hash = "sha256:65c1cc20f72b2513af23a41e003be7c7ad9071c18b73212557007281991eed99", size = 315264, upload-time = "2026-12-23T08:31:31.394Z" },
 ]
 
 [[package]]
