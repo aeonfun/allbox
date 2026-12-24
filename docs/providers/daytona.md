@@ -26,7 +26,7 @@ options = { platform = "v1" }   # only for the older platform
 | create | `v2.create(image, resources=Resources(cpu=cores, memory_mib, disk_mib), user, labels, lifecycle_policy={timeout_seconds: life_s, on_timeout: delete}, region, idempotency_key=ref)`, then makes `/work`. A registry ref image is imported first (below). A create call that fails after the box was made deletes it: the box the error names (`sandbox_id`, a create that ended in error), else the one with its ref label; one already gone is fine |
 | create from | checks first, before any box: prefix name, the create's `install` label matching the name's, snapshot `ready` (else kind `image`). Then `create_from_snapshot` (it takes no network policy, size or user: the snapshot's own), the size checked (a box smaller than the ask is deleted, kind `size`), then `update_network_policy` and a read back before anything runs |
 | exec | `process.start(argv, cwd, env)` (env through the API's env field) and its log stream followed live (resumed from the cursor if the stream drops); guest `timeout` gives exit 124 |
-| put / get | one tar.gz through `fs.write_bytes` / `fs.read_bytes`, unpacked by a shell; `get` with `file: true` reads one file with no tar |
+| put / get | one tar.gz through `fs.upload_file` / `fs.read_bytes`, unpacked by a shell; `get` with `file: true` reads one file with no tar. A put has no total limit: it fails (kind `transfer`, after 3 tries) only when no byte moves for `options.put_idle_s` |
 | list | the listing (`iter()`), filtered on labels here; destroyed boxes left out (search lags new boxes, so it is not used) |
 | destroy | `delete` (waits until destroyed); already gone = success |
 | extend | `update_lifecycle_policy(timeout_seconds=life_s)`, counted from now (checked live) |
@@ -72,6 +72,7 @@ or not `ready`, and a tag (not a `@sha256:` digest) after `options.image_refresh
 | `snapshot_prefix` | `allbox-snap-` | names of this install's snapshots |
 | `snapshot_wait_s` | `900` | the snapshot wait's deadline |
 | `create_timeout_s` | `300` | create wait |
+| `put_idle_s` | `180` | a put try fails after this long with no byte moving |
 | `url_ttl_s` | `3600` | signed preview URL life |
 | `package_hosts` | built-in list | replaces the `package` allow list |
 

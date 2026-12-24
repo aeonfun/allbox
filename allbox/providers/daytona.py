@@ -21,7 +21,7 @@ v2:
 - network none = block_all; package = allow_domains; open = default. The applied policy is read back (create and the
   network op) and the op fails unless it holds the asked mode with no CIDRs.
 - exec starts a process and follows its log stream (resumed from the cursor when a long stream drops); the guest's
-  `timeout` gives exit 124. put/get move one tar.gz through fs.write_bytes / read_bytes.
+  `timeout` gives exit 124. put/get move one tar.gz through fs.upload_file / read_bytes.
 - Sizes: Daytona counts cores (1 core = 2 vCPU); allbox asks ceil(vCPU / 2) cores and reports vCPU back.
 
 v1:
@@ -75,6 +75,7 @@ import os
 import re
 import secrets
 import shlex
+import tempfile
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -102,6 +103,7 @@ V2_IMAGE = "python-3.12-slim"  # a platform image every project can boot
 DONE_V2 = {"destroyed", "destroying"}
 ASLEEP_V2 = {"pausing", "paused", "stopping", "stopped"}  # a persistent box an op wakes first
 IDLE_DISABLED = -1  # the SDK's DISABLED: idle_expiry_seconds opting out of a project's idle timeout
+PUT_IDLE_S = 180  # a put fails after this long with no byte moving (the SDK's own bound is 60)
 LIFE_SLACK_S = 5  # a box this close to the end of its life when found asleep counts as past it
 SIGNALS = {"HUP": 1, "INT": 2, "QUIT": 3, "ABRT": 6, "KILL": 9, "TERM": 15}
 V2_ERROR_KINDS = (
@@ -129,6 +131,8 @@ V2_ERROR_KINDS = (
     ),
     ("bad_request", ("BadRequestError", "UnprocessableEntityError")),
 )
+# The SDK errors of a put or get that timed out or lost its connection: kind transfer there, outage in any other op.
+TRANSFER_ERRORS = {"ClientTimeoutError", "RequestTimeoutError", "ConnectionError"}
 
 
 def _sdk():
@@ -278,6 +282,8 @@ class DaytonaProvider(Provider):
         try:
             return super().call(op, req, on_output)
         except Exception as e:  # noqa: BLE001
+            if op in io.TRANSFER_OPS and type(e).__name__ in TRANSFER_ERRORS:
+                e = ProviderError(f"{self.name} {op}: {type(e).__name__}: {e}", "transfer")
             raise io.wrap(op, _kinded(e), self.name) from None
 
     def prefix(self) -> str:
@@ -889,13 +895,15 @@ class DaytonaV2(DaytonaProvider):
         """8 lowercase letters and digits of a V2 id (sbx_AbCd... has an underscore and capitals)."""
         return (re.sub(r"[^a-z0-9]", "", str(box_id).removeprefix("sbx_").lower()) + "00000000")[:8]
 
-    def client(self):
+    def client(self, idle_s: float = 0):
+        """The v2 client; idle_s replaces the SDK's 60 s request_timeout (for a file transfer: its idle bound)."""
         sdk2 = _sdk2()
-        return sdk2.root.Daytona(sdk2.root.DaytonaConfig(api_key=self.secret)).v2
+        kw = {"request_timeout": idle_s} if idle_s else {}
+        return sdk2.root.Daytona(sdk2.root.DaytonaConfig(api_key=self.secret, **kw)).v2
 
-    def box(self, sid: str):
+    def box(self, sid: str, idle_s: float = 0):
         try:
-            sb = self.client().get(sid)
+            sb = self.client(idle_s).get(sid)
         except Exception as e:  # noqa: BLE001
             if classify(_kinded(e)) == "gone":
                 raise ProviderError(f"box {sid} is gone", "gone") from None
@@ -904,9 +912,9 @@ class DaytonaV2(DaytonaProvider):
             raise ProviderError(f"box {sid} is gone ({_state(sb)})", "gone")
         return sb
 
-    def awake(self, sid: str):
+    def awake(self, sid: str, idle_s: float = 0):
         """The box, running: a persistent box found paused or stopped (by a pause, or by Daytona) is woken first."""
-        sb = self.box(sid)
+        sb = self.box(sid, idle_s)
         if self.persistent and _state(sb) in ASLEEP_V2:
             self.wake(sb, 0)
         return sb
@@ -1173,10 +1181,16 @@ class DaytonaV2(DaytonaProvider):
         return {"exit": int(code), "stdout": out[-CAP:], "stderr": err[-CAP:]}
 
     def op_put(self, req: dict) -> dict:
-        sb = self.awake(str(req["id"]))
+        sb = self.awake(str(req["id"]), float(self.config.get("put_idle_s", PUT_IDLE_S)))
         data, is_dir = io.pack_req(req, self.config)
         tgz = io.tmp_name()
-        io.retry(lambda: sb.fs.write_bytes(tgz, data), sleep=self.sleep)
+        # upload_file, not write_bytes: write_bytes sends the whole body as one write under the request timeout, so a
+        # big tar on a slow link failed while its bytes were still moving. upload_file sends 64 KiB at a time, each
+        # with its own timeout: only a stalled upload fails.
+        with tempfile.NamedTemporaryFile(prefix="allbox-put-", suffix=".tgz") as f:
+            f.write(data)
+            f.flush()
+            io.retry(lambda: sb.fs.upload_file(f.name, tgz), sleep=self.sleep)
         name = str(req["local"]).rstrip("/").rsplit("/", 1)[-1]
         code, _, err = self.sh(sb, io.unpack_remote_cmd(tgz, str(req["remote"]), is_dir, name), 600)
         if code:

@@ -43,6 +43,7 @@ def frame(channel, data):
 def make_sdk():
     state = {"boxes": {}, "calls": [], "files": {}, "n": 0, "answer": None, "policy_lag": 0, "drop_stream": 0}
     state.update(snaps={}, snap_status="pending", snap_ready_after=1, images={}, pull_status="ready")
+    state.update(cfg={}, upload_errors=[])
 
     class Handle:
         def __init__(self, argv, cwd, env):
@@ -73,7 +74,7 @@ def make_sdk():
             self.id = sid
             self.rec = rec
             self.process = types.SimpleNamespace(start=self._start)
-            self.fs = types.SimpleNamespace(write_bytes=self._write, read_bytes=lambda p: state["files"][p])
+            self.fs = types.SimpleNamespace(upload_file=self._upload, read_bytes=lambda p: state["files"][p])
             self.ports = types.SimpleNamespace(
                 signed_preview_link=lambda port, expires_in_seconds=None: types.SimpleNamespace(
                     url=f"https://{port}-{sid}.example"
@@ -87,8 +88,12 @@ def make_sdk():
             state["calls"].append(("start", argv, cwd, env))
             return Handle(argv, cwd, env)
 
-        def _write(self, p, data):
-            state["files"][p] = bytes(data)
+        def _upload(self, local, p):
+            state["calls"].append(("upload", p, state["cfg"].get("request_timeout")))
+            if state["upload_errors"]:
+                raise state["upload_errors"].pop(0)
+            with open(local, "rb") as f:
+                state["files"][p] = f.read()
 
         def refresh_data(self):
             pass
@@ -230,6 +235,7 @@ def make_sdk():
     class Daytona:
         def __init__(self, cfg):
             assert cfg["api_key"] == KEY
+            state["cfg"] = cfg
             self.v2 = Client()
 
     root = types.SimpleNamespace(Daytona=Daytona, DaytonaConfig=lambda **kw: kw)
@@ -591,6 +597,51 @@ def test_put_5mb_round_trip(fake, tmp_path):
         assert t.extractfile("big.bin").read() == src.read_bytes()
 
 
+class ClientTimeoutError(Exception):
+    pass
+
+
+def uploads(fake):
+    return [c for c in fake["calls"] if c[0] == "upload"]
+
+
+def test_put_waits_longer_than_the_sdk_and_tries_again(fake, tmp_path):
+    sid = prov().call("create", create_req())["id"]
+    assert "request_timeout" not in fake["cfg"]  # other ops keep the SDK's own
+    (tmp_path / "a").write_text("x")
+    req = {"id": sid, "local": str(tmp_path / "a"), "remote": "/work/a"}
+    fake["upload_errors"] = [ClientTimeoutError("operation timed out")]
+    prov().call("put", req)
+    assert [c[2] for c in uploads(fake)] == [mod.PUT_IDLE_S] * 2 and mod.PUT_IDLE_S > 60
+    prov(put_idle_s=300).call("put", req)
+    assert uploads(fake)[-1][2] == 300
+
+
+def test_put_and_get_timeouts_are_kind_transfer(fake, tmp_path, monkeypatch):
+    sid = prov().call("create", create_req())["id"]
+    (tmp_path / "a").write_text("x")
+    put = {"id": sid, "local": str(tmp_path / "a"), "remote": "/work/a"}
+    for err in (ClientTimeoutError("operation timed out"), ConnectionError("peer closed connection")):
+        fake["upload_errors"] = [err] * 3
+        with pytest.raises(ProviderError) as e:
+            prov().call("put", put)
+        assert e.value.kind == "transfer" and f"daytona put: {type(err).__name__}" in str(e.value)
+        assert not fake["upload_errors"]
+    fake["upload_errors"] = [ServiceUnavailableError("no")] * 3  # the provider answered 503: still an outage
+    with pytest.raises(ProviderError) as e:
+        prov().call("put", put)
+    assert e.value.kind == "outage"
+
+    def slow(self, sid, idle_s=0):
+        raise ClientTimeoutError("operation timed out")
+
+    monkeypatch.setattr(mod.DaytonaV2, "box", slow)
+    for op, kind in (("get", "transfer"), ("exec", "outage")):
+        with pytest.raises(ProviderError) as e:
+            prov().call(op, {"id": sid, "remote": "/work/a", "local": str(tmp_path / "b"), "cmd": "true"})
+        assert e.value.kind == kind
+
+
 def test_real_sdk_call_shapes(fake):
     """Every kwarg the provider passed to the fake binds to the real 2.x SDK's signature."""
     import inspect
@@ -622,7 +673,10 @@ def test_real_sdk_call_shapes(fake):
                 None, timeout_seconds=c[1], on_timeout="delete"
             )
     inspect.signature(RealClient.delete).bind(None, "sb-1", timeout=120)
-    inspect.signature(real.FileSystemService.write_bytes).bind(None, "/tmp/x", b"x")
+    inspect.signature(real.FileSystemService.upload_file).bind(None, "/tmp/local", "/tmp/x")
+    from daytona import DaytonaConfig
+
+    assert DaytonaConfig(api_key="x", request_timeout=mod.PUT_IDLE_S).request_timeout == mod.PUT_IDLE_S
     inspect.signature(real.FileSystemService.read_bytes).bind(None, "/tmp/x")
     inspect.signature(real.ProcessHandle.stream_logs).bind(None, cursor=None)
     inspect.signature(real.ProcessHandle.wait).bind(None, timeout=30)
