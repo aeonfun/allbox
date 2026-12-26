@@ -68,11 +68,15 @@ def make_sdk():
                 disk_size_gb=r["disk"],
                 timeout_at=r.get("timeout_at"),
                 paused_at=r.get("paused_at"),
+                tags=tuple(r.get("tags") or ()),
             )
 
-        def exec(self, *argv, env=None, timeout=None):
+        def exec(self, *argv, env=None, timeout=None, user=None):
             state["calls"].append(("exec", argv, env, timeout))
             cmd = argv[-1]
+            state.setdefault("users", []).append((cmd, user))
+            if mod.ROOT_MARK in cmd and cmd.startswith("test -e"):
+                return Res(0 if state.get("marked") else 1)
             if "sleep" in cmd:
                 return Res(timed_out=True)
             if "test -e" in cmd and "/nope" in cmd:
@@ -93,6 +97,8 @@ def make_sdk():
 
         def update(self, **kw):
             state["calls"].append(("update", kw))
+            if "tags" in kw:
+                self.rec["tags"] = kw["tags"]
 
         def pause(self):
             self.rec["state"] = "PAUSED"
@@ -121,6 +127,7 @@ def make_sdk():
                 "cpu": kw["cpu_cores"],
                 "mem": kw["memory_mb"],
                 "disk": kw["disk_size_gb"],
+                "tags": kw.get("tags"),
             }
             return Box(sid)
 

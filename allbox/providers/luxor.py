@@ -23,10 +23,10 @@ See docs/providers/luxor.md.
   Luxor's API timeout alone kills only the top process and left forked children running.
 - The file API is rooted in /home/tenki: put/get stage a tar there and move it with a shell. put takes the request's
   cache/cache_keep and options.put_never (_boxio.pack_req).
-- create with `image` (an OCI ref by tag: Docker Hub, ghcr.io; Luxor refuses digest refs, so allbox refuses them
-  before any call, kind image) uses the SDK's container_image: Luxor pulls and
-  converts it (the first create per image and size waits ~20-30 s, options.image_timeout_s caps it, 900); the box runs
-  as root in /root, /home/tenki still exists for the file API. Pull, unsupported (no shell, not amd64) and too-large
+- create with `image` (an OCI ref by tag or digest: Docker Hub, ghcr.io) uses the SDK's container_image: Luxor pulls and
+  converts it (the first create per image and size waits 20 s to 6 min, options.image_timeout_s caps it, 900); every command
+  runs as root whatever the image's USER is (tag "<tag>-root" on the box, ROOT_MARK in it so a box made from its
+  snapshot does too), in a plain `bash -c` so the image's own PATH stays, /home/tenki still exists for the file API. Pull, unsupported (no shell, not amd64) and too-large
   failures are kind image. create with `prebuilt` uses the Luxor registry image options.prebuilt maps it to (a ref Luxor no longer has fails kind image);
   `from` starts from a snapshot, checked READY first (else kind image, no box made).
 - snapshot: `start` asks for the save and answers at once (ready false while it saves); the wait form
@@ -56,6 +56,7 @@ PUT_CHUNK = 1 << 20
 KILL_GRACE_S = 10  # `timeout -k`: SIGTERM at the limit, SIGKILL to the group this much later (as _remote, dedalus)
 API_GRACE_S = 20  # Luxor's own exec timeout fires this long after that, only if the box side did not end it
 IMAGE_TIMEOUT_S = 900  # first create of a container image (and size) waits while Luxor pulls and converts it
+ROOT_MARK = "/etc/allbox-root"  # in a box whose commands run as root; a snapshot carries it (tags do not survive one)
 LIFE_SLACK_S = 5  # past_life: a pause this close to the end of the box's life counts as Luxor's max_duration pause
 SIGNALS = {"hangup": 1, "interrupt": 2, "quit": 3, "aborted": 6, "killed": 9, "terminated": 15, "sigkill": 9}
 
@@ -104,8 +105,8 @@ class LuxorProvider(Provider):
         extra="luxor",
         notes=(
             "package mode only with options.egress_allowlist (allow lists are on in every workspace). create takes "
-            "image (an OCI ref by tag, no digests; the box runs as root, first create per image and size waits ~20-30 s while Luxor "
-            "converts it), prebuilt (options.prebuilt) and from; snapshot takes start/tail and the wait form; list takes "
+            "image (an OCI ref by tag or digest; commands run as root, first create per image and size waits 20 s to 6 min while "
+            "Luxor converts it), prebuilt (options.prebuilt) and from; snapshot takes start/tail and the wait form; list takes "
             "snapshots; get takes file (under /home/tenki only, else tar)."
         ),
         # luxor.ai/docs/pricing, checked 2026-12-09: $0.000014/vCPU-s, $0.0000045/GiB-s, disk $0.00000003/GiB-s
@@ -173,26 +174,30 @@ class LuxorProvider(Provider):
         return end <= (at if at is not None else time.time()) + LIFE_SLACK_S
 
     def sh(self, sb, cmd: str, timeout: float = 600, env=None, on_output: OutputFn | None = None, login=False):
-        """(exit, stdout, stderr) of a bash string. Timeout = 124, a signal kill = 128+N.
+        """(exit, stdout, stderr) of a bash string. Timeout = 124, a signal kill = 128+N. Runs as root in a box
+        tagged root_tag (made from a container image), else as the session user.
 
         With a timeout the command runs under `timeout -k KILL_GRACE_S N`: GNU timeout puts it in its own process
         group and signals the whole group at N s, so children it forked (`cmd &` too) die with it. Luxor's own exec
         timeout kills only the process it started (checked live: a forked busy loop kept a core after the 124), so
         the API timeout is set later as a backstop. Jobs from `allbox start` detach with setsid and are not touched.
         """
-        shell = "-lc" if login else "-c"
+        root = self.root_tag in (getattr(sb.info, "tags", None) or ())
+        # an image's own PATH (go, cargo) comes with the exec; a login shell's /etc/profile would reset it
+        shell = "-lc" if login and not root else "-c"
         argv: tuple = ("bash", shell, cmd)
         t = None
         if timeout and timeout > 0:
             n = math.ceil(float(timeout))
             argv = ("timeout", "-k", str(KILL_GRACE_S), str(n)) + argv
             t = n + KILL_GRACE_S + API_GRACE_S
+        who = {"user": "root"} if root else {}
         if on_output is None:
-            r = sb.exec(*argv, env=env or None, timeout=t)
+            r = sb.exec(*argv, env=env or None, timeout=t, **who)
             out, err = _text(r.stdout), _text(r.stderr)
         else:
             col = io.Collector(on_output)
-            proc = sb.start(*argv, env=env or None, timeout=t, stream_only=True)
+            proc = sb.start(*argv, env=env or None, timeout=t, stream_only=True, **who)
             proc.close_stdin()
             ts = [
                 threading.Thread(target=_pump, args=(proc.stdout, col, "stdout"), daemon=True),
@@ -249,9 +254,8 @@ class LuxorProvider(Provider):
         pre = io.prebuilt_ref(self.config, req)
         if req.get("from"):
             kw["snapshot_id"] = self._ready_snapshot(c, str(req["from"]))
-        elif req.get("image"):  # a registry ref by tag (Docker Hub, ghcr.io, ...): Luxor pulls and converts it
-            if "@" in str(req["image"]):  # live 2026-12-23: "a reference without a digest is required"
-                raise ProviderError(f"luxor takes image refs by tag only, not by digest: {req['image']}", "image")
+        elif req.get("image"):  # a registry ref, tag or digest (Docker Hub, ghcr.io, ...): Luxor pulls and converts it
+            kw["tags"] = [self.tag, self.root_tag]
             kw["container_image"] = str(req["image"])
             kw["timeout"] = float(self.config.get("image_timeout_s") or IMAGE_TIMEOUT_S)
         elif pre or self.config.get("image"):  # a Luxor registry ref (prebuilt map, options.image)
@@ -264,7 +268,13 @@ class LuxorProvider(Provider):
                 _safe.cleanup_or_raise(e, made.id, made.terminate)
             raise
         try:
-            code, _, err = self.sh(sb, io.MKWORK, 60)
+            setup = io.MKWORK
+            if req.get("from") and self.sh(sb, f"test -e {ROOT_MARK}", 60)[0] == 0:
+                sb.update(tags=[self.tag, self.root_tag])
+                sb.refresh()
+            elif req.get("image"):
+                setup = f": > {ROOT_MARK} && {{ {io.MKWORK}; }}"
+            code, _, err = self.sh(sb, setup, 60)
             if code:
                 raise ProviderError("mkdir /work failed: " + err[-300:], "other")
             sb.refresh()
@@ -283,6 +293,11 @@ class LuxorProvider(Provider):
     @property
     def tag(self) -> str:
         return str(self.config.get("tag") or TAG)
+
+    @property
+    def root_tag(self) -> str:
+        """Extra tag of a box whose commands run as root (one made from a container image, or from its snapshot)."""
+        return f"{self.tag}-root".lower()  # Luxor keeps tags lower case
 
     @property
     def created_key(self) -> str:
