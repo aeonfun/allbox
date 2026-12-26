@@ -28,7 +28,7 @@ turn them off for one), so the option is an opt in, not a support ask.
 | `egress_allowlist` | `false` | adds `package` (allow lists are on in every workspace unless support turned them off) |
 | `allow_inbound` | `false` | let `url` expose ports |
 | `pause_retention_s` | `600` | how long a box Luxor paused at max duration is kept before Luxor drops it (clamped to 60 s .. 24 h) |
-| `image` | Luxor base | a Luxor registry image used when the request names none (a request's `image` is any OCI ref by tag) |
+| `image` | Luxor base | a Luxor registry image used when the request names none (a request's `image` is any OCI ref, by tag or digest) |
 | `image_timeout_s` | `900` | how long the first create of an OCI image (per image and size) may wait while Luxor converts it |
 | `url_ttl_s` | none | life of an exposed URL |
 | `api_url` | SDK default | API override |
@@ -49,12 +49,12 @@ turn them off for one), so the option is an opt in, not a support ask.
 - Metadata keys that look like secrets (a key named `token`) are rejected: never call a label a token.
 - The 5 GB default disk has only about 2 GB free; ask `--disk 20` or more for repos and installs.
 - No Docker in the base image: `sudo apt-get install -y docker.io && sudo systemctl start docker`.
-- A request's `image` is an OCI ref by tag (`python:3.12-slim`, `ghcr.io/o/r:1.2`), created through the SDK's
-  `container_image`: the first create per image and size waits ~20-30 s while Luxor converts it, later ones ~2 s.
-  The box runs as root in /root (not tenki); /home/tenki is still there for the file API. Private registries need a
-  registry credential in the workspace settings. Images with no shell or not linux/amd64 fail kind image. Digest refs (`@sha256:...`, with or without a tag)
-  are refused by Luxor ("a reference without a digest is required", 2026-12-23), so allbox refuses them first, kind
-  image, no box made.
+- A request's `image` is an OCI ref by tag or digest (`python:3.12-slim`, `ghcr.io/o/r@sha256:...`), created through the SDK's
+  `container_image`: the first create per image and size waits 20 s to 6 min while Luxor converts it, later ones ~3-9 s.
+  Every command runs as root, also when the image has another `USER` (the box gets the tag `<tag>-root`; a box made
+  from its snapshot keeps it), in a plain `bash -c`: a login shell would reset the image's PATH (go, cargo); /home/tenki is still there for the file API. Private registries need a
+  registry credential in the workspace settings. Images with no shell or not linux/amd64 fail kind image. With both a tag and a
+  digest the digest wins; one that does not exist fails kind image (digest refs work since 2026-12-26).
 - Prebuilt images have a minimum size (for example 2 vCPU / 4 GiB); a smaller ask is refused and no box is made.
 - exec refuses a paused box: resume restarts billing, so it is never done implicitly. A box paused past its life
   (Luxor's max_duration pause: `timeout_at`, else the create time plus the `allbox-life` label, at or before

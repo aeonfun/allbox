@@ -75,13 +75,50 @@ def test_create_prebuilt_image(fake):  # noqa: F811
     p2 = prov(image_timeout_s=120)
     p2.call("create", {"cpu": 2, "mem_gib": 2, "image": "ghcr.io/o/r:1.2"})
     assert creates(state)[-1]["container_image"] == "ghcr.io/o/r:1.2" and creates(state)[-1]["timeout"] == 120
-    # Luxor refuses digest refs: refused before any create, kind image
-    n = len(creates(state))
-    for ref in ("ghcr.io/o/r@sha256:ab", "python:3.12@sha256:ab"):
-        with pytest.raises(ProviderError) as e:
-            p2.call("create", {"cpu": 2, "mem_gib": 2, "image": ref})
-        assert e.value.kind == "image" and "digest" in str(e.value)
-    assert len(creates(state)) == n
+    for ref in ("ghcr.io/o/r@sha256:ab", "python:3.12@sha256:ab"):  # digest refs go through as given
+        p2.call("create", {"cpu": 2, "mem_gib": 2, "image": ref})
+        assert creates(state)[-1]["container_image"] == ref
+
+
+def test_image_box_commands_run_as_root(fake, tmp_path):  # noqa: F811
+    """An image whose USER is not root (unblob, foundry) has no sudo: /work, exec and put all run as root."""
+    _, state = fake
+    p = prov(tag="myapp")
+    sid = p.call("create", {"cpu": 2, "mem_gib": 2, "image": "o/r@sha256:ab"})["id"]
+    assert creates(state)[-1]["tags"] == ["myapp", "myapp-root"]
+    assert mod.ROOT_MARK in state["users"][-1][0] and "mkdir -p /work" in state["users"][-1][0]
+    p.call("exec", {"id": sid, "cmd": "make"})
+    p.call("exec", {"id": sid, "cmd": "make"}, on_output=lambda *a: None)
+    assert [c for c in state["calls"] if c[0] == "start"][-1][2]["user"] == "root"
+    # no login shell: /etc/profile would drop the image's own PATH (go, cargo)
+    assert not any("-lc" in c[1] for c in state["calls"] if c[0] in ("exec", "start"))
+    (tmp_path / "f").write_text("x")
+    p.call("put", {"id": sid, "local": str(tmp_path / "f"), "remote": "/work/f"})
+    assert {u for _, u in state["users"]} == {"root"}
+
+
+def test_plain_box_commands_run_as_the_session_user(fake):  # noqa: F811
+    _, state = fake
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1})["id"]
+    p.call("exec", {"id": sid, "cmd": "make"})
+    p.call("exec", {"id": sid, "cmd": "make"}, on_output=lambda *a: None)
+    assert creates(state)[-1]["tags"] == ["allbox"] and {u for _, u in state["users"]} == {None}
+    assert "user" not in [c for c in state["calls"] if c[0] == "start"][-1][2]
+    assert "-lc" in [c for c in state["calls"] if c[0] == "start"][-1][1]
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_box_from_an_image_box_snapshot_keeps_root(snaps, marked):  # noqa: F811
+    _, state = snaps if isinstance(snaps, tuple) else (None, snaps)
+    state["snaps"]["snap-9"] = {"state": "READY", "name": "x", "created_at": None}
+    state["marked"] = marked
+    p = prov()
+    sid = p.call("create", {"cpu": 1, "mem_gib": 1, "from": "snap-9"})["id"]
+    p.call("exec", {"id": sid, "cmd": "make"})
+    want = "root" if marked else None
+    assert [u for c, u in state["users"] if "/work" in c or c == "make"] == [want, want]
+    assert (("update", {"tags": ["allbox", "allbox-root"]}) in state["calls"]) is marked
 
 
 def test_container_image_failure_is_kind_image(fake):  # noqa: F811
