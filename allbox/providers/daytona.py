@@ -104,6 +104,8 @@ DONE_V2 = {"destroyed", "destroying"}
 ASLEEP_V2 = {"pausing", "paused", "stopping", "stopped"}  # a persistent box an op wakes first
 IDLE_DISABLED = -1  # the SDK's DISABLED: idle_expiry_seconds opting out of a project's idle timeout
 PUT_IDLE_S = 180  # a put fails after this long with no byte moving (the SDK's own bound is 60)
+WAKE_QUEUE_S = 45  # a resume or start waits this long for capacity (the server's own default is a day)
+BOOT_S = 75  # on top of a server-side deadline: the client outwaits it, so it sees how the op ended
 LIFE_SLACK_S = 5  # a box this close to the end of its life when found asleep counts as past it
 SIGNALS = {"HUP": 1, "INT": 2, "QUIT": 3, "ABRT": 6, "KILL": 9, "TERM": 15}
 V2_ERROR_KINDS = (
@@ -119,6 +121,7 @@ V2_ERROR_KINDS = (
     (
         "outage",
         (
+            "QueueTimeoutError",
             "ServiceUnavailableError",
             "OverloadedError",
             "InternalServerError",
@@ -182,7 +185,7 @@ def _sdk2():
         raise ProviderError("daytona SDK missing: pip install 'allbox[daytona]'", "unsupported") from e
     if not hasattr(daytona.Daytona, "v2"):
         raise ProviderError(
-            "the current Daytona platform needs the 2.x SDK: pip install 'daytona>=2.16,<3'", "unsupported"
+            "the current Daytona platform needs the 2.x SDK: pip install 'daytona>=2.20,<3'", "unsupported"
         )
     import daytona.v2 as v2
 
@@ -936,13 +939,19 @@ class DaytonaV2(DaytonaProvider):
                 pass
             raise ProviderError(f"box {sb.id} is gone: its life ended while it was {st}", "gone")
         if st == "paused":
-            sb.resume(timeout=120)  # memory and processes kept
+            sb.resume(**self.wake_wait())  # memory and processes kept
         elif st == "stopped":
-            sb.start(timeout=120)  # disk kept, processes lost
+            sb.start(**self.wake_wait())  # disk kept, processes lost
         elif not life_s:
             return  # already running: its timeout was not re-armed
         if end is not None:
             self.arm(sb, max(60, math.ceil(end - time.time())))
+
+    def wake_wait(self) -> dict:
+        """A resume or start with no free capacity queues at Daytona, up to a day by default, and a client that gives
+        up does not cancel it: the box would wake later with nobody using it. So the server gets a short deadline."""
+        queue = max(1, int(self.config.get("wake_queue_s", WAKE_QUEUE_S)))
+        return {"timeout": queue + BOOT_S, "queue_timeout_seconds": queue}
 
     def arm(self, sb, life: int) -> None:
         """Delete the box life seconds from now (the timeout re-anchors from now; older servers counted it from
@@ -1098,13 +1107,16 @@ class DaytonaV2(DaytonaProvider):
         labels = io.create_labels(req)
         from ..guard import REF_LABEL
 
+        limit = max(1, int(self.config.get("create_timeout_s", 300)))
         kw: dict[str, Any] = dict(
             name=req.get("name") or None,
             labels=labels,
             lifecycle_policy={"timeout_seconds": int(req.get("life_s") or 3600), "on_timeout": "delete"},
             region=self.config.get("region", "us"),
             idempotency_key=labels[REF_LABEL],  # a create retried after a lost answer is not made twice
-            wait_seconds=int(self.config.get("create_timeout_s", 300)),
+            # the server's deadline to place and boot the box (its default is a day); the client waits a bit longer
+            create_timeout_seconds=limit,
+            wait_seconds=limit + 15,
         )
         if self.persistent:  # no idle pause or stop handed down by the project: the host pauses its boxes itself
             kw["lifecycle_policy"]["idle_expiry_seconds"] = IDLE_DISABLED
@@ -1133,6 +1145,8 @@ class DaytonaV2(DaytonaProvider):
             made_id = str(getattr(e, "sandbox_id", "") or "") or getattr(self._find_ref(d, labels[REF_LABEL]), "id", "")
             if made_id:
                 _safe.cleanup_or_raise(e, made_id, lambda: self.op_destroy({"id": made_id}))  # a gone box is fine
+            if getattr(e, "reason", None) == "boot_timed_out":  # placed but never booted: Daytona's fault, not "gone"
+                raise ProviderError(f"{type(e).__name__}: {e}", "outage") from None
             raise
         try:
             sb.wait(until="started", timeout=120)

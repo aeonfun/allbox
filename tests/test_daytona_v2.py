@@ -135,12 +135,16 @@ def make_sdk():
             state["calls"].append(("pause", self.id))
             self.rec["state"] = "paused"
 
-        def resume(self, timeout=60):
+        def resume(self, timeout=60, queue_timeout_seconds=None):
             state["calls"].append(("resume", self.id))
+            state["wake_wait"] = (timeout, queue_timeout_seconds)
+            if state.get("wake_error"):
+                raise state["wake_error"]
             self.rec["state"] = "started"
 
-        def start(self, timeout=60):
+        def start(self, timeout=60, queue_timeout_seconds=None):
             state["calls"].append(("start_box", self.id))
+            state["wake_wait"] = (timeout, queue_timeout_seconds)
             self.rec["state"] = "started"
 
         def update_lifecycle_policy(self, timeout_seconds=None, on_timeout=None):
@@ -583,6 +587,51 @@ def test_create_terminal_error_deletes_named_box(fake, monkeypatch):
     assert ("delete", "sb-2") not in fake["calls"] and "cleanup" not in str(e.value)
 
 
+def test_create_and_wake_send_a_server_side_deadline(fake):
+    """Daytona queues for up to a day by default, and a client that gives up does not cancel it."""
+    prov(create_timeout_s=60).call("create", create_req())
+    kw = fake["calls"][0][2]
+    assert kw["create_timeout_seconds"] == 60 and kw["wait_seconds"] > 60
+    for asleep in ("paused", "stopped"):
+        for cfg, queue in (({}, 45), ({"wake_queue_s": 200}, 200)):
+            fake["boxes"]["sb-1"]["state"] = asleep
+            prov(persistent=True, **cfg).call("resume", {"id": "sb-1"})
+            assert fake["wake_wait"][1] == queue and fake["wake_wait"][0] > queue
+
+
+class QueueTimeoutError(Exception):
+    pass
+
+
+def test_wake_queue_timeout_is_an_outage_and_keeps_the_box(fake):
+    p = prov(persistent=True)
+    sid = p.call("create", create_req())["id"]
+    fake["boxes"][sid]["state"] = "paused"
+    fake["wake_error"] = QueueTimeoutError("no runner")
+    with pytest.raises(ProviderError) as e:
+        p.call("exec", {"id": sid, "cmd": "true"})
+    assert e.value.kind == "outage" and ("delete", sid) not in fake["calls"]
+
+
+@pytest.mark.parametrize("reason,kind", [("boot_timed_out", "outage"), ("other", "gone")])
+def test_create_boot_timeout_is_an_outage(fake, monkeypatch, reason, kind):
+    cls = type(mod._sdk2().root.Daytona({"api_key": KEY}).v2)
+    real_create = cls.create
+
+    class SandboxTerminalStateError(Exception):
+        pass
+
+    def failing(self, image=None, **kw):
+        e = SandboxTerminalStateError("entered error")
+        e.sandbox_id, e.reason = real_create(self, image, **kw).id, reason
+        raise e
+
+    monkeypatch.setattr(cls, "create", failing)
+    with pytest.raises(ProviderError) as e:
+        prov().call("create", create_req())
+    assert e.value.kind == kind and ("delete", "sb-1") in fake["calls"]
+
+
 def test_put_5mb_round_trip(fake, tmp_path):
     import io as _io
     import os
@@ -690,7 +739,8 @@ def test_real_sdk_call_shapes(fake):
     assert {"memory_mib", "disk_mib"} <= set(dir(real.Sandbox))
     inspect.signature(real.Sandbox.create_snapshot).bind(None, "allbox-snap-x")
     inspect.signature(real.Sandbox.pause).bind(None, timeout=120)
-    inspect.signature(real.Sandbox.resume).bind(None, timeout=120)
+    for wake in (real.Sandbox.resume, real.Sandbox.start):
+        inspect.signature(wake).bind(None, timeout=120, queue_timeout_seconds=45)
     from daytona.v2._sync.services import ImagesService, SnapshotsService
 
     inspect.signature(SnapshotsService.get).bind(None, "allbox-snap-x")

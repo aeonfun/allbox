@@ -1,14 +1,14 @@
 # daytona
 
 Daytona sandboxes on either of Daytona's two platforms. Install: `pip install 'allbox[daytona]'` (SDK `daytona`
-2.16+ with its `v0-sdk` extra, which carries both clients). Key: `DAYTONA_API_KEY`.
+2.20+ with its `v0-sdk` extra, which carries both clients). Key: `DAYTONA_API_KEY`.
 
 | platform | API | keys | pick it with |
 |---|---|---|---|
 | **v2** (default) | `https://api.daytona.com` (the current platform, CLI 2.x) | project keys (`dtn_...`) | nothing (or `options.platform = "v2"`) |
 | v1 | `https://app.daytona.io/api` (the older platform, CLI 0.x) | the older org keys | `options.platform = "v1"`, or an `options.api_url` on another host |
 
-A key of one platform gets 401 on the other. `allbox providers` shows which platform's caps are in force.
+Keys made for either platform worked on both when checked live on 2026-12-27. `allbox providers` shows which platform's caps are in force.
 
 Price (both platforms, www.daytona.io/pricing, checked 2026-12-09): $0.0504 per vCPU-hour, $0.0162 per GiB-hour of
 memory, disk $0.000108 per GiB-hour past the first 5 GiB (allbox prices every GiB, a slight overestimate).
@@ -71,7 +71,8 @@ or not `ready`, and a tag (not a `@sha256:` digest) after `options.image_refresh
 | `tier_max` | none | `{cpu, mem_gib, disk_gib}`: per-box caps of the org's plan |
 | `snapshot_prefix` | `allbox-snap-` | names of this install's snapshots |
 | `snapshot_wait_s` | `900` | the snapshot wait's deadline |
-| `create_timeout_s` | `300` | create wait |
+| `create_timeout_s` | `300` | Daytona's deadline to place and boot a new box (sent as `create_timeout_seconds`); past it the create fails and the box is deleted |
+| `wake_queue_s` | `45` | how long a resume or start may queue for capacity (sent as `queue_timeout_seconds`); past it the op fails kind `outage` and the box stays paused or stopped |
 | `put_idle_s` | `180` | a put try fails after this long with no byte moving |
 | `url_ttl_s` | `3600` | signed preview URL life |
 | `package_hosts` | built-in list | replaces the `package` allow list |
@@ -88,6 +89,9 @@ The v2 endpoint is fixed in the SDK; env `DAYTONA_V2_API_URL` points it elsewher
   handed down from the project's lifecycle defaults applies: Daytona never pauses a box on its own, the host does.
 - Daytona re-arms the full `timeout_seconds` on every start and resume (SDK 2.16 docs). So a resume (the op, or the
   wake below) sets the delete timeout back to the life left: the op's `life_s`, else the `timeout_at` read before it.
+- With no free capacity Daytona queues a create, resume or start instead of refusing it, up to 24 h by default, and a
+  client that stops waiting does not cancel it. allbox always sends its own deadline (`create_timeout_s`,
+  `wake_queue_s`), so a caller can move to another provider and no box starts later unused.
 - exec, put, get, snapshot, network and url wake a persistent box found `paused`/`pausing` (resume, memory kept) or
   `stopped`/`stopping` (start, disk only) before they run. A box whose delete deadline came while it slept is deleted
   and the op fails kind `gone`, so the caller takes a fresh box. extend leaves a paused box paused.
