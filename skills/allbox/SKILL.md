@@ -1,6 +1,6 @@
 ---
 name: allbox
-description: "Runs code in a cloud sandbox (e2b, daytona, depot, luxor, nirvana, dedalus, azure, blacksmith) through the allbox CLI or MCP server: route to a provider, create with a TTL, exec, put/get, rm. Use for any isolated box, VM or sandbox task, or to pick a provider."
+description: "Runs code in a cloud sandbox (e2b, daytona, depot, luxor, nirvana, dedalus, azure, blacksmith, phron) through the allbox CLI or MCP server: route to a provider, create with a TTL, exec, put/get, rm. Use for any isolated box, VM or sandbox task, or to pick a provider."
 ---
 
 # allbox: one safe CLI for many sandbox providers

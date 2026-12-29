@@ -96,7 +96,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("ALLBOX_CONFIG", str(tmp_path / "none.toml"))
     monkeypatch.setenv("ALLBOX_NO_REAPER", "1")
     monkeypatch.delenv("ALLBOX_MAX_USD", raising=False)
-    for k in ("E2B_API_KEY", "DAYTONA_API_KEY", "DEPOT_TOKEN", "LUXOR_API_KEY", "NIRVANA_API_KEY", "DEDALUS_API_KEY"):
+    for k in ("E2B_API_KEY", "DAYTONA_API_KEY", "DEPOT_TOKEN", "LUXOR_API_KEY", "NIRVANA_API_KEY", "DEDALUS_API_KEY", "PHRON_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("FAKE_API_KEY", "fake-secret-value-123")
     FakeProvider.BOXES.clear()

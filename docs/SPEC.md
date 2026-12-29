@@ -174,6 +174,7 @@ Built-in table (defaults; plan limits vary, lower them in config):
 | dedalus | open | x64 | 16 / 64 / 20 | none | no | persistent disk, sleep/wake |
 | azure | none, open | x64, arm64 | 64 / 512 / 1024 | none | yes (tags) | `az` login; reaper ends boxes; snapshots (managed OS disk, x64; `/work` kept) |
 | blacksmith | open | x64, arm64 | 2 / 7 / 74 (runner label) | 2 h | no | CI Testbox only (`general = false`) |
+| phron | open | x64 | 16 / 64 / 320 | 365 days | yes (metadata) | gVisor or VM sandboxes (`--image computer`), memory pause |
 | local | open (subprocess), none + open (docker) | host | host | none | yes | tests and offline use |
 
 ## Safety
@@ -280,7 +281,7 @@ console and the box name: delete it there, then `allbox rm KEY --forget` drops t
 ## Keys
 
 - Default: the provider's `key_env` env vars (`E2B_API_KEY`, `DAYTONA_API_KEY`, `DEPOT_TOKEN`,
-  `LUXOR_API_KEY`, `NIRVANA_API_KEY`, `DEDALUS_API_KEY`). `azure` and `blacksmith` use their own CLI login.
+  `LUXOR_API_KEY`, `NIRVANA_API_KEY`, `DEDALUS_API_KEY`, `PHRON_API_KEY`). `azure` and `blacksmith` use their own CLI login.
 - Config `providers.<name>.key` overrides: `env:NAME`, `pass:ENTRY` (`pass show ENTRY`, first line),
   `cmd:SHELL COMMAND` (first line of stdout, e.g. a 1Password or keychain read), `file:PATH`.
 - Keys are resolved only when a provider is called. `providers`/`doctor`/`route` only check that a key is
