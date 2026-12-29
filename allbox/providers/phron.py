@@ -1,11 +1,11 @@
-"""Phron Sandboxes (gVisor sandboxes, and VM sandboxes with their own Linux kernel). See docs/providers/phron.md.
+"""Phron Sandboxes (standard sandboxes, and VM sandboxes with their own Linux kernel). See docs/providers/phron.md.
 
 Plain HTTP (stdlib urllib), key PHRON_API_KEY. The control plane is Phron's E2B-compatible REST API at
 https://api.phronsandbox.com (header `X-API-KEY`); commands and files go to the box's own agent at
 https://49983-<id>.phronsandbox.com (header `X-Access-Token`). The E2B SDK is not used: an E2B create takes its
 size from the template, a Phron create takes vCPU, memory and disk itself.
 
-- Template = `--image`, else options.prebuilt, else options.template (default `base`, a gVisor sandbox).
+- Template = `--image`, else options.prebuilt, else options.template (default `base`, a standard sandbox).
   `computer` is the VM sandbox template; `base@hel1` picks Helsinki (default Falkenstein).
 - Sizes are 1, 2, 4, 8 or 16 vCPU with 2, 3 or 4 GiB per vCPU (VM sandboxes stop at 8): an ask is rounded up to
   the first that fits.
@@ -48,7 +48,7 @@ VM_MAX_CPU = 8
 GIB_PER_CPU = (2, 3, 4)
 VM_TEMPLATE = "computer"
 VM_DISK_GIB = {1: 10, 2: 40, 4: 40, 8: 80}  # the disk a VM sandbox size comes with
-DISK_GIB = 4  # a gVisor sandbox's default disk
+DISK_GIB = 4  # a standard sandbox's default disk
 MIN_LIFE_S = 60
 CHUNK = 64 << 20  # one request to a box carries at most 100 MB
 _ID = re.compile(r"^[A-Za-z0-9-]+$")
@@ -86,10 +86,10 @@ class PhronProvider(Provider):
         needs=[],
         extra="phron",
         notes=(
-            "gVisor sandboxes; --image computer makes a VM sandbox (own Linux kernel, Docker, systemd, desktop). "
-            "The price is the gVisor rate, not accurate for VM sandboxes (docs/providers/phron.md)."
+            "standard sandboxes; --image computer makes a VM sandbox (own Linux kernel, Docker, systemd, desktop). "
+            "The price is the standard rate, not accurate for VM sandboxes (docs/providers/phron.md)."
         ),
-        # https://phron.net/pricing/sandboxes/, checked 2026-12-28: gVisor sandbox, billed per second
+        # https://phron.net/pricing/sandboxes/, checked 2026-12-28: standard sandbox, billed per second
         price=Price(vcpu_hour=0.001, gib_hour=0.00095, disk_gib_hour=0.000096),
     )
 

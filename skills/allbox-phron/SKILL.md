@@ -1,11 +1,11 @@
 ---
 name: allbox-phron
-description: "Phron Sandboxes through allbox: gVisor sandboxes or VM sandboxes (own Linux kernel, Docker, systemd, desktop) in Europe, pause that keeps memory. Use for Docker or a full Linux machine there, or a box that pauses. Setup, sizes, prices, gotchas."
+description: "Phron Sandboxes through allbox: standard sandboxes or VM sandboxes (own Linux kernel, Docker, systemd, desktop) in Europe, pause that keeps memory. Use for Docker or a full Linux machine there, or a box that pauses. Setup, sizes, prices, gotchas."
 ---
 
 # allbox on Phron
 
-A Phron box is a gVisor sandbox (template `base`, the default) or a VM sandbox (template `computer`): a virtual
+A Phron box is a standard sandbox (template `base`, the default) or a VM sandbox (template `computer`): a virtual
 machine with its own Linux kernel, Docker, systemd and a desktop. Commands run as `user`, with passwordless sudo.
 See the `allbox` skill for the shared commands and safety rules.
 
@@ -37,10 +37,10 @@ allbox rm dev1 vm1
 ## Limits and prices (as of 2026-12-28, USD, https://phron.net/pricing/sandboxes/)
 
 - Sizes: 1, 2, 4, 8 or 16 vCPU with 2, 3 or 4 GiB per vCPU. VM sandboxes stop at 8.
-- gVisor sandbox, per second: $0.001 per vCPU hour, $0.00095 per GiB hour memory, $0.000096 per GiB hour disk
+- standard sandbox, per second: $0.001 per vCPU hour, $0.00095 per GiB hour memory, $0.000096 per GiB hour disk
   (4 GiB at least).
 - VM sandbox, one price per size with its disk (https://phron.net/pricing/devbox/). allbox's estimate uses the
-  gVisor rate. VM sandboxes are priced per size, which the single rate does not cover, so estimates and the cost
+  standard rate. VM sandboxes are priced per size, which the single rate does not cover, so estimates and the cost
   cap are not accurate for them.
 
 ## Gotchas
