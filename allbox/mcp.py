@@ -31,7 +31,7 @@ MAX_OUTPUT_CHARS = 20_000  # default tail kept per stream in exec answers
 MAX_WAIT_S = 600  # longest wait_job call
 
 INSTRUCTIONS = f"""{NAME}: create, use and delete cloud sandboxes (e2b, daytona, depot, luxor, nirvana, dedalus,
-azure, blacksmith, local) with one set of safety rules.
+quietrobot, azure, blacksmith, local) with one set of safety rules.
 Flow: route (optional) -> create (always a short ttl_min) -> put / exec / get -> rm when done.
 Long or interactive commands: start_job, then job_logs (offset paging) / wait_job / kill_job / write_job_stdin.
 Only boxes this install created can be used or removed. The cost cap (default $5 per box over its TTL) is

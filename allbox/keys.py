@@ -21,7 +21,7 @@ _KNOWN: set[str] = set()
 _PATTERNS = [
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]{8,}"),
-    re.compile(r"\b(e2b_|dtn_|sk-|ghp_|gho_|ghs_|github_pat_|xox[bpas]-)[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\b(e2b_|dtn_|qr_live_|sk-|ghp_|gho_|ghs_|github_pat_|xox[bpas]-)[A-Za-z0-9_-]{8,}"),
 ]
 
 

@@ -25,6 +25,7 @@ BUILTINS = {
     "luxor": "allbox.providers.luxor:LuxorProvider",
     "nirvana": "allbox.providers.nirvana:NirvanaProvider",
     "dedalus": "allbox.providers.dedalus:DedalusProvider",
+    "quietrobot": "allbox.providers.quietrobot:QuietRobotProvider",
     "azure": "allbox.providers.azure:AzureProvider",
     "blacksmith": "allbox.providers.blacksmith:BlacksmithProvider",
     "ssh": "allbox.providers.ssh:SshProvider",

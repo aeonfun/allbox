@@ -6,7 +6,7 @@ agent how to use `allbox`. They work in Claude Code and other agents that read t
 | skill | what |
 |---|---|
 | `allbox` | the router: when to use a sandbox, which provider, the commands, safety rules, JSON outputs |
-| `allbox-e2b`, `allbox-daytona`, `allbox-depot`, `allbox-luxor`, `allbox-nirvana`, `allbox-dedalus`, `allbox-azure`, `allbox-blacksmith` | one per provider: what it is good for, setup, flags, limits and prices with a date, gotchas |
+| `allbox-e2b`, `allbox-daytona`, `allbox-depot`, `allbox-luxor`, `allbox-nirvana`, `allbox-dedalus`, `allbox-quietrobot`, `allbox-azure`, `allbox-blacksmith` | one per provider: what it is good for, setup, flags, limits and prices with a date, gotchas |
 
 ## Install
 

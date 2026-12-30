@@ -387,6 +387,42 @@
   "status": "done"
  },
  {
+  "id": "quietrobot.create",
+  "feature": "create with size, TTL (life_s), labels, network mode",
+  "providers": [
+   "quietrobot"
+  ],
+  "source": "reference implementation",
+  "status": "done"
+ },
+ {
+  "id": "quietrobot.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "quietrobot"
+  ],
+  "source": "reference implementation",
+  "status": "done"
+ },
+ {
+  "id": "quietrobot.put_get",
+  "feature": "put/get file or directory (tar through file API or scp), skip paths",
+  "providers": [
+   "quietrobot"
+  ],
+  "source": "reference implementation",
+  "status": "done"
+ },
+ {
+  "id": "quietrobot.destroy_list",
+  "feature": "destroy (gone = success) and list filtered on labels",
+  "providers": [
+   "quietrobot"
+  ],
+  "source": "reference implementation (adapter contract)",
+  "status": "done"
+ },
+ {
   "id": "azure.create",
   "feature": "create with size, TTL (life_s), labels, network mode",
   "providers": [
@@ -502,6 +538,7 @@
    "blacksmith",
    "daytona",
    "dedalus",
+   "quietrobot",
    "depot",
    "e2b",
    "local",
@@ -565,7 +602,8 @@
   "providers": [
    "e2b",
    "daytona",
-   "luxor"
+   "luxor",
+   "quietrobot"
   ],
   "source": "reference implementation (adapter contract)",
   "status": "done"
@@ -577,7 +615,8 @@
    "e2b",
    "daytona",
    "luxor",
-   "azure"
+   "azure",
+   "quietrobot"
   ],
   "source": "reference implementation (adapter contract)",
   "status": "done"
@@ -588,7 +627,8 @@
   "providers": [
    "e2b",
    "daytona",
-   "luxor"
+   "luxor",
+   "quietrobot"
   ],
   "source": "reference implementation (adapter contract)",
   "status": "done"
@@ -597,7 +637,8 @@
   "id": "net.set_network",
   "feature": "network op: change a running box's mode, read back",
   "providers": [
-   "daytona"
+   "daytona",
+   "quietrobot"
   ],
   "source": "reference implementation (adapter contract)",
   "status": "done"
@@ -645,6 +686,7 @@
    "luxor",
    "nirvana",
    "dedalus",
+   "quietrobot",
    "azure",
    "blacksmith"
   ],
@@ -657,7 +699,8 @@
   "providers": [
    "e2b",
    "depot",
-   "luxor"
+   "luxor",
+   "quietrobot"
   ],
   "source": "reference implementation",
   "status": "done"
@@ -678,7 +721,8 @@
   "providers": [
    "e2b",
    "daytona",
-   "luxor"
+   "luxor",
+   "quietrobot"
   ],
   "source": "reference implementation",
   "status": "done"
@@ -973,11 +1017,12 @@
    "nirvana",
    "depot",
    "luxor",
-   "dedalus"
+   "dedalus",
+   "quietrobot"
   ],
   "source": "reference implementation",
   "status": "done",
-  "note": "dedalus (idempotent create), depot (lost answer found by unique name), luxor (_find_ref by ref label), nirvana (_drop_named: finds and deletes a VM whose POST answer was lost); host (allbox/fallback.py) makes a second create only when no box can exist (rate, clear outage), never after an unknown outcome"
+  "note": "dedalus and quietrobot (idempotent create), depot (lost answer found by unique name), luxor (_find_ref by ref label), nirvana (_drop_named: finds and deletes a VM whose POST answer was lost); host (allbox/fallback.py) makes a second create only when no box can exist (rate, clear outage), never after an unknown outcome"
  },
  {
   "id": "create.cleanup_failed",
@@ -989,6 +1034,7 @@
    "luxor",
    "nirvana",
    "dedalus",
+   "quietrobot",
    "azure",
    "blacksmith"
   ],
@@ -1006,6 +1052,7 @@
    "luxor",
    "nirvana",
    "dedalus",
+   "quietrobot",
    "azure",
    "blacksmith"
   ],
@@ -1171,7 +1218,8 @@
    "e2b",
    "luxor",
    "daytona",
-   "local"
+   "local",
+   "quietrobot"
   ],
   "source": "reference implementation (allbox/ops.py, docs/SPEC.md Optional ops)",
   "status": "done"
@@ -1197,6 +1245,7 @@
    "luxor",
    "nirvana",
    "dedalus",
+   "quietrobot",
    "azure",
    "blacksmith",
    "local",
@@ -1215,6 +1264,7 @@
    "luxor",
    "nirvana",
    "dedalus",
+   "quietrobot",
    "azure",
    "blacksmith",
    "local",
@@ -1233,6 +1283,7 @@
    "luxor",
    "nirvana",
    "dedalus",
+   "quietrobot",
    "azure",
    "blacksmith",
    "local",

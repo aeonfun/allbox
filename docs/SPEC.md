@@ -172,6 +172,7 @@ Built-in table (defaults; plan limits vary, lower them in config):
 | luxor | none, open (+package with allow lists) | x64 | 32 / 128 / 100 | 24 h | yes | memory pause, snapshots; no native TTL: the reaper ends boxes |
 | nirvana | open | x64 | 64 / 384 / 512 | none | yes (tags) | SSH, own IP; reaper ends boxes |
 | dedalus | open | x64 | 16 / 64 / 20 | none | no | persistent disk, sleep/wake |
+| quietrobot | none, package, open | x64 | 8 / 16 / 32 | none | yes | set_network, public URL; its own time limit ends a box too, but stops while one is paused, so the reaper runs |
 | azure | none, open | x64, arm64 | 64 / 512 / 1024 | none | yes (tags) | `az` login; reaper ends boxes; snapshots (managed OS disk, x64; `/work` kept) |
 | blacksmith | open | x64, arm64 | 2 / 7 / 74 (runner label) | 2 h | no | CI Testbox only (`general = false`) |
 | local | open (subprocess), none + open (docker) | host | host | none | yes | tests and offline use |
@@ -280,7 +281,7 @@ console and the box name: delete it there, then `allbox rm KEY --forget` drops t
 ## Keys
 
 - Default: the provider's `key_env` env vars (`E2B_API_KEY`, `DAYTONA_API_KEY`, `DEPOT_TOKEN`,
-  `LUXOR_API_KEY`, `NIRVANA_API_KEY`, `DEDALUS_API_KEY`). `azure` and `blacksmith` use their own CLI login.
+  `LUXOR_API_KEY`, `NIRVANA_API_KEY`, `DEDALUS_API_KEY`, `QR_API_KEY`). `azure` and `blacksmith` use their own CLI login.
 - Config `providers.<name>.key` overrides: `env:NAME`, `pass:ENTRY` (`pass show ENTRY`, first line),
   `cmd:SHELL COMMAND` (first line of stdout, e.g. a 1Password or keychain read), `file:PATH`.
 - Keys are resolved only when a provider is called. `providers`/`doctor`/`route` only check that a key is
@@ -311,7 +312,8 @@ The rest are ranked by the shared routing order (`router.ROUTE_ORDER`):
 5. Big CPU or RAM box, cheapest first: **nirvana** (up to 32 vCPU, SSH, own IP) > **azure** (up to 64 vCPU /
    512 GB, long runs over 24 h) > **depot** (most expensive per vCPU).
 6. **dedalus**: persistent disk that survives sleep, no 24 h cap.
-7. **blacksmith**: CI runners (Testboxes) only, never a general box.
+7. **quietrobot**: network mode enforced and changed live, up to 8 vCPU / 16 GiB, no 24 h cap.
+8. **blacksmith**: CI runners (Testboxes) only, never a general box.
 
 External plug-ins rank after the built-ins, by name. `local` is only used when named or allowed.
 

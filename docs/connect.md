@@ -26,7 +26,7 @@ pip install 'allbox[all]'        # every provider's SDK + MCP
 pip install 'allbox[e2b]'        # or only the ones you use
 ```
 
-Extras: `e2b`, `daytona`, `luxor`, `mcp`, `all`. depot, nirvana, dedalus, azure and blacksmith need no extra
+Extras: `e2b`, `daytona`, `luxor`, `quietrobot`, `mcp`, `all`. depot, nirvana, dedalus, azure and blacksmith need no extra
 (plain HTTPS or their own CLI). With uv: `uv tool install 'allbox[all]'`.
 
 Try it with no account at all, on the `local` provider (a plain folder on your machine, **no isolation**):
@@ -50,6 +50,7 @@ Start with one. **e2b** is the easiest first pick for small throwaway boxes; add
 | [nirvana](providers/nirvana.md) | cheapest big CPU boxes, own public IP, SSH | `NIRVANA_API_KEY` | `ssh`, `ssh-keygen` |
 | [azure](providers/azure.md) | very big boxes (up to 64 vCPU / 512 GB), long runs | `az login` | `az`, `ssh`, `ssh-keygen` |
 | [dedalus](providers/dedalus.md) | a disk that survives sleep, no 24 h cap | `DEDALUS_API_KEY` | none |
+| [quietrobot](providers/quietrobot.md) | an enforced network you can cut on a running box (up to 8 vCPU / 16 GiB) | `QR_API_KEY` | extra `quietrobot` |
 | [blacksmith](providers/blacksmith.md) | a warm CI runner (GitHub Actions) only; never for untrusted code | `blacksmith auth login` | `blacksmith`, `git` |
 | [ssh](providers/ssh.md) | your own Linux host (VM or server), one Docker container per box | `ALLBOX_SSH_KEY` (an SSH private key) | `ssh` |
 
@@ -98,6 +99,13 @@ Each block: where to get the key, how to give it to allbox. Every one ends with 
 
 1. Make an account at https://dedaluslabs.ai and copy an API key from the dashboard (starts with `dsk_`).
 2. `export DEDALUS_API_KEY=dsk_...`
+
+### quietrobot
+
+1. Make an account at https://quietrobot.ai and make an API key in the dashboard (API keys, starts with `qr_live_`).
+2. `export QR_API_KEY=qr_live_...`
+3. Needs the `quietrobot` extra.
+4. A Free account has no `open` network: create with `--network package` or `none`, and `--ttl 60` at most.
 
 ### blacksmith
 
@@ -195,7 +203,8 @@ drops the ones that cannot do the job, then takes the first left in this order:
 4. **luxor**: 8 to 32 vCPU
 5. **nirvana**, then **azure**, then **depot**: big CPU or RAM, cheapest first
 6. **dedalus**: persistent disk
-7. **blacksmith** and **local**: only when you allow them (`--allow blacksmith`)
+7. **quietrobot**: enforced network, up to 8 vCPU / 16 GiB, no 24 h cap
+8. **blacksmith** and **local**: only when you allow them (`--allow blacksmith`)
 
 A provider is dropped when it is off, has no key, cannot enforce the network mode you asked, lacks something
 you asked (`--arch arm64`, `--docker`, `--gpu`, `--pause`, `--persistent`...), is too small, cannot live as long

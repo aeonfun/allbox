@@ -1,6 +1,6 @@
 ---
 name: allbox
-description: "Runs code in a cloud sandbox (e2b, daytona, depot, luxor, nirvana, dedalus, azure, blacksmith) through the allbox CLI or MCP server: route to a provider, create with a TTL, exec, put/get, rm. Use for any isolated box, VM or sandbox task, or to pick a provider."
+description: "Runs code in a cloud sandbox (e2b, daytona, depot, luxor, nirvana, dedalus, quietrobot, azure, blacksmith) through the allbox CLI or MCP server: route to a provider, create with a TTL, exec, put/get, rm. Use for any isolated box, VM or sandbox task, or to pick a provider."
 ---
 
 # allbox: one safe CLI for many sandbox providers
@@ -27,7 +27,8 @@ Not needed for reading files, small scripts you trust, or work the local machine
 4. **luxor**: 8 to 32 vCPU / up to 128 GiB, many boxes at once, memory-keeping pause.
 5. **Big CPU or RAM box, cheapest first**: nirvana (up to 64 vCPU, SSH, own IP) > azure (up to 64 vCPU / 512 GB, runs over 24 h) > depot (most expensive per vCPU).
 6. **dedalus**: persistent disk that survives sleep, no 24 h cap.
-7. **blacksmith**: CI runners (Testboxes) only, never a general box (route skips it unless allowed).
+7. **quietrobot**: network mode enforced and changed live, up to 8 vCPU / 16 GiB, no 24 h cap.
+8. **blacksmith**: CI runners (Testboxes) only, never a general box (route skips it unless allowed).
 
 `local` (subprocess or Docker on this machine) is for tests and offline use; route only picks it when allowed.
 Each provider has its own skill (`allbox-e2b`, `allbox-daytona`, ...) with setup, limits, prices and gotchas.

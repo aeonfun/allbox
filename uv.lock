@@ -248,6 +248,7 @@ all = [
     { name = "e2b", marker = "python_full_version >= '3.11'" },
     { name = "luxor-ai" },
     { name = "mcp" },
+    { name = "quietrobot-sandboxes" },
 ]
 daytona = [
     { name = "daytona", extra = ["v0-sdk"] },
@@ -266,6 +267,9 @@ luxor = [
 mcp = [
     { name = "mcp" },
 ]
+quietrobot = [
+    { name = "quietrobot-sandboxes" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -279,10 +283,12 @@ requires-dist = [
     { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.7" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.7" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7" },
+    { name = "quietrobot-sandboxes", marker = "extra == 'all'", specifier = ">=0.13,<1" },
+    { name = "quietrobot-sandboxes", marker = "extra == 'quietrobot'", specifier = ">=0.13,<1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.17.6" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.1" },
 ]
-provides-extras = ["e2b", "daytona", "luxor", "depot", "nirvana", "dedalus", "azure", "blacksmith", "ssh", "mcp", "all", "dev"]
+provides-extras = ["e2b", "daytona", "luxor", "depot", "nirvana", "dedalus", "quietrobot", "azure", "blacksmith", "ssh", "mcp", "all", "dev"]
 
 [[package]]
 name = "annotated-types"
@@ -2805,6 +2811,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/eb/61/caa39686032d2ebdd04ff0ab5cbe163126c0066d98e00c9018646e42393b/pywin32-312-cp315-cp315-win32.whl", hash = "sha256:5c1fbe4a937a73ae9297384a3da38518cbc694c68ad8a809b2e19acd350f03ed", size = 6471159, upload-time = "2026-06-04T07:49:50.035Z" },
     { url = "https://files.pythonhosted.org/packages/0f/cd/7e1de64a4a6f69c04214169657ccab0d93a670ea50e35eb8f489d7378249/pywin32-312-cp315-cp315-win_amd64.whl", hash = "sha256:c2f03a0f73f804a13c2735b99392b0cd426bb4f2c4d0178e5ac966a0f21618d5", size = 7025293, upload-time = "2026-06-04T07:49:54.857Z" },
     { url = "https://files.pythonhosted.org/packages/23/ed/4532e9388e65fa16b46776ef47ad631a64eda1631884488af707666350ed/pywin32-312-cp315-cp315-win_arm64.whl", hash = "sha256:a8597d28f267b39074aef51fa593530082b39cbe5a074226096857b1fed2dfb9", size = 6840337, upload-time = "2026-06-04T07:49:57.531Z" },
+]
+
+[[package]]
+name = "quietrobot-sandboxes"
+version = "0.13.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b5/8c/614673e4f693625f6faf0eda488dfab19739d43bf301abea7f51168e3a38/quietrobot_sandboxes-0.13.0.tar.gz", hash = "sha256:2b7b36f0fe36c5375fd2c00f92876a6572e0759d9d6adc0fa2f52104b9744e3f", size = 303037, upload-time = "2026-12-29T05:22:00.552Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bc/91/b6655224218f9aa0a4750179a339366c5f0cca0fe9d8ffad4fbb61f30703/quietrobot_sandboxes-0.13.0-py3-none-any.whl", hash = "sha256:687d6aaebe57fe6d7771e5249e75b31d870e9f528803fc66ffb97cab4c04be0a", size = 240459, upload-time = "2026-12-29T05:21:59.205Z" },
 ]
 
 [[package]]

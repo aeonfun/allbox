@@ -25,7 +25,7 @@
 **Run code in any cloud sandbox with the same commands, from your terminal, Python or an AI agent - OpenRouter for sandbox.** Connect the providers you already pay for, then create, use
 and delete boxes with the same commands everywhere:
 
-**e2b · daytona · depot · luxor · nirvana · azure · dedalus · blacksmith** (CI Testboxes) · **ssh** (your own host,
+**e2b · daytona · depot · luxor · nirvana · azure · dedalus · quietrobot · blacksmith** (CI Testboxes) · **ssh** (your own host,
 Docker per box), plus `local` for tests.
 
 ```sh
@@ -75,6 +75,7 @@ No account yet? `allbox create -p local --ttl 10 --name t1` runs a box as a plai
 | [nirvana](https://nirvanalabs.io) | cheapest big CPU boxes, SSH |
 | [azure](https://azure.microsoft.com) | very big boxes (64 vCPU / 512 GB), long runs |
 | [dedalus](https://dedaluslabs.ai) | a disk that survives sleep |
+| [quietrobot](https://quietrobot.ai) | an enforced network you can cut on a running box |
 | [blacksmith](https://www.blacksmith.sh) | a warm GitHub Actions runner (CI only) |
 | ssh | your own Linux host over SSH, one Docker container per box |
 

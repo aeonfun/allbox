@@ -11,7 +11,8 @@ cost more than the cap for that TTL. The rest keep ROUTE_ORDER (see docs/SPEC.md
 4. luxor: 8 to 32 vCPU, many boxes at once, memory-keeping pause.
 5. big CPU or RAM box, cheapest first: nirvana, then azure, then depot.
 6. dedalus: persistent disk that survives sleep, no 24 h cap.
-7. blacksmith: CI runner (Testbox) only, never picked unless named in allow.
+7. quietrobot: up to 8 vCPU / 16 GiB, network mode enforced and changed live, no 24 h cap.
+8. blacksmith: CI runner (Testbox) only, never picked unless named in allow.
 Providers not in the list (external plug-ins) come after, by name; local only when allowed.
 """
 
@@ -22,7 +23,7 @@ from dataclasses import dataclass, field
 from .contract import Capabilities
 
 # "depot?" = depot's early slot, taken only for arm64 or docker asks.
-ROUTE_ORDER = ["e2b", "daytona", "depot?", "luxor", "nirvana", "azure", "depot", "dedalus", "blacksmith"]
+ROUTE_ORDER = ["e2b", "daytona", "depot?", "luxor", "nirvana", "azure", "depot", "dedalus", "quietrobot", "blacksmith"]
 
 
 @dataclass
