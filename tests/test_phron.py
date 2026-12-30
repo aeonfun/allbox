@@ -290,6 +290,27 @@ def test_exec_gives_up_on_a_command_it_cannot_reach(prov):
     assert e.value.kind == "outage" and prov.fake.streams == []
 
 
+def test_exec_gives_up_when_only_the_replay_comes_back(prov, monkeypatch):
+    """Past REPLAY the replayed output looks new: a stream that keeps breaking must still end the call."""
+    make(prov)
+    monkeypatch.setattr(P, "REPLAY", 4)
+    prov.fake.streams = [events(START, out("12345"))] * (P.RECONNECTS + 1)
+    with pytest.raises(ProviderError, match="it may still run"):
+        prov.call("exec", {"id": "sb-1", "cmd": "long"})
+    assert prov.fake.streams == []
+
+
+def test_exec_keeps_a_chatty_command_whose_streams_stay_open(prov, monkeypatch):
+    """Past REPLAY, each stream that stayed open counts as reaching the command again."""
+    make(prov)
+    monkeypatch.setattr(P, "REPLAY", 4)
+    clock = iter(range(0, 10_000, P.STEADY_S))
+    monkeypatch.setattr(P.time, "monotonic", lambda: next(clock))
+    cuts = [events(START, out("12345"))] * (P.RECONNECTS * 2)
+    prov.fake.streams = cuts + [events(START, {"end": {"exited": True}})]
+    assert prov.call("exec", {"id": "sb-1", "cmd": "long"})["exit"] == 0
+
+
 def test_exec_does_not_wake_a_box_paused_meanwhile(prov):
     make(prov)
     prov.fake.streams = [events(START)]

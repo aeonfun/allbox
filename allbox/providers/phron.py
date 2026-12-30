@@ -55,6 +55,7 @@ DISK_GIB = 4  # a standard sandbox's default disk
 MIN_LIFE_S = 60
 REPLAY = 1_000_000  # a reconnect to a command replays about its last 1 MiB of output (both streams together)
 RECONNECTS = 5  # tries in a row that bring nothing before exec gives up
+STEADY_S = 60  # a stream open this long got somewhere, whatever it carried
 CHUNK = 64 << 20  # one request to a box carries at most 100 MB
 _ID = re.compile(r"^[A-Za-z0-9-]+$")
 
@@ -236,14 +237,16 @@ class PhronProvider(Provider):
                 self.sleep(2**fails)
             token = self.token(sid)  # refuses a box that was paused meanwhile: a connect would wake it
             state.reconnected()
-            before = state.events
+            before, opened = state.events, time.monotonic()
             try:
                 why = self._follow(sid, token, "Connect", {"process": {"pid": state.pid}}, {}, state)
             except ProviderError as e:
                 if e.kind not in ("outage", "rate"):
                     raise
                 why = str(e)
-            fails = 0 if state.events > before else fails + 1
+            # A replay that cannot be matched looks new, so bytes alone do not show that the command was reached again.
+            progressed = state.exact and state.events > before
+            fails = 0 if progressed or time.monotonic() - opened >= STEADY_S else fails + 1
         if state.end.get("exited"):
             code = int(state.end.get("exitCode") or 0)
         else:  # ended by a signal: "signal: N"
@@ -499,12 +502,14 @@ class _Command:
         self.end: dict | None = None
         self.events = 0  # events that brought something new
         self.got = {"stdout": 0, "stderr": 0}  # bytes passed on
+        self.exact = True  # the current stream's replay can be matched against what was read
         self.skip = {"stdout": 0, "stderr": 0}  # bytes of a replay still to drop
         self.decoders = {s: codecs.getincrementaldecoder("utf-8")("replace") for s in self.got}
 
     def reconnected(self) -> None:
         """The next stream starts with a replay."""
-        if sum(self.got.values()) < REPLAY:
+        self.exact = sum(self.got.values()) < REPLAY
+        if self.exact:
             self.skip = dict(self.got)  # the replay starts at the first byte
         else:  # it starts somewhere in what was read: say so rather than guess where
             self.skip = dict.fromkeys(self.got, 0)
