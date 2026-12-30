@@ -52,7 +52,7 @@ Start with one. **e2b** is the easiest first pick for small throwaway boxes; add
 | [dedalus](providers/dedalus.md) | a disk that survives sleep, no 24 h cap | `DEDALUS_API_KEY` | none |
 | [blacksmith](providers/blacksmith.md) | a warm CI runner (GitHub Actions) only; never for untrusted code | `blacksmith auth login` | `blacksmith`, `git` |
 | [ssh](providers/ssh.md) | your own Linux host (VM or server), one Docker container per box | `ALLBOX_SSH_KEY` (an SSH private key) | `ssh` |
-| [phron](providers/phron.md) | standard or VM sandboxes in Europe (up to 16 vCPU / 64 GiB), pause that keeps memory | `PHRON_API_KEY` | none |
+| [phron](providers/phron.md) | Sandboxes and Devboxes in Europe (up to 24 vCPU / 96 GiB), pause that keeps memory | `PHRON_API_KEY` | none |
 
 ## 3. Connect it
 
@@ -136,7 +136,7 @@ Your own Linux host as a provider: allbox runs one Docker container per box on i
 
 1. Make an account at https://phron.net and create an API key in the console (API Keys).
 2. `export PHRON_API_KEY=...`
-3. A VM sandbox (own Linux kernel, Docker, systemd, desktop): `allbox create -p phron --image computer`.
+3. A Standard Devbox (a full Linux machine with Docker, systemd and a desktop): `allbox create -p phron --image computer`; a Performance Devbox: `--image computer@cpu=performance`.
 
 ## 4. Check it works
 

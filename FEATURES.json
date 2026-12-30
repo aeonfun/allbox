@@ -388,7 +388,7 @@
  },
  {
   "id": "phron.create",
-  "feature": "create with size, disk, TTL (life_s), labels (box metadata) and template (standard or VM sandbox)",
+  "feature": "create with size, disk, TTL (life_s), labels (box metadata) and template (Standard Sandbox, Standard Devbox or Performance Devbox)",
   "providers": [
    "phron"
   ],

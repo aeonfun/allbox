@@ -174,7 +174,7 @@ Built-in table (defaults; plan limits vary, lower them in config):
 | dedalus | open | x64 | 16 / 64 / 20 | none | no | persistent disk, sleep/wake |
 | azure | none, open | x64, arm64 | 64 / 512 / 1024 | none | yes (tags) | `az` login; reaper ends boxes; snapshots (managed OS disk, x64; `/work` kept) |
 | blacksmith | open | x64, arm64 | 2 / 7 / 74 (runner label) | 2 h | no | CI Testbox only (`general = false`) |
-| phron | open | x64 | 16 / 64 / 320 | 365 days | yes (metadata) | standard or VM sandboxes (`--image computer`), memory pause |
+| phron | open | x64 | 24 / 96 / 320 | 365 days | yes (metadata) | Standard Sandbox, Standard or Performance Devbox (`--image`), memory pause |
 | local | open (subprocess), none + open (docker) | host | host | none | yes | tests and offline use |
 
 ## Safety

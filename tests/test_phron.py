@@ -174,7 +174,7 @@ def test_create_sends_only_what_phron_takes(prov):
     assert "/work" in prov.fake.commands[0]["args"][2]
 
 
-def test_vm_template_disk_and_domain_override(prov):
+def test_devbox_template_disk_and_domain_override(prov):
     prov.config = {"domain": "sandbox.example", "template": "computer"}
     make(prov, cpu=2, mem_gib=4, disk_gib=20)
     assert "diskSizeMB" not in prov.fake.boxes["sb-1"]["body"]  # the size's own disk
@@ -203,16 +203,33 @@ def test_create_retries_under_one_key_and_classifies(prov):
             make(prov)
         assert e.value.kind == kind
     with pytest.raises(ProviderError) as e:
-        make(prov, cpu=17)
+        make(prov, cpu=25)
     assert e.value.kind == "size"
 
 
-def test_sixteen_vcpus_for_gvisor_only(prov):
-    out = make(prov, cpu=16, mem_gib=64)
-    assert (out["cpu"], out["mem_gib"]) == (16, 64)
-    with pytest.raises(ProviderError) as e:
-        make(prov, cpu=16, image="computer")
-    assert e.value.kind == "size"
+def test_sizes_per_type(prov):
+    for image, ask, got in (
+        ("base", (24, 96), (24, 96)),
+        ("computer", (8, 32), (8, 32)),
+        ("computer", (1, 5), (2, 6)),  # 1 vCPU / 6 GiB is a Performance Devbox size only
+        ("computer@cpu=performance", (1, 5), (1, 6)),
+        ("computer@cpu=performance", (16, 80), (16, 96)),
+        ("computer@cpu=performance", (24, 48), (24, 48)),
+    ):
+        out = make(prov, image=image, cpu=ask[0], mem_gib=ask[1])
+        assert (out["cpu"], out["mem_gib"]) == got, image
+        assert prov.fake.boxes[out["id"]]["body"]["templateID"] == image
+    for image, cpu in (("base", 25), ("computer", 9), ("computer@cpu=performance", 25)):
+        with pytest.raises(ProviderError) as e:
+            make(prov, image=image, cpu=cpu)
+        assert e.value.kind == "size"
+
+
+def test_a_devbox_brings_10_gib_of_disk_per_vcpu(prov):
+    make(prov, image="computer@cpu=performance", cpu=16, mem_gib=32, disk_gib=160)
+    make(prov, image="computer@cpu=performance", cpu=2, mem_gib=4, disk_gib=21)
+    assert "diskSizeMB" not in prov.fake.boxes["sb-1"]["body"]
+    assert prov.fake.boxes["sb-2"]["body"]["diskSizeMB"] == 21 * 1024
 
 
 def test_failed_work_dir_deletes_the_box(prov):

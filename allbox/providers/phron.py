@@ -1,14 +1,15 @@
-"""Phron Sandboxes (standard sandboxes, and VM sandboxes with their own Linux kernel). See docs/providers/phron.md.
+"""Phron Sandboxes: the Standard Sandbox, the Standard Devbox and the Performance Devbox. See docs/providers/phron.md.
 
 Plain HTTP (stdlib urllib), key PHRON_API_KEY. The control plane is Phron's E2B-compatible REST API at
 https://api.phronsandbox.com (header `X-API-KEY`); commands and files go to the box's own agent at
 https://49983-<id>.phronsandbox.com (header `X-Access-Token`). The E2B SDK is not used: an E2B create takes its
 size from the template, a Phron create takes vCPU, memory and disk itself.
 
-- Template = `--image`, else options.prebuilt, else options.template (default `base`, a standard sandbox).
-  `computer` is the VM sandbox template; `base@hel1` picks Helsinki (default Falkenstein).
-- Sizes are 1, 2, 4, 8 or 16 vCPU with 2, 3 or 4 GiB per vCPU (VM sandboxes stop at 8): an ask is rounded up to
-  the first that fits.
+- Template = `--image`, else options.prebuilt, else options.template (default `base`, a Standard Sandbox).
+  `computer` is a Standard Devbox (a full Linux machine), `computer@cpu=performance` a Performance Devbox;
+  `base@hel1` picks Helsinki (default Falkenstein).
+- Sizes, vCPU with GiB per vCPU: Standard Sandbox 1, 2, 4, 8, 16 or 24 with 2, 3 or 4; Standard Devbox the same up
+  to 8 vCPU; Performance Devbox also 16 and 24, and 6 GiB up to 16 vCPU. An ask is rounded up to the first that fits.
 - Labels = the box's metadata, sent with the create (at most 16 KiB); list filters on it, so allbox checks the live
   labels before it removes, extends or reaps a box.
 - life_s = the box's timeout; Phron deletes the box then (native TTL). A pause ends that timeout: a paused box is
@@ -46,12 +47,13 @@ from . import _safe
 
 DOMAIN = "phronsandbox.com"
 AGENT_PORT = 49983
-CPUS = (1, 2, 4, 8, 16)
-VM_MAX_CPU = 8
+CPUS = (1, 2, 4, 8, 16, 24)
 GIB_PER_CPU = (2, 3, 4)
-VM_TEMPLATE = "computer"
-VM_DISK_GIB = {1: 10, 2: 20, 4: 40, 8: 80}  # the disk a VM sandbox size comes with
-DISK_GIB = 4  # a standard sandbox's default disk
+STANDARD, DEVBOX, PERFORMANCE = "Standard Sandbox", "Standard Devbox", "Performance Devbox"
+DEVBOX_TEMPLATE = "computer"
+DEVBOX_MAX_CPU = 8  # a Standard Devbox
+DEVBOX_DISK_GIB = 10  # per vCPU, the disk either Devbox comes with
+DISK_GIB = 4  # a Standard Sandbox's default disk
 MIN_LIFE_S = 60
 REPLAY = 1_000_000  # a reconnect to a command replays about its last 1 MiB of output (both streams together)
 RECONNECTS = 5  # tries in a row that bring nothing before exec gives up
@@ -60,17 +62,25 @@ CHUNK = 64 << 20  # one request to a box carries at most 100 MB
 _ID = re.compile(r"^[A-Za-z0-9-]+$")
 
 
-def pick_size(cpu: float, mem_gib: float, vm: bool = False) -> tuple[int, int]:
-    """The first size (vCPU, GiB) that holds the ask."""
-    cpus = [n for n in CPUS if not vm or n <= VM_MAX_CPU]
-    for n in cpus:
-        for per in GIB_PER_CPU:
+def box_type(template: str) -> str:
+    name, *suffixes = template.split("@")
+    if "cpu=performance" in suffixes:  # only a Devbox takes it
+        return PERFORMANCE
+    return DEVBOX if name == DEVBOX_TEMPLATE else STANDARD
+
+
+def pick_size(cpu: float, mem_gib: float, kind: str = STANDARD) -> tuple[int, int]:
+    """The first size (vCPU, GiB) of this type that holds the ask."""
+    top = 0, 0
+    for n in CPUS:
+        if kind == DEVBOX and n > DEVBOX_MAX_CPU:
+            break
+        for per in (*GIB_PER_CPU, 6) if kind == PERFORMANCE and n <= 16 else GIB_PER_CPU:
+            top = n, n * per
             if n >= cpu and n * per >= mem_gib:
-                return n, n * per
+                return top
     raise ProviderError(
-        f"{cpu:g} vCPU / {mem_gib:g} GiB is past the largest size allbox asks Phron for ({cpus[-1]} vCPU / "
-        f"{cpus[-1] * GIB_PER_CPU[-1]} GiB)",
-        "size",
+        f"{cpu:g} vCPU / {mem_gib:g} GiB is past the largest {kind} ({top[0]} vCPU / {top[1]} GiB)", "size"
     )
 
 
@@ -84,18 +94,18 @@ class PhronProvider(Provider):
         pause=True,
         labels=True,
         native_ttl=True,
-        max_cpu=16,
-        max_mem_gib=64,
+        max_cpu=24,
+        max_mem_gib=96,
         max_disk_gib=320,
         max_life_s=365 * 86400,
         key_env=["PHRON_API_KEY"],
         needs=[],
         extra="phron",
         notes=(
-            "standard sandboxes; --image computer makes a VM sandbox (own Linux kernel, Docker, systemd, desktop). "
-            "The price is the standard rate, too low for VM sandboxes (docs/providers/phron.md)."
+            "Standard Sandbox by default; --image computer makes a Standard Devbox and computer@cpu=performance a "
+            "Performance Devbox (full Linux machines). Price = Standard Sandbox rate, too low for a Devbox."
         ),
-        # https://phron.net/pricing/sandboxes/, checked 2026-12-30: standard sandbox, billed per second
+        # https://phron.net/pricing/sandboxes/, checked 2026-12-30: Standard Sandbox, billed per second
         price=Price(vcpu_hour=0.001, gib_hour=0.00095, disk_gib_hour=0.000096),
     )
 
@@ -309,9 +319,9 @@ class PhronProvider(Provider):
         if req.get("from"):
             raise ProviderError("phron has no snapshots", "image")
         template = str(req.get("image") or R.prebuilt_ref(self.config, req) or self.config.get("template") or "base")
-        vm = template.split("@")[0] == VM_TEMPLATE
-        cpu, mem = pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 2), vm)
-        own_disk = VM_DISK_GIB[cpu] if vm else DISK_GIB
+        kind = box_type(template)
+        cpu, mem = pick_size(float(req.get("cpu") or 1), float(req.get("mem_gib") or 2), kind)
+        own_disk = DISK_GIB if kind == STANDARD else DEVBOX_DISK_GIB * cpu
         disk = math.ceil(float(req.get("disk_gib") or 0))
         retention = int(self.config.get("paused_retention_s", 86400))
         labels = io.create_labels(req)
