@@ -31,7 +31,10 @@ How it works:
 - Sizes are 1, 2, 4, 8 or 16 vCPU with 2, 3 or 4 GiB per vCPU (VM sandboxes stop at 8); an ask is rounded up to
   the first that fits.
   `--disk` above the default is sent with the create (a standard sandbox: up to 40 GiB per vCPU, 320 GiB).
-- Phron deletes a box when its TTL passes.
+  The default is 4 GiB for a standard sandbox and 10 GiB per vCPU for a VM sandbox.
+- Phron deletes a box when its TTL passes. exec, put and get do not move that time.
+- Phron ends one request to a box after 30 minutes, not the command in it: exec connects to the command again and
+  goes on. Past about 1 MiB of output the reconnect can repeat some of it, and exec says so on stderr.
 - Labels are stored as the box's metadata (16 KiB at most, allbox's own included): `list` filters on them, and
   `rm`, `extend` and the reaper check them on the live box.
 - `pause` keeps memory, processes and files. It also ends Phron's timeout: allbox's reaper deletes a paused box
@@ -40,8 +43,7 @@ How it works:
   A box woken that way from outside allbox has no Phron timeout until `resume`: only allbox's reaper ends it.
 - put/get move a tar.gz through the box's file API, in parts of 64 MiB.
 - Network: only `open`. No snapshots, and no `url` op: ports are private and need the box's token.
-- Price (https://phron.net/pricing/sandboxes/, USD, checked 2026-12-28), per second. standard sandbox: $0.001 per
-  vCPU hour, $0.00095 per GiB hour of memory, $0.000096 per GiB hour of disk. VM sandboxes have one price per size ([pricing](https://phron.net/pricing/devbox/)),
-  disk included (https://phron.net/pricing/devbox/). **allbox estimates every box at the standard rate. VM sandboxes
-  are priced per size, which the single rate does not cover, so estimates and the cost cap are not accurate for
-  them.**
+- Price (https://phron.net/pricing/sandboxes/, USD, checked 2026-12-30), per second. standard sandbox: $0.001 per
+  vCPU hour, $0.00095 per GiB hour of memory, $0.000096 per GiB hour of disk. VM sandboxes have their own vCPU and memory rates, with
+  10 GiB of disk per vCPU included (https://phron.net/pricing/devbox/). **allbox estimates every box at the standard
+  rate, so estimates and the cost cap are too low for VM sandboxes.**

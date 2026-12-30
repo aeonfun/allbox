@@ -34,17 +34,17 @@ allbox pause dev1 && allbox resume dev1
 allbox rm dev1 vm1
 ```
 
-## Limits and prices (as of 2026-12-28, USD, https://phron.net/pricing/sandboxes/)
+## Limits and prices (as of 2026-12-30, USD, https://phron.net/pricing/sandboxes/)
 
 - Sizes: 1, 2, 4, 8 or 16 vCPU with 2, 3 or 4 GiB per vCPU. VM sandboxes stop at 8.
 - standard sandbox, per second: $0.001 per vCPU hour, $0.00095 per GiB hour memory, $0.000096 per GiB hour disk
   (4 GiB at least).
-- VM sandbox, one price per size with its disk (https://phron.net/pricing/devbox/). allbox's estimate uses the
-  standard rate. VM sandboxes are priced per size, which the single rate does not cover, so estimates and the cost
-  cap are not accurate for them.
+- VM sandbox: its own vCPU and memory rates, 10 GiB of disk per vCPU included (https://phron.net/pricing/devbox/).
+  allbox's estimate uses the standard rate, so it and the cost cap are too low for VM sandboxes.
 
 ## Gotchas
 
 - Labels are the box's metadata: `rm`, `extend` and the reaper refuse a box whose live labels do not match.
 - `exec`, `put` and `get` refuse a paused box: `resume` first.
+- An `exec` longer than 30 min reconnects to its command. Past about 1 MiB of output it can repeat some, and says so.
 - A pause ends Phron's timeout: allbox's reaper deletes the box at its TTL (`allbox reap` after a reboot).

@@ -45,6 +45,7 @@ class Phron:
         self.commands: list[dict] = []
         self.exec_result = lambda process: (0, "", "")
         self.fail: list[tuple[str, str, int, str]] = []  # (method, path end, status, message), used once
+        self.streams: list[bytes] = []  # answers to the next Start and Connect calls, before exec_result
 
     def __call__(self, req, timeout=None):
         u = urllib.parse.urlsplit(req.full_url)
@@ -131,6 +132,9 @@ class Phron:
                 raise self.error(req, 404, "no such file")
             return Resp(self.files[q["path"]])
         process = json.loads(req.data[5:])["process"]
+        if self.streams:
+            self.commands.append(process)
+            return Resp(self.streams.pop(0))
         self.commands.append(process)
         code, out, err = self.exec_result(process)
         end = {"exited": True, **({"exitCode": code} if code else {})}
@@ -172,13 +176,16 @@ def test_create_sends_only_what_phron_takes(prov):
 
 def test_vm_template_disk_and_domain_override(prov):
     prov.config = {"domain": "sandbox.example", "template": "computer"}
-    make(prov, cpu=2, mem_gib=4, disk_gib=40)
+    make(prov, cpu=2, mem_gib=4, disk_gib=20)
     assert "diskSizeMB" not in prov.fake.boxes["sb-1"]["body"]  # the size's own disk
     make(prov, image="base@hel1", disk_gib=20)
     body = prov.fake.boxes["sb-2"]["body"]
     assert body["templateID"] == "base@hel1" and body["diskSizeMB"] == 20480
     assert prov.fake.calls[0]["host"] == "api.sandbox.example"
     assert any(c["host"] == "49983-sb-2.sandbox.example" for c in prov.fake.calls)
+    for ask in (21, 40):  # past the 20 GiB of 2 vCPU: sent, not dropped
+        make(prov, cpu=2, mem_gib=4, disk_gib=ask)
+        assert prov.fake.boxes[f"sb-{len(prov.fake.boxes)}"]["body"]["diskSizeMB"] == ask * 1024
 
 
 def test_create_retries_under_one_key_and_classifies(prov):
@@ -229,6 +236,76 @@ def test_exec_streams_env_cwd_and_timeout(prov):
     process = prov.fake.commands[-1]
     assert process["cwd"] == "/work" and process["envs"] == {"A": "v-1"}
     assert process["args"][2] == "exec timeout -k 10 5 /bin/bash -c 'sleep 9'"
+
+
+def events(*evs: dict) -> bytes:
+    return b"".join(frame({"event": e}) for e in evs)
+
+
+def out(s: str, stream: str = "stdout") -> dict:
+    return {"data": {stream: b64(s)}}
+
+
+START = {"start": {"pid": 42}}
+
+
+def test_exec_takes_a_cut_stream_up_again(prov):
+    """Phron ends a request after 30 min: the command goes on, and a connect replays its output from the start."""
+    make(prov)
+    replay = [START, out("one\ntwo\n"), out("warn\n", "stderr")]
+    prov.fake.streams = [
+        events(START, out("one\n"), out("warn\n", "stderr"), out("tw")),
+        events(*replay) + frame({"error": {"code": "unavailable", "message": "cut"}}, 2),
+        events(*replay, out("three\n"), {"end": {"exited": True, "exitCode": 3}}) + frame({}, 2),
+    ]
+    seen = []
+    r = prov.call("exec", {"id": "sb-1", "cmd": "long", "timeout_s": 7200}, on_output=lambda s, d: seen.append((s, d)))
+    assert (r["exit"], r["stdout"], r["stderr"]) == (3, "one\ntwo\nthree\n", "warn\n")
+    assert "".join(d for s, d in seen if s == "stdout") == "one\ntwo\nthree\n"
+    assert prov.fake.commands[-2:] == [{"pid": 42}, {"pid": 42}]
+    assert [c["path"].rsplit("/", 1)[1] for c in prov.fake.calls if "/process.Process/" in c["path"]][-3:] == [
+        "Start",
+        "Connect",
+        "Connect",
+    ]
+
+
+def test_exec_says_when_a_reconnect_may_repeat_output(prov, monkeypatch):
+    make(prov)
+    monkeypatch.setattr(P, "REPLAY", 4)
+    prov.fake.streams = [events(START, out("12345")), events(START, out("345"), out("6"), {"end": {"exited": True}})]
+    r = prov.call("exec", {"id": "sb-1", "cmd": "long"})
+    assert r["exit"] == 0 and r["stdout"] == "123453456" and "may repeat" in r["stderr"]
+
+
+def test_exec_gives_up_on_a_command_it_cannot_reach(prov):
+    make(prov)
+    prov.fake.streams = [events(START)] * (P.RECONNECTS + 1)
+    with pytest.raises(ProviderError, match="it may still run") as e:
+        prov.call("exec", {"id": "sb-1", "cmd": "long"})
+    assert e.value.kind == "outage" and prov.fake.streams == []
+    prov.fake.streams = [b""]  # no pid: never sent twice
+    with pytest.raises(ProviderError) as e:
+        prov.call("exec", {"id": "sb-1", "cmd": "long"})
+    assert e.value.kind == "outage" and prov.fake.streams == []
+
+
+def test_exec_does_not_wake_a_box_paused_meanwhile(prov):
+    make(prov)
+    prov.fake.streams = [events(START)]
+    states = iter(["running", "paused"])
+    prov.info = lambda sid: {"state": next(states)}
+    with pytest.raises(ProviderError, match="paused"):
+        prov.call("exec", {"id": "sb-1", "cmd": "long"})
+    assert prov.fake.commands[-1].get("cmd")  # no Connect was sent
+
+
+def test_exec_connect_names_no_timeout(prov):
+    """A connect with no timeout leaves the end time of a running box as it is."""
+    make(prov)
+    prov.call("exec", {"id": "sb-1", "cmd": "true"})
+    (connect,) = [c for c in prov.fake.calls if c["path"].endswith("/connect")]
+    assert json.loads(connect["data"]) == {}
 
 
 def test_put_and_get(prov, tmp_path):

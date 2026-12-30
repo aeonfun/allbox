@@ -15,6 +15,9 @@ size from the template, a Phron create takes vCPU, memory and disk itself.
   deleted by allbox's reaper at its TTL, and by Phron after options.paused_retention_s (default 24 h) at the latest.
   resume sets the timeout again.
 - A request to a paused box wakes it, so exec, put and get refuse one: resume it first.
+- exec, put and get take the box's token from a connect with no timeout. On a running box that leaves its end time as
+  it is; only a paused box would get a new one (5 min), and those are refused before the connect.
+- One request to a box ends after 30 min, the command in it does not: exec connects to the command again by its pid.
 - A create carries an Idempotency-Key, so one sent again after a lost answer makes no second box.
 - network: only "open" (this API takes no egress rules).
 """
@@ -47,9 +50,11 @@ CPUS = (1, 2, 4, 8, 16)
 VM_MAX_CPU = 8
 GIB_PER_CPU = (2, 3, 4)
 VM_TEMPLATE = "computer"
-VM_DISK_GIB = {1: 10, 2: 40, 4: 40, 8: 80}  # the disk a VM sandbox size comes with
+VM_DISK_GIB = {1: 10, 2: 20, 4: 40, 8: 80}  # the disk a VM sandbox size comes with
 DISK_GIB = 4  # a standard sandbox's default disk
 MIN_LIFE_S = 60
+REPLAY = 1_000_000  # a reconnect to a command replays about its last 1 MiB of output (both streams together)
+RECONNECTS = 5  # tries in a row that bring nothing before exec gives up
 CHUNK = 64 << 20  # one request to a box carries at most 100 MB
 _ID = re.compile(r"^[A-Za-z0-9-]+$")
 
@@ -87,9 +92,9 @@ class PhronProvider(Provider):
         extra="phron",
         notes=(
             "standard sandboxes; --image computer makes a VM sandbox (own Linux kernel, Docker, systemd, desktop). "
-            "The price is the standard rate, not accurate for VM sandboxes (docs/providers/phron.md)."
+            "The price is the standard rate, too low for VM sandboxes (docs/providers/phron.md)."
         ),
-        # https://phron.net/pricing/sandboxes/, checked 2026-12-28: standard sandbox, billed per second
+        # https://phron.net/pricing/sandboxes/, checked 2026-12-30: standard sandbox, billed per second
         price=Price(vcpu_hour=0.001, gib_hour=0.00095, disk_gib_hour=0.000096),
     )
 
@@ -202,7 +207,11 @@ class PhronProvider(Provider):
         timeout_s: int = 600,
         col: io.Collector | None = None,
     ) -> tuple[int, str, str]:
-        """process.Process/Start over connect+json: 5 byte frame header (flags, length), JSON events."""
+        """process.Process/Start over connect+json: 5 byte frame header (flags, length), JSON events.
+
+        A stream that ends before the command does (Phron ends every request after 30 min) is taken up again with
+        process.Process/Connect. That replays the last REPLAY bytes of output, so what was already read is skipped.
+        """
         col = col or io.Collector()
         if timeout_s:  # ended in the box, so a command past its time exits 124
             cmd = f"exec timeout -k 10 {int(timeout_s)} /bin/bash -c {shlex.quote(cmd)}"
@@ -211,19 +220,49 @@ class PhronProvider(Provider):
             process["cwd"] = cwd
         if env:
             process["envs"] = env  # a field of its own: no value lands in the command
-        msg = json.dumps({"process": process, "stdin": False}).encode()
+        limit = {"Connect-Timeout-Ms": str((int(timeout_s) + 30) * 1000)} if timeout_s else {}
+        state = _Command(col)
+        why = self._follow(sid, token, "Start", {"process": process, "stdin": False}, limit, state)
+        fails = 0
+        while state.end is None:
+            if state.pid is None:  # never started, as far as we know: not safe to send again
+                raise ProviderError(keys.scrub(f"phron exec on {sid}: {why}"), "outage")
+            if fails >= RECONNECTS:
+                raise ProviderError(
+                    keys.scrub(f"phron exec on {sid}: lost the command (pid {state.pid}, it may still run): {why}"),
+                    "outage",
+                )
+            if fails:
+                self.sleep(2**fails)
+            token = self.token(sid)  # refuses a box that was paused meanwhile: a connect would wake it
+            state.reconnected()
+            before = state.events
+            try:
+                why = self._follow(sid, token, "Connect", {"process": {"pid": state.pid}}, {}, state)
+            except ProviderError as e:
+                if e.kind not in ("outage", "rate"):
+                    raise
+                why = str(e)
+            fails = 0 if state.events > before else fails + 1
+        if state.end.get("exited"):
+            code = int(state.end.get("exitCode") or 0)
+        else:  # ended by a signal: "signal: N"
+            sig = re.search(r"\d+", str(state.end.get("status") or ""))
+            code = 128 + int(sig.group()) if sig else 255
+        return code, col.text("stdout"), col.text("stderr")
+
+    def _follow(self, sid: str, token: str, call: str, body: dict, headers: dict, state: _Command) -> str:
+        """Read one stream of a command into state; returns why it ended when the command had not."""
+        msg = json.dumps(body).encode()
         headers = {
             "Content-Type": "application/connect+json",
             "Connect-Protocol-Version": "1",
             "Keepalive-Ping-Interval": "50",
+            **headers,
         }
-        if timeout_s:
-            headers["Connect-Timeout-Ms"] = str((int(timeout_s) + 30) * 1000)
         frame = b"\0" + len(msg).to_bytes(4, "big") + msg
-        decoders = {s: codecs.getincrementaldecoder("utf-8")("replace") for s in ("stdout", "stderr")}
-        end = None
         try:
-            with self.agent(sid, token, "/process.Process/Start", frame, headers) as r:
+            with self.agent(sid, token, f"/process.Process/{call}", frame, headers) as r:
                 while True:
                     head = _read(r, 5)
                     if not head:
@@ -231,28 +270,18 @@ class PhronProvider(Provider):
                     ev = json.loads(_read(r, int.from_bytes(head[1:5], "big")))
                     if head[0] & 2:  # the end of the stream, with its error
                         err = ev.get("error")
-                        if err:
-                            kind = "bad_request" if err.get("code") == "invalid_argument" else "other"
-                            raise ProviderError(
-                                keys.scrub(f"phron exec: {err.get('code')}: {err.get('message', '')}"), kind
-                            )
-                        break
-                    ev = ev.get("event") or {}
-                    for stream, decoder in decoders.items():
-                        chunk = (ev.get("data") or {}).get(stream)
-                        if chunk:
-                            col.add(stream, decoder.decode(base64.b64decode(chunk)))
-                    end = ev.get("end", end)
+                        if not err:
+                            break
+                        text = keys.scrub(f"phron exec: {err.get('code')}: {err.get('message', '')}")
+                        if err.get("code") in ("invalid_argument", "not_found"):
+                            raise ProviderError(text, "bad_request" if err["code"] == "invalid_argument" else "other")
+                        if state.pid is None:
+                            raise ProviderError(text, "other")
+                        return text
+                    state.take(ev.get("event") or {})
         except (OSError, ValueError, http.client.HTTPException) as e:
-            raise ProviderError(keys.scrub(f"phron exec on {sid}: the stream broke: {e}"), "outage") from None
-        if end is None:
-            raise ProviderError(f"phron exec on {sid}: no exit status (the box stopped answering)", "outage")
-        if end.get("exited"):
-            code = int(end.get("exitCode") or 0)
-        else:  # ended by a signal: "signal: N"
-            sig = re.search(r"\d+", str(end.get("status") or ""))
-            code = 128 + int(sig.group()) if sig else 255
-        return code, col.text("stdout"), col.text("stderr")
+            return f"the stream broke: {e}"
+        return "no exit status (the stream ended)"
 
     def upload(self, sid: str, token: str, path: str, data: bytes) -> None:
         q = {"path": path, **({"username": self.config["user"]} if self.config.get("user") else {})}
@@ -459,6 +488,43 @@ class PhronProvider(Provider):
         life = max(MIN_LIFE_S, int(req.get("life_s") or 300))
         self.retried(lambda: self.api("POST", f"/v2/sandboxes/{sid}/connect", {"timeout": life}))
         return {}
+
+
+class _Command:
+    """What was read of one command, over as many streams as it took."""
+
+    def __init__(self, col: io.Collector):
+        self.col = col
+        self.pid: int | None = None
+        self.end: dict | None = None
+        self.events = 0  # events that brought something new
+        self.got = {"stdout": 0, "stderr": 0}  # bytes passed on
+        self.skip = {"stdout": 0, "stderr": 0}  # bytes of a replay still to drop
+        self.decoders = {s: codecs.getincrementaldecoder("utf-8")("replace") for s in self.got}
+
+    def reconnected(self) -> None:
+        """The next stream starts with a replay."""
+        if sum(self.got.values()) < REPLAY:
+            self.skip = dict(self.got)  # the replay starts at the first byte
+        else:  # it starts somewhere in what was read: say so rather than guess where
+            self.skip = dict.fromkeys(self.got, 0)
+            self.col.add("stderr", "\n[allbox: reconnected to the command, up to 1 MiB of its output may repeat]\n")
+
+    def take(self, ev: dict) -> None:
+        if "start" in ev:
+            self.pid = ev["start"].get("pid") or self.pid
+        for stream, decoder in self.decoders.items():
+            chunk = base64.b64decode((ev.get("data") or {}).get(stream) or "")
+            old = min(self.skip[stream], len(chunk))
+            self.skip[stream] -= old
+            if chunk[old:]:
+                self.got[stream] += len(chunk) - old
+                self.events += 1
+                self.col.add(stream, decoder.decode(chunk[old:]))
+        if "keepalive" in ev:
+            self.events += 1
+        if "end" in ev:
+            self.end = ev["end"] or {}
 
 
 def _read(r, n: int) -> bytes:
