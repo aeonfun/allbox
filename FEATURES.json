@@ -387,6 +387,51 @@
   "status": "done"
  },
  {
+  "id": "phron.create",
+  "feature": "create with size, disk, TTL (life_s), labels (box metadata) and template (Standard Sandbox, Standard Devbox or Performance Devbox)",
+  "providers": [
+   "phron"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
+  "id": "phron.exec",
+  "feature": "exec with cwd, env, timeout (exit 124), output cap, streaming",
+  "providers": [
+   "phron"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
+  "id": "phron.put_get",
+  "feature": "put/get file or directory (tar through the box's file API), skip paths",
+  "providers": [
+   "phron"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
+  "id": "phron.destroy_list",
+  "feature": "destroy (gone = success) and list, paged and filtered by labels",
+  "providers": [
+   "phron"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
+  "id": "phron.pause_resume",
+  "feature": "pause keeping memory, resume with the life left, extend",
+  "providers": [
+   "phron"
+  ],
+  "source": "new",
+  "status": "done"
+ },
+ {
   "id": "azure.create",
   "feature": "create with size, TTL (life_s), labels, network mode",
   "providers": [

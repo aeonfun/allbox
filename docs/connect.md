@@ -26,7 +26,7 @@ pip install 'allbox[all]'        # every provider's SDK + MCP
 pip install 'allbox[e2b]'        # or only the ones you use
 ```
 
-Extras: `e2b`, `daytona`, `luxor`, `mcp`, `all`. depot, nirvana, dedalus, azure and blacksmith need no extra
+Extras: `e2b`, `daytona`, `luxor`, `mcp`, `all`. depot, nirvana, dedalus, azure, blacksmith and phron need no extra
 (plain HTTPS or their own CLI). With uv: `uv tool install 'allbox[all]'`.
 
 Try it with no account at all, on the `local` provider (a plain folder on your machine, **no isolation**):
@@ -52,6 +52,7 @@ Start with one. **e2b** is the easiest first pick for small throwaway boxes; add
 | [dedalus](providers/dedalus.md) | a disk that survives sleep, no 24 h cap | `DEDALUS_API_KEY` | none |
 | [blacksmith](providers/blacksmith.md) | a warm CI runner (GitHub Actions) only; never for untrusted code | `blacksmith auth login` | `blacksmith`, `git` |
 | [ssh](providers/ssh.md) | your own Linux host (VM or server), one Docker container per box | `ALLBOX_SSH_KEY` (an SSH private key) | `ssh` |
+| [phron](providers/phron.md) | Sandboxes and Devboxes in Europe (up to 24 vCPU / 96 GiB), pause that keeps memory | `PHRON_API_KEY` | none |
 
 ## 3. Connect it
 
@@ -130,6 +131,12 @@ Your own Linux host as a provider: allbox runs one Docker container per box on i
 
    `known_hosts` pins the host's key (get it with `ssh-keyscan -t ed25519 HOST`). More options:
    [providers/ssh.md](providers/ssh.md).
+
+### phron
+
+1. Make an account at https://phron.net and create an API key in the console (API Keys).
+2. `export PHRON_API_KEY=...`
+3. A Standard Devbox (a full Linux machine with Docker, systemd and a desktop): `allbox create -p phron --image computer`; a Performance Devbox: `--image computer@cpu=performance`.
 
 ## 4. Check it works
 

@@ -11,7 +11,7 @@ from allbox import cli, skills
 
 DASHES = {chr(0x2013), chr(0x2014)}
 ROOT = Path(__file__).resolve().parents[1]
-PROVIDERS = ["e2b", "daytona", "depot", "luxor", "nirvana", "dedalus", "azure", "blacksmith"]
+PROVIDERS = ["e2b", "daytona", "depot", "luxor", "nirvana", "dedalus", "azure", "blacksmith", "phron"]
 # personal or private details that must never ship in a public skill
 # (extra private words for a maintainer's own check go in env ALLBOX_BANNED, "|"-separated)
 _EXTRA = os.environ.get("ALLBOX_BANNED", "")
@@ -41,12 +41,12 @@ def test_skills_install_cli(tmp_path):
     dest = tmp_path / "agent-skills"
     code, out = run(["skills", "install", "--dir", str(dest), "--json"])
     res = json.loads(out)
-    assert code == 0 and len(res["installed"]) == 9 and res["skipped"] == []
+    assert code == 0 and len(res["installed"]) == 10 and res["skipped"] == []
     assert (dest / "allbox" / "SKILL.md").is_file()
     assert not (dest / "README.md").exists()
     (dest / "allbox" / "SKILL.md").write_text("mine")
     code, out = run(["skills", "install", "--dir", str(dest), "--json"])
-    assert len(json.loads(out)["skipped"]) == 9
+    assert len(json.loads(out)["skipped"]) == 10
     assert (dest / "allbox" / "SKILL.md").read_text() == "mine"
     run(["skills", "install", "--dir", str(dest), "--force"])
     assert (dest / "allbox" / "SKILL.md").read_text().startswith("---")
